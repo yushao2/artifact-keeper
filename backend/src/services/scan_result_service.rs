@@ -2,14 +2,15 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::models::security::{
     DashboardSummary, Grade, GradeStatus, RawFinding, RawPackage, RepoSecurityScore, ScanFinding,
-    ScanResult, ScoreCoverage, Severity, VulnDbProvenance,
+    ScanResult, ScoreCoverage, Severity, UncatalogedPolicy, VulnDbProvenance,
 };
 use crate::services::audit_service::{AuditAction, AuditEntry, ResourceType};
 
@@ -74,11 +75,34 @@ pub(crate) fn stable_lock_key(scan_type: &str) -> i32 {
     hash as i32
 }
 
-/// Attempts [`ScanResultService::recalculate_score`] makes before it returns
-/// a serialization failure (#5006). An attempt that found the repository's
-/// lock busy also counts, so this also bounds how long one call waits behind
-/// other recalculations of the same repository.
+/// Attempts [`ScanResultService::recalculate_score`] makes, while it holds
+/// the repository's lock, before it returns a serialization failure (#5006).
+/// Waiting for the lock is not an attempt (#5891).
 const SCORE_RECALC_MAX_ATTEMPTS: u32 = 8;
+
+/// A pooled connection that holds (or may hold) a repository's session-level
+/// score lock (#5891). Dropped without [`Self::release`] (an error at unlock,
+/// a panic, or the caller's future cancelled mid-recalculation), it closes the
+/// connection instead of returning it to the pool, so the server releases the
+/// lock and no later recalculation of the repository waits on it forever.
+struct ScoreRecalcLock {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+impl ScoreRecalcLock {
+    /// The lock is released; return the connection to the pool.
+    fn release(&mut self) {
+        self.conn.take();
+    }
+}
+
+impl Drop for ScoreRecalcLock {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            conn.close_on_drop();
+        }
+    }
+}
 
 /// Advisory-lock key text serializing score recalculations per repository
 /// (#5006). Hashed server-side with `hashtextextended(..., 0)`; the
@@ -86,6 +110,27 @@ const SCORE_RECALC_MAX_ATTEMPTS: u32 = 8;
 /// advisory locks.
 fn score_recalc_lock_key(repository_id: Uuid) -> String {
     format!("repo-security-score:{repository_id}")
+}
+
+/// Per-repository turn for score recalculations inside this process (#6315).
+/// Taken before a pool connection is acquired, so the waiters of one
+/// repository queue here instead of each holding a pooled connection idle in
+/// `pg_advisory_lock`. The advisory lock still orders recalculations across
+/// replicas. An entry evicted while held only lets a second waiter through to
+/// the advisory lock, which keeps the ordering
+static SCORE_RECALC_TURNS: std::sync::LazyLock<
+    moka::future::Cache<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>,
+> = std::sync::LazyLock::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(10_000)
+        .time_to_idle(Duration::from_secs(10 * 60))
+        .build()
+});
+
+async fn score_recalc_turn(repository_id: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    SCORE_RECALC_TURNS
+        .get_with(repository_id, async { Default::default() })
+        .await
 }
 
 /// Whether a failed score recalculation lost a race with a concurrent writer
@@ -289,6 +334,21 @@ pub(crate) struct ProxyBlockCandidate {
     pub proxy_scan_action: String,
     pub block_on_policy_violation: bool,
     pub severity_threshold: String,
+    /// The repository's numeric threshold and the verdict's CVSS summary
+    /// (#5263), so the count grades a verdict as the gate does.
+    pub cvss_threshold: Option<f64>,
+    pub max_cvss_score: Option<f64>,
+    pub max_unscored_severity: Option<String>,
+}
+
+impl ProxyBlockCandidate {
+    fn grade(&self) -> crate::services::proxy_scan_service::VerdictGrade {
+        crate::services::proxy_scan_service::VerdictGrade::from_stored(
+            self.max_severity.as_deref(),
+            self.max_cvss_score,
+            self.max_unscored_severity.as_deref(),
+        )
+    }
 }
 
 /// Count the distinct digests that at least one repository's proxy scan gate
@@ -308,7 +368,8 @@ pub(crate) fn count_blocked_proxy_digests(rows: &[ProxyBlockCandidate]) -> i64 {
                 r.block_on_policy_violation,
                 &r.severity_threshold,
                 &r.proxy_scan_action,
-                r.max_severity.as_deref(),
+                r.cvss_threshold,
+                r.grade(),
             )
         })
         .map(|r| r.checksum_sha256.as_str())
@@ -318,25 +379,31 @@ pub(crate) fn count_blocked_proxy_digests(rows: &[ProxyBlockCandidate]) -> i64 {
 
 /// Whether a repository's proxy scan gate refuses a stored `vulnerable`
 /// verdict: the format's proxy path runs the gate (#4582), and the
-/// repository's severity gate blocks the verdict's highest severity
-/// (record-only never does, a verdict below an opted-in threshold serves).
+/// repository's severity gate blocks the verdict's grade (record-only never
+/// does, a verdict below an opted-in severity or CVSS threshold serves).
 /// The one predicate the dashboard count and the blocked listings share
 /// (#4380, #4510, #4777), so they cannot disagree with each other or with the
 /// gate.
+///
+/// `grade` is the verdict row's `max_severity` and CVSS summary
+/// ([`VerdictGrade::from_stored`](crate::services::proxy_scan_service::VerdictGrade::from_stored)),
+/// `cvss_threshold` the repository's numeric threshold (#5263).
 pub(crate) fn proxy_gate_refuses(
     format: &str,
     block_on_policy_violation: bool,
     severity_threshold: &str,
     proxy_scan_action: &str,
-    max_severity: Option<&str>,
+    cvss_threshold: Option<f64>,
+    grade: crate::services::proxy_scan_service::VerdictGrade,
 ) -> bool {
     crate::formats::format_key_enforces_scan_on_proxy(format)
         && crate::services::scan_config_service::proxy_severity_gate_for_row(
             block_on_policy_violation,
             severity_threshold,
             proxy_scan_action,
+            cvss_threshold,
         )
-        .blocks(max_severity.and_then(Severity::from_str_loose))
+        .blocks_grade(grade)
 }
 
 /// Whether a repository's proxy scan gate would refuse a stored `vulnerable`
@@ -349,14 +416,16 @@ pub(crate) fn proxy_gate_would_refuse(
     format: &str,
     block_on_policy_violation: bool,
     severity_threshold: &str,
-    max_severity: Option<&str>,
+    cvss_threshold: Option<f64>,
+    grade: crate::services::proxy_scan_service::VerdictGrade,
 ) -> bool {
     proxy_gate_refuses(
         format,
         block_on_policy_violation,
         severity_threshold,
         crate::services::proxy_scan_service::ProxyScanAction::FailClosed.as_db_str(),
-        max_severity,
+        cvss_threshold,
+        grade,
     )
 }
 
@@ -371,7 +440,8 @@ pub(crate) fn count_would_block_proxy_digests(rows: &[ProxyBlockCandidate]) -> i
                 &r.format,
                 r.block_on_policy_violation,
                 &r.severity_threshold,
-                r.max_severity.as_deref(),
+                r.cvss_threshold,
+                r.grade(),
             )
         })
         .map(|r| r.checksum_sha256.as_str())
@@ -433,7 +503,60 @@ pub struct ProxyBlockedEntry {
     pub block_on_policy_violation: bool,
     pub severity_threshold: String,
     pub proxy_scan_action: String,
+    /// The repository's numeric CVSS threshold, and the verdict's CVSS
+    /// summary it is compared with (#5263).
+    pub cvss_threshold: Option<f64>,
+    pub max_cvss_score: Option<f64>,
+    pub max_unscored_severity: Option<String>,
 }
+
+impl ProxyBlockedEntry {
+    /// What the gate grades this entry's verdict on (#5263).
+    pub fn grade(&self) -> crate::services::proxy_scan_service::VerdictGrade {
+        crate::services::proxy_scan_service::VerdictGrade::from_stored(
+            self.max_severity.as_deref(),
+            self.max_cvss_score,
+            self.max_unscored_severity.as_deref(),
+        )
+    }
+}
+
+/// Where a keyset-paged blocked-proxy listing resumes (#4987): the
+/// `(repository key, path, digest)` of the last candidate a page examined,
+/// in the listing's own order. The digest makes the key unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyBlockedKey {
+    pub repository_key: String,
+    pub path: String,
+    pub checksum_sha256: String,
+}
+
+impl ProxyBlockedKey {
+    fn of(entry: &ProxyBlockedEntry) -> Self {
+        Self {
+            repository_key: entry.repository_key.clone(),
+            path: entry.path.clone(),
+            checksum_sha256: entry.checksum_sha256.clone(),
+        }
+    }
+}
+
+/// One keyset page of [`ScanResultService::list_blocked_proxy_entries_page`].
+#[derive(Debug, Clone, Default)]
+pub struct ProxyBlockedPage {
+    pub entries: Vec<ProxyBlockedEntry>,
+    /// Where the next page resumes; `None` once the candidates are exhausted.
+    pub resume_after: Option<ProxyBlockedKey>,
+}
+
+/// Candidates one keyset read fetches (#4987).
+const PROXY_BLOCKED_PAGE_BATCH: i64 = 500;
+
+/// Candidates one keyset page examines at most before it returns short with
+/// a resume key (#4987), so a page over many vulnerable verdicts the gate
+/// does not refuse (record-only repositories, sub-threshold severities) stays
+/// bounded.
+const PROXY_BLOCKED_PAGE_EXAMINE_BUDGET: usize = 5_000;
 
 /// Upper bound on the candidate rows one blocked-proxy listing reads. The
 /// candidates are vulnerable verdicts on cached paths, a small set in
@@ -480,6 +603,262 @@ macro_rules! score_columns {
     };
 }
 
+/// The grade status and coverage of the repository `artifact_id` lives in
+/// (#4994), as quality gates and promotion rules read them: `unrated` when
+/// the repository has no score yet.
+pub async fn repo_grade_state_of_artifact(
+    db: &PgPool,
+    artifact_id: Uuid,
+) -> Result<crate::models::security::RepoGradeState> {
+    const SQL: &str = concat!(
+        "SELECT ",
+        score_columns!(),
+        " FROM repo_security_scores \
+          WHERE repository_id = (SELECT repository_id FROM artifacts WHERE id = $1)"
+    );
+    let row = sqlx::query_as::<_, RepoSecurityScore>(SQL)
+        .bind(artifact_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(crate::models::security::RepoGradeState::of(row.as_ref()))
+}
+
+/// Where one live artifact stands in its repository's coverage (#4994), by
+/// the same per-artifact rule as the `coverage` counts of
+/// [`ScanResultService::recalculate_score`]: `failed` if some latest scan
+/// failed, else `uncataloged` if some latest completed scan cataloged
+/// nothing, else `partial` / `cataloged` when a latest completed scan
+/// assessed it, else `unscanned` (no finished scan: none yet, pending,
+/// running, or every scanner not applicable; not counted in `scanned`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageStatus {
+    Failed,
+    Uncataloged,
+    Partial,
+    Cataloged,
+    Unscanned,
+}
+
+impl CoverageStatus {
+    pub const ALL: [CoverageStatus; 5] = [
+        CoverageStatus::Failed,
+        CoverageStatus::Uncataloged,
+        CoverageStatus::Partial,
+        CoverageStatus::Cataloged,
+        CoverageStatus::Unscanned,
+    ];
+
+    /// What the coverage listing returns when the caller names no status:
+    /// the artifacts that keep a repository from `rated`.
+    pub const NOT_FULLY_ASSESSED: [CoverageStatus; 3] = [
+        CoverageStatus::Failed,
+        CoverageStatus::Uncataloged,
+        CoverageStatus::Partial,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CoverageStatus::Failed => "failed",
+            CoverageStatus::Uncataloged => "uncataloged",
+            CoverageStatus::Partial => "partial",
+            CoverageStatus::Cataloged => "cataloged",
+            CoverageStatus::Unscanned => "unscanned",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.as_str() == value)
+    }
+
+    /// Parse a comma-separated `status` filter; `None` or empty gives
+    /// [`Self::NOT_FULLY_ASSESSED`]. An unknown value is a 400.
+    pub fn parse_filter(raw: Option<&str>) -> Result<Vec<Self>> {
+        let mut out = Vec::new();
+        for token in raw.unwrap_or("").split(',').map(str::trim) {
+            if token.is_empty() {
+                continue;
+            }
+            let status = Self::parse(token).ok_or_else(|| {
+                AppError::Validation(format!(
+                    "invalid status {token:?}: expected a comma-separated list of \
+                     failed, uncataloged, partial, cataloged, unscanned"
+                ))
+            })?;
+            if !out.contains(&status) {
+                out.push(status);
+            }
+        }
+        if out.is_empty() {
+            out.extend(Self::NOT_FULLY_ASSESSED);
+        }
+        Ok(out)
+    }
+}
+
+/// The latest scan of one scanner for one artifact, as the coverage listing
+/// reports it (#4994).
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CoverageScan {
+    pub scan_id: Uuid,
+    pub scan_type: String,
+    pub status: String,
+    pub scan_completeness: Option<String>,
+    /// `scan_completeness_reason` for a completed scan, `error_message` for a
+    /// failed one.
+    pub reason: Option<String>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// One artifact behind a repository's coverage counts (#4994).
+#[derive(Debug, Clone)]
+pub struct CoverageArtifact {
+    pub artifact_id: Uuid,
+    pub name: String,
+    pub version: Option<String>,
+    pub path: String,
+    pub coverage_status: CoverageStatus,
+    pub scans: Vec<CoverageScan>,
+}
+
+/// One page of the coverage listing plus the live count of every status.
+#[derive(Debug, Clone, Default)]
+pub struct CoverageListing {
+    pub counts: std::collections::BTreeMap<&'static str, i64>,
+    pub total: i64,
+    pub items: Vec<CoverageArtifact>,
+}
+
+/// The per-artifact classification of the coverage listing: every live
+/// artifact of repository `$1` with its status and latest scans. The window
+/// and the per-artifact rule are those of the coverage counts in
+/// `recalculate_score_locked`.
+macro_rules! coverage_classified_cte {
+    () => {
+        r#"
+WITH latest AS (
+    SELECT DISTINCT ON (sr.artifact_id, sr.scan_type)
+           sr.artifact_id, sr.id, sr.scan_type, sr.status, sr.scan_completeness,
+           sr.scan_completeness_reason, sr.error_message, sr.completed_at
+    FROM scan_results sr
+    JOIN artifacts a ON a.id = sr.artifact_id
+    WHERE a.repository_id = $1
+      AND NOT a.is_deleted
+    ORDER BY sr.artifact_id, sr.scan_type,
+             sr.completed_at DESC NULLS LAST, sr.created_at DESC
+),
+per_artifact AS (
+    SELECT artifact_id,
+           bool_or(status = 'failed') AS failed,
+           bool_or(status = 'completed'
+                   AND scan_completeness = 'not_cataloged') AS uncataloged,
+           bool_or(status = 'completed'
+                   AND scan_completeness IN ('complete', 'partial')) AS cataloged,
+           bool_or(status = 'completed'
+                   AND scan_completeness = 'partial') AS partial,
+           jsonb_agg(jsonb_build_object(
+               'scan_id', id,
+               'scan_type', scan_type,
+               'status', status,
+               'scan_completeness', scan_completeness,
+               'reason', CASE WHEN status = 'failed' THEN error_message
+                              ELSE scan_completeness_reason END,
+               'completed_at', completed_at
+           ) ORDER BY scan_type) AS scans
+    FROM latest
+    GROUP BY artifact_id
+),
+classified AS (
+    SELECT a.id AS artifact_id, a.name, a.version, a.path,
+           CASE WHEN pa.failed THEN 'failed'
+                WHEN pa.uncataloged THEN 'uncataloged'
+                WHEN pa.cataloged AND pa.partial THEN 'partial'
+                WHEN pa.cataloged THEN 'cataloged'
+                ELSE 'unscanned' END AS coverage_status,
+           COALESCE(pa.scans, '[]'::jsonb) AS scans
+    FROM artifacts a
+    LEFT JOIN per_artifact pa ON pa.artifact_id = a.id
+    WHERE a.repository_id = $1
+      AND NOT a.is_deleted
+)
+"#
+    };
+}
+
+/// List the live artifacts of a repository whose coverage status is in
+/// `statuses`, `limit` / `offset` paged by path, with the live count of
+/// every status (#4994).
+pub async fn list_coverage_artifacts(
+    db: &PgPool,
+    repository_id: Uuid,
+    statuses: &[CoverageStatus],
+    limit: i64,
+    offset: i64,
+) -> Result<CoverageListing> {
+    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    const COUNTS_SQL: &str = concat!(
+        coverage_classified_cte!(),
+        " SELECT coverage_status, COUNT(*) FROM classified GROUP BY coverage_status"
+    );
+    let rows: Vec<(String, i64)> = sqlx::query_as(COUNTS_SQL)
+        .bind(repository_id)
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+    let mut listing = CoverageListing::default();
+    for status in CoverageStatus::ALL {
+        listing.counts.insert(status.as_str(), 0);
+    }
+    for (status, n) in rows {
+        if let Some(s) = CoverageStatus::parse(&status) {
+            listing.counts.insert(s.as_str(), n);
+            if statuses.contains(&s) {
+                listing.total += n;
+            }
+        }
+    }
+
+    let wanted: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+    const PAGE_SQL: &str = concat!(
+        coverage_classified_cte!(),
+        " SELECT artifact_id, name, version, path, coverage_status, scans \
+         FROM classified WHERE coverage_status = ANY($2) \
+         ORDER BY path, artifact_id LIMIT $3 OFFSET $4"
+    );
+    #[allow(clippy::type_complexity)]
+    let page: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        String,
+        String,
+        serde_json::Value,
+    )> = sqlx::query_as(PAGE_SQL)
+        .bind(repository_id)
+        .bind(&wanted)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+    listing.items = page
+        .into_iter()
+        .map(
+            |(artifact_id, name, version, path, status, scans)| CoverageArtifact {
+                artifact_id,
+                name,
+                version,
+                path,
+                coverage_status: CoverageStatus::parse(&status)
+                    .unwrap_or(CoverageStatus::Unscanned),
+                scans: serde_json::from_value(scans).unwrap_or_default(),
+            },
+        )
+        .collect();
+    Ok(listing)
+}
+
 /// The grade letter 1.11 replicas read from `repo_security_scores.grade`
 /// (#4336 keeps writing it unchanged): the score's letter, floored to F while
 /// a failed scan (#2167) or a floor-qualifying uncataloged artifact (#4036,
@@ -503,12 +882,17 @@ pub(crate) fn legacy_grade_letter(
 /// failed on counts as failed in the coverage, and the findings of an earlier
 /// completed scan stay counted after a failed rescan; either way the findings
 /// are real, so the repository is `incomplete` and shows their letter.
+///
+/// `uncataloged_policy` is the repository's (#4994): under `warn` an artifact
+/// no scanner could catalog counts as assessed
+/// ([`ScoreCoverage::grade_status_under`]).
 pub(crate) fn repository_grade_status(
     coverage: &ScoreCoverage,
     any_artifact_assessed: bool,
     has_findings: bool,
+    uncataloged_policy: UncatalogedPolicy,
 ) -> GradeStatus {
-    match coverage.grade_status() {
+    match coverage.grade_status_under(uncataloged_policy) {
         GradeStatus::Unrated if any_artifact_assessed || has_findings => GradeStatus::Incomplete,
         status => status,
     }
@@ -1081,22 +1465,29 @@ impl ScanResultService {
         scan_type: &str,
         checksum_sha256: Option<&str>,
     ) -> Result<ScanResult> {
-        let result = sqlx::query_as!(
-            ScanResult,
+        // #6232, #6423: a row a queued job creates records the job's claim in
+        // the same INSERT, so if the worker dies the claim's recovery fails
+        // this row instead of leaving it `running` for the janitor. Outside a
+        // queued job the token is NULL. Runtime query (not `query!`) so the
+        // `.sqlx/` offline cache needs no new entry.
+        let result = sqlx::query_as::<_, ScanResult>(
             r#"
-            INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, started_at, checksum_sha256)
-            VALUES ($1, $2, $3, 'running', NOW(), $4)
+            INSERT INTO scan_results
+                (artifact_id, repository_id, scan_type, status, started_at, checksum_sha256,
+                 queue_claim_token)
+            VALUES ($1, $2, $3, 'running', NOW(), $4, $5)
             RETURNING id, artifact_id, repository_id, scan_type, status,
                       findings_count, critical_count, high_count, medium_count, low_count, info_count,
                       scanner_version, error_message, started_at, completed_at, created_at,
                       is_reused, source_scan_id, scan_completeness, scan_completeness_reason,
                       vuln_db_version, vuln_db_published_at
             "#,
-            artifact_id,
-            repository_id,
-            scan_type,
-            checksum_sha256,
         )
+        .bind(artifact_id)
+        .bind(repository_id)
+        .bind(scan_type)
+        .bind(checksum_sha256)
+        .bind(crate::services::scan_queue::current_claim())
         .fetch_one(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1547,11 +1938,13 @@ impl ScanResultService {
         //   SELECT copied 0 rows. See #1058.
         //
         // Invariant relied upon: scan_findings rows are only ever deleted
-        // via the `ON DELETE CASCADE` from scan_results(id) (migration 022).
-        // A direct `DELETE FROM scan_findings WHERE scan_result_id = $X`
-        // would NOT be blocked by FOR SHARE on the parent row and would
-        // re-open this race. Don't add such a path without taking
-        // FOR SHARE on the parent here too.
+        // via the `ON DELETE CASCADE` from scan_results(id) (migration 022),
+        // or by `clear_retry_leftovers` (#5942, from `create_findings_for_row`
+        // and `convert_to_reused`), which first locks the parent row FOR
+        // UPDATE and so conflicts with the FOR SHARE taken here.
+        // Any other direct `DELETE FROM scan_findings WHERE scan_result_id
+        // = $X` would NOT be blocked by FOR SHARE on the parent row and would
+        // re-open this race. Don't add one without locking the parent too.
         let mut tx = self
             .db
             .begin()
@@ -1571,6 +1964,7 @@ impl ScanResultService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
+        scan_completed();
         Ok(new_scan)
     }
 
@@ -1753,6 +2147,11 @@ impl ScanResultService {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        // #6232: a queued job settles its rows only while it holds its claim;
+        // taken before the row locks below, in the order recovery takes them.
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return self.get_scan(target_scan_id).await;
+        }
 
         // Pull source counts so we can copy them onto the target. The SELECT
         // runs inside the txn with `FOR SHARE` to close the TOCTOU window
@@ -1852,6 +2251,9 @@ impl ScanResultService {
         }
         // Safe: convert_should_noop returned false, so updated is Some.
         let updated = updated.expect("updated row present after no-op check");
+        // #5942: a target a retry reopened still holds its failed attempt's
+        // findings; the copy below replaces them in this transaction.
+        Self::clear_retry_leftovers(&mut tx, target_scan_id, true).await?;
 
         // Copy findings from the source scan into the target scan id. This
         // runs inside the same transaction so a failure here rolls back the
@@ -1881,6 +2283,7 @@ impl ScanResultService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
+        scan_completed();
         Ok(updated)
     }
 
@@ -1901,6 +2304,10 @@ impl ScanResultService {
     /// `vuln_db` (#3014) is the vulnerability database the scanner graded
     /// against; `None` (no database, or not reported) is stored as NULL in
     /// both `vuln_db_version` and `vuln_db_published_at`.
+    ///
+    /// Returns whether the row was settled: `false` when a queued job's claim
+    /// was recovered for a rerun (see `scan_queue::claim_still_held`), and the
+    /// caller must not act on these totals (#6423).
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_scan(
         &self,
@@ -1917,7 +2324,16 @@ impl ScanResultService {
         pin_identity: Option<&str>,
         scan_completeness_reason: Option<&str>,
         vuln_db: Option<&VulnDbProvenance>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // #6232: a queued job settles its rows only while it holds its claim.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return Ok(false);
+        }
         sqlx::query!(
             r#"
             UPDATE scan_results
@@ -1948,11 +2364,30 @@ impl ScanResultService {
             vuln_db.map(|p| p.version.as_str()),
             vuln_db.and_then(|p| p.published_at),
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        Ok(())
+        // #5942: a row a retry reopened carried the recorded failure until
+        // now; the completion supersedes it. So does a slow worker's verdict
+        // on a row recovery failed on the job's last attempt (#6423).
+        sqlx::query(
+            "UPDATE scan_results SET error_message = NULL \
+             WHERE id = $1 AND status = 'completed' \
+               AND (starts_with(error_message, $2) OR error_message = $3)",
+        )
+        .bind(scan_id)
+        .bind(crate::services::scan_state::RETRYING_AFTER_FAILURE_PREFIX)
+        .bind(crate::services::scan_queue::RECOVERED_SCAN_REASON)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        scan_completed();
+        Ok(true)
     }
 
     /// Mark a scan as failed with an error message and (when known) the
@@ -1967,6 +2402,15 @@ impl ScanResultService {
         scanner_version: Option<&str>,
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
+        // #6232: a queued job settles its rows only while it holds its claim.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return Ok(());
+        }
         sqlx::query!(
             r#"
             UPDATE scan_results
@@ -1980,11 +2424,185 @@ impl ScanResultService {
             scanner_version,
             started_at,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
+        scan_completed();
         Ok(())
+    }
+
+    /// Fail `scan_id` with `error` only if it is still `running`, and return
+    /// the checksum of the bytes it was prepared for (`Some(None)` when the
+    /// row carries none), or `None` when the row is already terminal or gone
+    /// (#5830).
+    ///
+    /// Used for a trigger's pre-allocated rows once the scan has returned:
+    /// a row the scan finished is left alone, and one it never reached ends
+    /// `failed` with its inventory `failed`, as a scanner that errored does,
+    /// instead of sitting `running` until the stuck-scan janitor reaps it.
+    /// `started_at` is kept, so the row still says when the scan was queued.
+    pub async fn fail_scan_if_running(
+        &self,
+        scan_id: Uuid,
+        error: &str,
+    ) -> Result<Option<Option<String>>> {
+        // #6232: a queued job settles its rows only while it holds its claim.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return Ok(None);
+        }
+        // Runtime query (not `query!`) so the `.sqlx/` offline cache needs
+        // no new entry, as in `cleanup_stuck_scans_with_limit`.
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            r#"
+            UPDATE scan_results
+            SET status = 'failed', error_message = $2, completed_at = NOW(),
+                inventory_status = 'failed'
+            WHERE id = $1 AND status = 'running'
+            RETURNING checksum_sha256::text
+            "#,
+        )
+        .bind(scan_id)
+        .bind(error)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if row.is_some() {
+            scan_completed();
+        }
+        Ok(row.map(|(checksum,)| checksum))
+    }
+
+    /// Put a trigger's pre-allocated row that an earlier attempt of the same
+    /// queued job left `failed` back to `running` before the retry uses it
+    /// (#5942):
+    ///
+    /// - `started_at` moves to now, so the stuck-scan janitor (which reaps by
+    ///   `started_at`) times the retry from its own start, not from the first
+    ///   attempt or the queue time;
+    /// - the `failed` inventory is cleared. The completion time is KEPT (the
+    ///   failed attempt's): the per-scanner "latest row" readers
+    ///   (`LATEST_PER_SCAN_TYPE_SQL`, the repository coverage windows) order
+    ///   by `completed_at DESC NULLS LAST`, and a NULL would let an older
+    ///   completed row of the same scanner outrank the reopened one, hiding
+    ///   the failure below. The retry's own completion or failure sets it to
+    ///   now;
+    /// - the recorded failure is KEPT, under
+    ///   [`RETRYING_AFTER_FAILURE_PREFIX`](crate::services::scan_state::RETRYING_AFTER_FAILURE_PREFIX):
+    ///   the gates count the row as that failure until the retry completes it
+    ///   or fails it again, so `block_on_fail` neither lets the artifact
+    ///   through nor releases its hold while the retry runs;
+    /// - the attempt's `scan_findings` and `scan_packages` stay until the
+    ///   retry writes its own result ([`Self::create_findings_for_row`],
+    ///   [`Self::convert_to_reused`]), which replaces them in one
+    ///   transaction, so a `max_severity` policy keeps seeing them too.
+    ///
+    /// A row in any other state is left alone. Returns whether it was reopened.
+    pub async fn reopen_failed_scan(&self, scan_id: Uuid) -> Result<bool> {
+        // #6232: a queued job settles its rows only while it holds its claim.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return Ok(false);
+        }
+        // Runtime query, as in `fail_scan_if_running`.
+        let reopened = sqlx::query(
+            r#"
+            UPDATE scan_results
+            SET status = 'running',
+                error_message = $2 || COALESCE(error_message, 'no error recorded'),
+                inventory_status = 'complete', started_at = NOW()
+            WHERE id = $1 AND status = 'failed'
+            "#,
+        )
+        .bind(scan_id)
+        .bind(crate::services::scan_state::RETRYING_AFTER_FAILURE_PREFIX)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(reopened > 0)
+    }
+
+    /// Inside `tx`, holding the row lock: when `scan_id` is a row reopened for
+    /// a retry (#5942), delete the failed attempt's findings and packages, as
+    /// the retry's own result is written in the same transaction. With
+    /// `drop_marker` the retry marker goes too, for a caller that completes
+    /// the row in that transaction; otherwise the marker stays until the
+    /// completion ([`Self::complete_scan`]) or a new failure replaces it, so
+    /// the row never reads as a plain first run in between. Returns whether
+    /// it was such a row.
+    async fn clear_retry_leftovers(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        scan_id: Uuid,
+        drop_marker: bool,
+    ) -> Result<bool> {
+        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let marker: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT error_message FROM scan_results WHERE id = $1 FOR UPDATE")
+                .bind(scan_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        let retrying = marker.and_then(|(m,)| m).is_some_and(|m| {
+            m.starts_with(crate::services::scan_state::RETRYING_AFTER_FAILURE_PREFIX)
+        });
+        if !retrying {
+            return Ok(false);
+        }
+        let drop = "UPDATE scan_results SET error_message = NULL WHERE id = $1";
+        let statements = [
+            "DELETE FROM scan_findings WHERE scan_result_id = $1",
+            "DELETE FROM scan_packages WHERE scan_result_id = $1",
+        ];
+        for sql in statements.into_iter().chain(drop_marker.then_some(drop)) {
+            sqlx::query(sql)
+                .bind(scan_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(true)
+    }
+
+    /// [`Self::create_findings`] for a trigger's pre-allocated row: when an
+    /// earlier attempt's retry reopened it (#5942), its leftover findings and
+    /// packages are replaced, in one transaction, by this attempt's findings,
+    /// so the row never holds both attempts' and never holds neither.
+    pub async fn create_findings_for_row(
+        &self,
+        scan_result_id: Uuid,
+        artifact_id: Uuid,
+        findings: &[RawFinding],
+    ) -> Result<()> {
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::clear_retry_leftovers(&mut tx, scan_result_id, false).await?;
+        insert_findings(&mut *tx, scan_result_id, artifact_id, findings).await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Mark a scan as `not_applicable` (#1470): the scanner does not apply to
@@ -2001,6 +2619,15 @@ impl ScanResultService {
         reason: &str,
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
+        // #6232: a queued job settles its rows only while it holds its claim.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return Ok(());
+        }
         sqlx::query!(
             r#"
             UPDATE scan_results
@@ -2012,10 +2639,14 @@ impl ScanResultService {
             reason,
             started_at,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
+        scan_completed();
         Ok(())
     }
 
@@ -2056,6 +2687,7 @@ impl ScanResultService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        scan_completed();
         Ok(result)
     }
 
@@ -2671,22 +3303,64 @@ impl ScanResultService {
     /// Recalculations of one repository are serialized (#5006). Every caller
     /// (scan completion, the delete refresher, triage changes, the ingest
     /// handler) goes through here, and two scans of one repository often
-    /// finish together. Each attempt runs under a per-repository
-    /// transaction-scoped advisory lock, and an attempt that hits a
-    /// serialization failure is retried, so the stored score always comes
-    /// from a snapshot that includes every recalculation committed before it.
-    /// Before #5006 the loser of such a race returned 40001, and the winner's
-    /// score, computed before the loser's scan had committed, stayed until
-    /// the next scan or delete in the repository.
+    /// finish together. A recalculation holds a per-repository advisory lock
+    /// while it reads and writes, and an attempt that hits a serialization
+    /// failure is retried under the same lock, so the stored score always
+    /// comes from a snapshot that includes every recalculation committed
+    /// before it. Before #5006 the loser of such a race returned 40001, and
+    /// the winner's score, computed before the loser's scan had committed,
+    /// stayed until the next scan or delete in the repository.
+    ///
+    /// The lock is taken on the connection (session level) before the
+    /// REPEATABLE READ transaction begins, so the snapshot is always taken
+    /// after the previous holder's commit, and waiters get the lock in the
+    /// order they asked for it. #5007 took a transaction-level lock instead,
+    /// which had to be the transaction's first statement and so came after
+    /// its snapshot: an attempt that found the lock busy had to roll back
+    /// and start over, it counted against the attempt cap, and the last
+    /// attempt computed from the stale snapshot and failed with 40001. A burst
+    /// of 6 or more recalculations of one repository answered 500 (#5891).
+    ///
+    /// Waiters in one process queue on [`score_recalc_turn`] before they take
+    /// a pool connection, so a burst in one repository holds one connection
+    /// per replica, not one per waiter (#6315)
     pub async fn recalculate_score(&self, repository_id: Uuid) -> Result<RepoSecurityScore> {
+        let turn = score_recalc_turn(repository_id).await;
+        let _turn = turn.lock().await;
+        self.recalculate_score_under_advisory_lock(repository_id)
+            .await
+    }
+
+    /// [`Self::recalculate_score`] without the in-process turn: what waiters
+    /// on different replicas run against each other
+    async fn recalculate_score_under_advisory_lock(
+        &self,
+        repository_id: Uuid,
+    ) -> Result<RepoSecurityScore> {
+        let lock_key = score_recalc_lock_key(repository_id);
+        let mut guard = ScoreRecalcLock {
+            conn: Some(
+                self.db
+                    .acquire()
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?,
+            ),
+        };
+        let conn = guard.conn.as_mut().expect("set above");
+        // Autocommit statement: no transaction, so no snapshot is held while
+        // it waits.
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut **conn)
+            .await?;
+
         let mut attempt = 1;
-        loop {
-            let last = attempt >= SCORE_RECALC_MAX_ATTEMPTS;
-            match self.recalculate_score_once(repository_id, last).await {
-                Ok(Some(score)) => return Ok(score),
-                // Another recalculation held the lock; it has finished now.
-                Ok(None) => {}
-                Err(err) if !last && is_score_recalc_conflict(&err) => {
+        let result = loop {
+            match Self::recalculate_score_locked(conn, repository_id).await {
+                Ok(score) => break Ok(score),
+                Err(err)
+                    if attempt < SCORE_RECALC_MAX_ATTEMPTS && is_score_recalc_conflict(&err) =>
+                {
                     let jitter: f64 = rand::random();
                     let base_ms = 20 * u64::from(attempt);
                     let jitter_ms = (base_ms as f64 * jitter).round() as u64;
@@ -2697,23 +3371,40 @@ impl ScanResultService {
                         "security score recalculation hit a serialization conflict; retrying"
                     );
                 }
-                Err(err) => return Err(err),
+                Err(err) => break Err(err),
             }
             attempt += 1;
+        };
+
+        // A failed attempt's transaction is rolled back before this runs
+        // (sqlx flushes the queued ROLLBACK first).
+        match sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .fetch_one(&mut **conn)
+            .await
+        {
+            // Released: the connection can go back to the pool.
+            Ok(true) => guard.release(),
+            // The guard closes the connection, which releases the lock.
+            Ok(false) => tracing::warn!(
+                %repository_id,
+                "security score lock was not held at unlock; closing the connection"
+            ),
+            Err(e) => tracing::warn!(
+                %repository_id,
+                error = %e,
+                "could not release the security score lock; closing the connection"
+            ),
         }
+        result
     }
 
-    /// One attempt of [`Self::recalculate_score`]. Returns `Ok(None)` when
-    /// another recalculation of the repository held the lock: this attempt
-    /// waited for it to finish and gave up its snapshot, which predates that
-    /// recalculation's commit, so the caller starts over with a fresh one.
-    /// With `wait_for_lock` the attempt waits for the lock and computes in
-    /// any case (the last attempt).
-    async fn recalculate_score_once(
-        &self,
+    /// One attempt of [`Self::recalculate_score`], run on `conn` while it
+    /// holds the repository's score lock.
+    async fn recalculate_score_locked(
+        conn: &mut sqlx::PgConnection,
         repository_id: Uuid,
-        wait_for_lock: bool,
-    ) -> Result<Option<RepoSecurityScore>> {
+    ) -> Result<RepoSecurityScore> {
         // Wrap the three sequential queries (counts, last_scan_at, upsert)
         // in a single REPEATABLE READ transaction so all three statements
         // observe the same snapshot. The default sqlx transaction is
@@ -2723,9 +3414,7 @@ impl ScanResultService {
         // #1059 was filed to close. REPEATABLE READ pins the snapshot at
         // the first statement and forces the whole tx to read from there.
         // Same race pattern as #1035 (copy_scan_results); see #1059.
-        let mut tx = self
-            .db
-            .begin()
+        let mut tx = sqlx::Connection::begin(conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
         // Use runtime sqlx::query (not the compile-checked macro): the
@@ -2735,34 +3424,6 @@ impl ScanResultService {
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // #5006: serialize recalculations of this repository. Under
-        // REPEATABLE READ the snapshot is taken when the first statement
-        // starts, which is the lock statement itself, so an attempt that had
-        // to wait for the lock would read from before the holder's commit.
-        // Take the lock without waiting; when it is busy, wait for the holder
-        // to finish and start over with a fresh snapshot.
-        let lock_key = score_recalc_lock_key(repository_id);
-        if wait_for_lock {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(&lock_key)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            let acquired: bool =
-                sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                    .bind(&lock_key)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if !acquired {
-                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                    .bind(&lock_key)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.rollback().await?;
-                return Ok(None);
-            }
-        }
 
         // #4338: the shared definition of open vulnerabilities by severity
         // (latest completed scan per (artifact, scan type), one per
@@ -2938,10 +3599,22 @@ impl ScanResultService {
             failed: failed_count,
             uncataloged: uncataloged_count,
         };
+        // #4994: the repository's uncataloged policy, read in the same snapshot.
+        let uncataloged_policy: Option<String> =
+            sqlx::query_scalar("SELECT uncataloged_policy FROM repositories WHERE id = $1")
+                .bind(repository_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        let uncataloged_policy = uncataloged_policy
+            .as_deref()
+            .map(UncatalogedPolicy::from_db)
+            .unwrap_or_default();
         let status = repository_grade_status(
             &coverage,
             assessed_any_count > 0,
             critical + high + medium + low + acknowledged + total > 0,
+            uncataloged_policy,
         );
         let rated = rated_grade_letter(grade, status);
         let as_i32 = |n: i64| i32::try_from(n).unwrap_or(i32::MAX);
@@ -3022,7 +3695,7 @@ impl ScanResultService {
         // failure is recognized and retried (#5006).
         tx.commit().await?;
 
-        Ok(Some(result))
+        Ok(result)
     }
 
     /// Get the current security score for a repository.
@@ -3213,7 +3886,8 @@ impl ScanResultService {
             SELECT DISTINCT psr.checksum_sha256, r.format::text AS format,
                    psr.max_severity,
                    sc.proxy_scan_action, sc.block_on_policy_violation,
-                   sc.severity_threshold
+                   sc.severity_threshold, sc.cvss_threshold,
+                   psr.max_cvss_score, psr.max_unscored_severity
             FROM scan_configs sc
             JOIN repositories r ON r.id = sc.repository_id
             JOIN LATERAL (
@@ -3284,17 +3958,74 @@ impl ScanResultService {
         &self,
         repository_key: Option<&str>,
     ) -> Result<Vec<ProxyBlockedEntry>> {
-        let mut rows = self.cached_vulnerable_proxy_entries(repository_key).await?;
+        let mut rows = self
+            .cached_vulnerable_proxy_entries(repository_key, None, PROXY_BLOCKED_CANDIDATE_CAP)
+            .await?;
         rows.retain(|r| {
             proxy_gate_refuses(
                 &r.repository_format,
                 r.block_on_policy_violation,
                 &r.severity_threshold,
                 &r.proxy_scan_action,
-                r.max_severity.as_deref(),
+                r.cvss_threshold,
+                r.grade(),
             )
         });
         Ok(rows)
+    }
+
+    /// One keyset page of [`Self::list_blocked_proxy_entries`] (#4987): up to
+    /// `limit` refused entries after `after`, in the same order. Reads the
+    /// candidates from the resume key on in batches, so a page costs what it
+    /// examines, not a read of the whole list; a page examines at most
+    /// [`PROXY_BLOCKED_PAGE_EXAMINE_BUDGET`] candidates and may come back short
+    /// with a resume key. Rows that appear or disappear between pages never
+    /// shift the next page, as an offset would.
+    pub async fn list_blocked_proxy_entries_page(
+        &self,
+        repository_key: Option<&str>,
+        after: Option<&ProxyBlockedKey>,
+        limit: usize,
+    ) -> Result<ProxyBlockedPage> {
+        let limit = limit.max(1);
+        let mut page = ProxyBlockedPage::default();
+        let mut cursor = after.cloned();
+        let mut examined = 0usize;
+        loop {
+            let batch = self
+                .cached_vulnerable_proxy_entries(
+                    repository_key,
+                    cursor.as_ref(),
+                    PROXY_BLOCKED_PAGE_BATCH,
+                )
+                .await?;
+            let exhausted = (batch.len() as i64) < PROXY_BLOCKED_PAGE_BATCH;
+            for entry in batch {
+                examined += 1;
+                cursor = Some(ProxyBlockedKey::of(&entry));
+                if proxy_gate_refuses(
+                    &entry.repository_format,
+                    entry.block_on_policy_violation,
+                    &entry.severity_threshold,
+                    &entry.proxy_scan_action,
+                    entry.cvss_threshold,
+                    entry.grade(),
+                ) {
+                    page.entries.push(entry);
+                    if page.entries.len() >= limit {
+                        page.resume_after = cursor;
+                        return Ok(page);
+                    }
+                }
+            }
+            if exhausted {
+                return Ok(page);
+            }
+            if examined >= PROXY_BLOCKED_PAGE_EXAMINE_BUDGET {
+                page.resume_after = cursor;
+                return Ok(page);
+            }
+        }
     }
 
     /// Every proxied path a repository's proxy scan gate would refuse if it
@@ -3304,13 +4035,16 @@ impl ScanResultService {
         &self,
         repository_key: Option<&str>,
     ) -> Result<Vec<ProxyBlockedEntry>> {
-        let mut rows = self.cached_vulnerable_proxy_entries(repository_key).await?;
+        let mut rows = self
+            .cached_vulnerable_proxy_entries(repository_key, None, PROXY_BLOCKED_CANDIDATE_CAP)
+            .await?;
         rows.retain(|r| {
             proxy_gate_would_refuse(
                 &r.repository_format,
                 r.block_on_policy_violation,
                 &r.severity_threshold,
-                r.max_severity.as_deref(),
+                r.cvss_threshold,
+                r.grade(),
             )
         });
         Ok(rows)
@@ -3383,10 +4117,13 @@ impl ScanResultService {
     }
 
     /// Fresh `vulnerable` verdicts on cached paths of scanning repositories,
-    /// ordered by repository key then path, before any gate decides.
+    /// ordered by repository key, path and digest, before any gate decides:
+    /// at most `limit`, after `after` when given (#4987).
     async fn cached_vulnerable_proxy_entries(
         &self,
         repository_key: Option<&str>,
+        after: Option<&ProxyBlockedKey>,
+        limit: i64,
     ) -> Result<Vec<ProxyBlockedEntry>> {
         let rows: Vec<ProxyBlockedEntry> = sqlx::query_as(
             r#"
@@ -3396,7 +4133,8 @@ impl ScanResultService {
                    psr.findings_count, psr.critical_count, psr.high_count,
                    psr.medium_count, psr.low_count, psr.scanned_at,
                    sc.block_on_policy_violation, sc.severity_threshold,
-                   sc.proxy_scan_action
+                   sc.proxy_scan_action, sc.cvss_threshold,
+                   psr.max_cvss_score, psr.max_unscored_severity
             FROM scan_configs sc
             JOIN repositories r ON r.id = sc.repository_id
             JOIN LATERAL (
@@ -3418,18 +4156,23 @@ impl ScanResultService {
             WHERE sc.scan_on_proxy
               AND r.repo_type IN ('remote', 'virtual')
               AND ($3::text IS NULL OR r.key = $3)
-            ORDER BY r.key, cached.path
+              AND ($5::text IS NULL
+                   OR (r.key, cached.path, psr.checksum_sha256) > ($5, $6, $7))
+            ORDER BY r.key, cached.path, psr.checksum_sha256
             LIMIT $4
             "#,
         )
         .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
         .bind(crate::services::scanner_service::DEDUP_TTL_DAYS)
         .bind(repository_key)
-        .bind(PROXY_BLOCKED_CANDIDATE_CAP)
+        .bind(limit)
+        .bind(after.map(|k| k.repository_key.as_str()))
+        .bind(after.map(|k| k.path.as_str()))
+        .bind(after.map(|k| k.checksum_sha256.as_str()))
         .fetch_all(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        if rows.len() as i64 >= PROXY_BLOCKED_CANDIDATE_CAP {
+        if after.is_none() && rows.len() as i64 >= PROXY_BLOCKED_CANDIDATE_CAP {
             tracing::warn!(
                 cap = PROXY_BLOCKED_CANDIDATE_CAP,
                 "blocked proxy listing reached its candidate cap; later repositories are not listed"
@@ -3437,6 +4180,16 @@ impl ScanResultService {
         }
         Ok(rows)
     }
+}
+
+/// A scan reached a terminal state (completed, reused, failed, not
+/// applicable), which can move a scan policy's decision on its artifact
+/// (`block_unscanned`, `block_on_fail`, the severity thresholds): drop the
+/// generated listings' cached decisions so they follow it at once instead of
+/// within their TTL (#4987). Process-local; another replica's caches expire
+/// on their TTL.
+fn scan_completed() {
+    crate::services::quarantine_service::invalidate_listing_decisions();
 }
 
 /// Longest `scan_findings.cve_id` the column holds, in characters
@@ -3793,7 +4546,54 @@ mod tests {
             proxy_scan_action: action.to_string(),
             block_on_policy_violation,
             severity_threshold: threshold.to_string(),
+            cvss_threshold: None,
+            max_cvss_score: None,
+            max_unscored_severity: None,
         }
+    }
+
+    /// #5263: the count grades a verdict on its CVSS summary under a
+    /// repository's numeric threshold, as the gate does: the same digest is
+    /// blocked by the repository whose threshold it reaches and not by the
+    /// one whose threshold it is below, and a verdict with no summary counts
+    /// as blocked under a numeric threshold.
+    #[test]
+    fn test_count_blocked_proxy_digests_follows_a_cvss_threshold() {
+        let candidate =
+            |digest: &str, threshold: Option<f64>, score: Option<f64>| ProxyBlockCandidate {
+                cvss_threshold: threshold,
+                max_cvss_score: score,
+                ..block_candidate(digest, Some("high"), "fail_open", true, "critical")
+            };
+        // Scored 7.5: below 8.0, at or above 7.0.
+        assert_eq!(
+            count_blocked_proxy_digests(&[candidate("a", Some(8.0), Some(7.5))]),
+            0
+        );
+        assert_eq!(
+            count_blocked_proxy_digests(&[
+                candidate("a", Some(8.0), Some(7.5)),
+                candidate("a", Some(7.0), Some(7.5)),
+            ]),
+            1
+        );
+        // No numeric threshold: the `critical` severity threshold serves a
+        // `high`, whatever its score.
+        assert_eq!(
+            count_blocked_proxy_digests(&[candidate("b", None, Some(9.8))]),
+            0
+        );
+        // No CVSS summary on the verdict: not known to be below the number.
+        assert_eq!(
+            count_blocked_proxy_digests(&[candidate("c", Some(8.0), None)]),
+            1
+        );
+        // An unscored `high` is graded by the severity threshold (`critical`).
+        let unscored = ProxyBlockCandidate {
+            max_unscored_severity: Some("high".to_string()),
+            ..candidate("d", Some(8.0), None)
+        };
+        assert_eq!(count_blocked_proxy_digests(&[unscored]), 0);
     }
 
     /// #4380: the dashboard counts a proxied verdict as blocked exactly when
@@ -3845,16 +4645,26 @@ mod tests {
                         None,
                     ] {
                         let ctx = format!("{format} {block} {threshold} {severity:?}");
-                        let would = proxy_gate_would_refuse(format, block, threshold, severity);
+                        let grade = crate::services::proxy_scan_service::VerdictGrade::from_stored(
+                            severity, None, None,
+                        );
+                        let would = proxy_gate_would_refuse(format, block, threshold, None, grade);
                         for action in ["fail_open", "fail_closed"] {
                             assert_eq!(
                                 would,
-                                proxy_gate_refuses(format, block, threshold, action, severity),
+                                proxy_gate_refuses(format, block, threshold, action, None, grade),
                                 "{ctx}: an enforcing repository lists exactly the preview"
                             );
                         }
                         assert!(
-                            !proxy_gate_refuses(format, block, threshold, "record_only", severity),
+                            !proxy_gate_refuses(
+                                format,
+                                block,
+                                threshold,
+                                "record_only",
+                                None,
+                                grade
+                            ),
                             "{ctx}: record-only itself keeps refusing nothing"
                         );
 
@@ -3871,8 +4681,11 @@ mod tests {
                             max_severity: severity.map(str::to_string),
                             scanner_version: Some("v".to_string()),
                             scanned_at: now,
+                            max_cvss_score: None,
+                            max_unscored_severity: None,
                         };
-                        let gate = proxy_severity_gate_for_row(block, threshold, "fail_closed");
+                        let gate =
+                            proxy_severity_gate_for_row(block, threshold, "fail_closed", None);
                         let enforced = crate::formats::format_key_enforces_scan_on_proxy(format);
                         for action in [ProxyScanAction::FailOpen, ProxyScanAction::FailClosed] {
                             assert_eq!(
@@ -4237,6 +5050,7 @@ mod tests {
             source: Some("trivy".to_string()),
             source_url: Some("https://nvd.nist.gov/vuln/detail/CVE-2024-1234".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         assert_eq!(finding.severity, Severity::Critical);
         assert_eq!(finding.title, "CVE-2024-1234");
@@ -4255,6 +5069,7 @@ mod tests {
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         assert_eq!(finding.severity, Severity::Info);
         assert!(finding.description.is_none());
@@ -4276,6 +5091,7 @@ mod tests {
             source: Some("trivy".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         }
     }
 
@@ -4866,17 +5682,17 @@ mod tests {
             ..ScoreCoverage::default()
         };
         assert_eq!(
-            repository_grade_status(&failed_only, false, false),
+            repository_grade_status(&failed_only, false, false, UncatalogedPolicy::Fail),
             GradeStatus::Unrated
         );
         // One scanner cataloged the artifact, another failed on it.
         assert_eq!(
-            repository_grade_status(&failed_only, true, false),
+            repository_grade_status(&failed_only, true, false, UncatalogedPolicy::Fail),
             GradeStatus::Incomplete
         );
         // Findings of an earlier completed scan, latest rescan failed.
         assert_eq!(
-            repository_grade_status(&failed_only, false, true),
+            repository_grade_status(&failed_only, false, true, UncatalogedPolicy::Fail),
             GradeStatus::Incomplete
         );
         let rated = ScoreCoverage {
@@ -4886,7 +5702,7 @@ mod tests {
             ..ScoreCoverage::default()
         };
         assert_eq!(
-            repository_grade_status(&rated, true, true),
+            repository_grade_status(&rated, true, true, UncatalogedPolicy::Fail),
             GradeStatus::Rated
         );
     }
@@ -5059,6 +5875,7 @@ mod tests {
                     source: Some(scan_type.to_string()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    cvss: None,
                 })
                 .collect();
             svc.create_findings(scan.id, artifact_id, &raw)
@@ -5296,6 +6113,7 @@ mod tests {
                     source: Some("test".to_string()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    cvss: None,
                 }],
             )
             .await
@@ -5419,6 +6237,7 @@ mod tests {
                 source: Some("osv".to_string()),
                 source_url: None,
                 finding_class: class,
+                cvss: None,
             }
         }
 
@@ -6241,6 +7060,647 @@ mod tests {
             cleanup_repo(&pool, only_failed).await;
         }
 
+        async fn set_uncataloged_policy_4994(pool: &PgPool, repo_id: Uuid, policy: &str) {
+            sqlx::query("UPDATE repositories SET uncataloged_policy = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(policy)
+                .execute(pool)
+                .await
+                .expect("set uncataloged_policy");
+        }
+
+        /// An artifact with one completed scan of `completeness`.
+        async fn scanned_artifact_4994(
+            pool: &PgPool,
+            svc: &ScanResultService,
+            repo_id: Uuid,
+            suffix: &str,
+            completeness: &str,
+        ) -> Uuid {
+            let (id, _) = insert_test_artifact(pool, repo_id, suffix).await;
+            let s = svc
+                .create_scan_result(id, repo_id, "dependency")
+                .await
+                .expect("create scan");
+            complete_as_4336(svc, s.id, completeness).await;
+            id
+        }
+
+        /// #4994 item 3: under `uncataloged_policy = warn` an archive no
+        /// scanner could catalog counts as assessed, so a repository of plain
+        /// archives is `rated`; it is still counted and flagged. `fail`, the
+        /// default, keeps the #4336 status.
+        #[tokio::test]
+        async fn uncataloged_policy_warn_rates_plain_archives_4994() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            scanned_artifact_4994(&pool, &svc, repo_id, "docs", "not_cataloged").await;
+
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!(score.status(), GradeStatus::Unrated, "fail is the default");
+
+            set_uncataloged_policy_4994(&pool, repo_id, "warn").await;
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!(score.status(), GradeStatus::Rated);
+            assert!(
+                score.display_grade().is_some(),
+                "a rated repository has a letter"
+            );
+            assert!(score.has_uncataloged_scan, "still flagged");
+            assert_eq!(score.coverage().expect("coverage").uncataloged, 1);
+
+            // With a cataloged artifact beside it: incomplete under fail,
+            // rated under warn.
+            scanned_artifact_4994(&pool, &svc, repo_id, "jar", "complete").await;
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!(score.status(), GradeStatus::Rated);
+            set_uncataloged_policy_4994(&pool, repo_id, "fail").await;
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!(score.status(), GradeStatus::Incomplete);
+
+            // A failed scan is never relaxed by warn.
+            set_uncataloged_policy_4994(&pool, repo_id, "warn").await;
+            let (img, _) = insert_test_artifact(&pool, repo_id, "img").await;
+            let f = svc
+                .create_scan_result(img, repo_id, "image")
+                .await
+                .expect("create");
+            svc.fail_scan(f.id, "scanner error", Some("t"), chrono::Utc::now())
+                .await
+                .expect("fail");
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!(score.status(), GradeStatus::Incomplete);
+
+            // The column refuses anything but fail and warn (no `ignore`).
+            let ignore =
+                sqlx::query("UPDATE repositories SET uncataloged_policy = 'ignore' WHERE id = $1")
+                    .bind(repo_id)
+                    .execute(&pool)
+                    .await;
+            assert!(ignore.is_err(), "ignore must be refused: {ignore:?}");
+            cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// #4994 item 4: one call lists the artifacts behind the coverage
+        /// counts, by the same per-artifact rule, with each artifact's latest
+        /// scans and why they did not assess it.
+        #[tokio::test]
+        async fn coverage_listing_names_the_artifacts_behind_the_counts_4994() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let docs = scanned_artifact_4994(&pool, &svc, repo_id, "docs", "not_cataloged").await;
+            let jar = scanned_artifact_4994(&pool, &svc, repo_id, "jar", "complete").await;
+            let iso = scanned_artifact_4994(&pool, &svc, repo_id, "iso", "partial").await;
+            let (img, _) = insert_test_artifact(&pool, repo_id, "img").await;
+            let f = svc
+                .create_scan_result(img, repo_id, "image")
+                .await
+                .expect("create");
+            svc.fail_scan(f.id, "scanner error", Some("t"), chrono::Utc::now())
+                .await
+                .expect("fail");
+            let (fresh, _) = insert_test_artifact(&pool, repo_id, "fresh").await;
+
+            let default = CoverageStatus::parse_filter(None).expect("default filter");
+            let listing = list_coverage_artifacts(&pool, repo_id, &default, 100, 0)
+                .await
+                .expect("list");
+            let by_id = |id: Uuid| {
+                listing
+                    .items
+                    .iter()
+                    .find(|a| a.artifact_id == id)
+                    .map(|a| a.coverage_status)
+            };
+            assert_eq!(listing.total, 3);
+            assert_eq!(by_id(docs), Some(CoverageStatus::Uncataloged));
+            assert_eq!(by_id(iso), Some(CoverageStatus::Partial));
+            assert_eq!(by_id(img), Some(CoverageStatus::Failed));
+            assert_eq!(by_id(jar), None, "fully assessed is not listed by default");
+            assert_eq!(by_id(fresh), None);
+            let failed = listing.items.iter().find(|a| a.artifact_id == img).unwrap();
+            assert_eq!(failed.scans.len(), 1);
+            assert_eq!(failed.scans[0].status, "failed");
+            assert_eq!(failed.scans[0].reason.as_deref(), Some("scanner error"));
+            let uncataloged = listing
+                .items
+                .iter()
+                .find(|a| a.artifact_id == docs)
+                .unwrap();
+            assert_eq!(
+                uncataloged.scans[0].scan_completeness.as_deref(),
+                Some("not_cataloged")
+            );
+
+            // The live counts agree with the stored coverage.
+            let cov = svc
+                .recalculate_score(repo_id)
+                .await
+                .expect("recalculate")
+                .coverage()
+                .expect("coverage");
+            let n = |s: CoverageStatus| listing.counts[s.as_str()];
+            assert_eq!(n(CoverageStatus::Failed), cov.failed);
+            assert_eq!(n(CoverageStatus::Uncataloged), cov.uncataloged);
+            assert_eq!(n(CoverageStatus::Partial), cov.partial);
+            assert_eq!(
+                n(CoverageStatus::Cataloged) + n(CoverageStatus::Partial),
+                cov.cataloged
+            );
+            assert_eq!(n(CoverageStatus::Unscanned), cov.artifacts - cov.scanned);
+
+            // An explicit filter, and paging.
+            let only = CoverageStatus::parse_filter(Some("cataloged,unscanned")).expect("filter");
+            let listing = list_coverage_artifacts(&pool, repo_id, &only, 1, 0)
+                .await
+                .expect("list");
+            assert_eq!((listing.total, listing.items.len()), (2, 1));
+            assert!(CoverageStatus::parse_filter(Some("ignored")).is_err());
+            cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// Health score row the quality gate and the promotion rule read: a
+        /// perfect score, so only the grade-status check can fail them.
+        async fn perfect_health_4994(pool: &PgPool, artifact_id: Uuid) {
+            sqlx::query(
+                "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                    security_score, total_issues, critical_issues, checks_passed, checks_total) \
+                 VALUES ($1, 100, 'A', 100, 0, 0, 0, 0)",
+            )
+            .bind(artifact_id)
+            .execute(pool)
+            .await
+            .expect("insert health score");
+        }
+
+        /// #4994 item 1: a quality gate's `min_security_score` and a
+        /// promotion rule's `min_health_score` pass a score of 100, which is
+        /// what a repository whose scans cataloged nothing has. They now fail
+        /// closed on `unrated` and `incomplete` by default, and
+        /// `accepted_grade_status` relaxes them.
+        #[tokio::test]
+        async fn gates_and_rules_fail_closed_on_grade_status_4994() {
+            use crate::models::security::AcceptedGradeStatus;
+            use crate::services::promotion_rule_service::{
+                CreatePromotionRuleInput, PromotionRuleService, UpdatePromotionRuleInput,
+            };
+            use crate::services::quality_check_service::{
+                CreateQualityGateInput, QualityCheckService, UpdateQualityGateInput,
+            };
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let target = insert_test_repo(&pool).await;
+            let docs = scanned_artifact_4994(&pool, &svc, repo_id, "docs", "not_cataloged").await;
+            perfect_health_4994(&pool, docs).await;
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!((score.score, score.status()), (100, GradeStatus::Unrated));
+
+            let qc = QualityCheckService::new(pool.clone());
+            let gate = qc
+                .create_gate(CreateQualityGateInput {
+                    repository_id: Some(repo_id),
+                    name: format!("gate-4994-{}", repo_id.as_simple()),
+                    description: None,
+                    min_health_score: None,
+                    min_security_score: Some(50),
+                    min_quality_score: None,
+                    min_metadata_score: None,
+                    max_critical_issues: None,
+                    max_high_issues: None,
+                    max_medium_issues: None,
+                    required_checks: vec![],
+                    enforce_on_promotion: true,
+                    enforce_on_download: false,
+                    action: "block".to_string(),
+                    accepted_grade_status: AcceptedGradeStatus::default(),
+                })
+                .await
+                .expect("create gate");
+            assert_eq!(
+                gate.accepted_grade_status, "rated",
+                "the default is explicit"
+            );
+            let relax = |to: AcceptedGradeStatus| UpdateQualityGateInput {
+                name: None,
+                description: None,
+                min_health_score: None,
+                min_security_score: None,
+                min_quality_score: None,
+                min_metadata_score: None,
+                max_critical_issues: None,
+                max_high_issues: None,
+                max_medium_issues: None,
+                required_checks: None,
+                enforce_on_promotion: None,
+                enforce_on_download: None,
+                action: None,
+                is_enabled: None,
+                accepted_grade_status: Some(to),
+            };
+            let grade_violation = |eval: &crate::models::quality::QualityGateEvaluation| {
+                eval.violations
+                    .iter()
+                    .find(|v| v.rule == "grade_status")
+                    .cloned()
+            };
+
+            let eval = qc.evaluate_quality_gate(docs, repo_id).await.expect("eval");
+            assert!(
+                !eval.passed,
+                "score 100 of an unrated repository must not pass"
+            );
+            let v = grade_violation(&eval).expect("grade_status violation");
+            assert_eq!(
+                (v.expected.as_str(), v.actual.as_str()),
+                ("rated", "unrated")
+            );
+            assert!(
+                v.message.contains("1 could not be cataloged"),
+                "{}",
+                v.message
+            );
+
+            qc.update_gate(gate.id, relax(AcceptedGradeStatus::Incomplete))
+                .await
+                .expect("relax");
+            let eval = qc.evaluate_quality_gate(docs, repo_id).await.expect("eval");
+            assert!(!eval.passed, "incomplete still refuses unrated");
+
+            // Something assessed beside it: incomplete, which `incomplete` accepts
+            // and `rated` does not.
+            scanned_artifact_4994(&pool, &svc, repo_id, "jar", "complete").await;
+            svc.recalculate_score(repo_id).await.expect("recalculate");
+            let eval = qc.evaluate_quality_gate(docs, repo_id).await.expect("eval");
+            assert!(
+                eval.passed,
+                "incomplete accepts incomplete: {:?}",
+                eval.violations
+            );
+            qc.update_gate(gate.id, relax(AcceptedGradeStatus::Rated))
+                .await
+                .expect("tighten");
+            let eval = qc.evaluate_quality_gate(docs, repo_id).await.expect("eval");
+            assert!(!eval.passed, "rated refuses incomplete");
+            qc.update_gate(gate.id, relax(AcceptedGradeStatus::Any))
+                .await
+                .expect("relax");
+            let eval = qc.evaluate_quality_gate(docs, repo_id).await.expect("eval");
+            assert!(eval.passed, "any: the score alone decides, as before 1.12");
+
+            // The promotion rule's min_health_score, the same way.
+            let rules = PromotionRuleService::new(pool.clone());
+            let rule = rules
+                .create(CreatePromotionRuleInput {
+                    name: format!("rule-4994-{}", repo_id.as_simple()),
+                    source_repo_id: repo_id,
+                    target_repo_id: target,
+                    is_enabled: true,
+                    max_cve_severity: None,
+                    allowed_licenses: None,
+                    require_signature: false,
+                    min_staging_hours: None,
+                    max_artifact_age_days: None,
+                    min_health_score: Some(50),
+                    auto_promote: false,
+                    accepted_grade_status: AcceptedGradeStatus::default(),
+                })
+                .await
+                .expect("create rule");
+            assert_eq!(rule.accepted_grade_status, "rated");
+            let eval = rules
+                .evaluate_artifact(docs, &rule, false)
+                .await
+                .expect("eval");
+            assert!(!eval.passed, "rated refuses incomplete");
+            assert!(
+                eval.violations
+                    .iter()
+                    .any(|v| v.contains("grade status is incomplete")),
+                "{:?}",
+                eval.violations
+            );
+            let rule = rules
+                .update(
+                    rule.id,
+                    UpdatePromotionRuleInput {
+                        name: None,
+                        is_enabled: None,
+                        max_cve_severity: None,
+                        allowed_licenses: None,
+                        require_signature: None,
+                        min_staging_hours: None,
+                        max_artifact_age_days: None,
+                        min_health_score: None,
+                        auto_promote: None,
+                        accepted_grade_status: Some(AcceptedGradeStatus::Incomplete),
+                    },
+                )
+                .await
+                .expect("relax rule");
+            let eval = rules
+                .evaluate_artifact(docs, &rule, false)
+                .await
+                .expect("eval");
+            assert!(eval.passed, "{:?}", eval.violations);
+
+            // A repository with no score at all is unrated.
+            let empty = insert_test_repo(&pool).await;
+            let (bare, _) = insert_test_artifact(&pool, empty, "bare").await;
+            let state = repo_grade_state_of_artifact(&pool, bare)
+                .await
+                .expect("state");
+            assert_eq!(state.status, GradeStatus::Unrated);
+            assert!(state.violation(AcceptedGradeStatus::Incomplete).is_some());
+            assert!(state.violation(AcceptedGradeStatus::Any).is_none());
+            cleanup_repo(&pool, empty).await;
+            cleanup_repo(&pool, repo_id).await;
+            cleanup_repo(&pool, target).await;
+        }
+
+        /// #4994: migration 361 gives every gate and rule that exists at
+        /// upgrade `accepted_grade_status = 'any'` (the 1.11 behaviour), and
+        /// every row created afterwards without the field `rated`. The
+        /// migration is replayed against pre-upgrade copies of the tables in
+        /// a scratch schema, inside a transaction that is rolled back.
+        #[tokio::test]
+        async fn migration_361_existing_rows_any_new_rows_rated_4994() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            // The migrated schema: the column default for new rows.
+            for table in ["quality_gates", "promotion_rules"] {
+                let default: Option<String> = sqlx::query_scalar(
+                    "SELECT column_default FROM information_schema.columns \
+                     WHERE table_schema = current_schema() AND table_name = $1 \
+                       AND column_name = 'accepted_grade_status'",
+                )
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .expect("column default");
+                assert_eq!(default.as_deref(), Some("'rated'::text"), "{table}");
+            }
+
+            let schema = format!("m361_{}", Uuid::new_v4().simple());
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}; \
+                 CREATE TABLE quality_gates (id INT PRIMARY KEY); \
+                 CREATE TABLE promotion_rules (id INT PRIMARY KEY); \
+                 CREATE TABLE scan_policies (id INT PRIMARY KEY); \
+                 CREATE TABLE repositories (id INT PRIMARY KEY); \
+                 INSERT INTO quality_gates (id) VALUES (1); \
+                 INSERT INTO promotion_rules (id) VALUES (1);"
+            )))
+            .execute(&mut *tx)
+            .await
+            .expect("pre-upgrade tables");
+            sqlx::raw_sql(include_str!(
+                "../../migrations/361_grade_status_enforcement.sql"
+            ))
+            .execute(&mut *tx)
+            .await
+            .expect("apply migration 361");
+            sqlx::raw_sql(
+                "INSERT INTO quality_gates (id) VALUES (2); \
+                 INSERT INTO promotion_rules (id) VALUES (2);",
+            )
+            .execute(&mut *tx)
+            .await
+            .expect("post-upgrade rows");
+            for table in ["quality_gates", "promotion_rules"] {
+                let rows: Vec<(i32, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT id, accepted_grade_status FROM {schema}.{table} ORDER BY id"
+                )))
+                .fetch_all(&mut *tx)
+                .await
+                .expect("read back");
+                assert_eq!(
+                    rows,
+                    vec![(1, "any".to_string()), (2, "rated".to_string())],
+                    "{table}: existing row any, new row rated"
+                );
+            }
+            tx.rollback().await.expect("rollback");
+        }
+
+        /// #4994 review: a promotion rule checks the grade status only when
+        /// the artifact has a health score, like a quality gate, which skips
+        /// an artifact with none (#4156). Before the fix a rule refused such
+        /// an artifact in an unrated repository, which 1.11 passed.
+        #[tokio::test]
+        async fn rules_skip_grade_status_without_health_score_like_gates_4994() {
+            use crate::models::security::AcceptedGradeStatus;
+            use crate::services::promotion_rule_service::{
+                CreatePromotionRuleInput, PromotionRuleService,
+            };
+            use crate::services::quality_check_service::{
+                CreateQualityGateInput, QualityCheckService,
+            };
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let target = insert_test_repo(&pool).await;
+            // Unrated repository; the artifact has no health score yet.
+            let docs = scanned_artifact_4994(&pool, &svc, repo_id, "docs", "not_cataloged").await;
+            let score = svc.recalculate_score(repo_id).await.expect("recalculate");
+            assert_eq!(score.status(), GradeStatus::Unrated);
+
+            // The gate skips it: no health score is NotFound (#4156).
+            let qc = QualityCheckService::new(pool.clone());
+            qc.create_gate(CreateQualityGateInput {
+                repository_id: Some(repo_id),
+                name: format!("gate-4994-nohs-{}", repo_id.as_simple()),
+                description: None,
+                min_health_score: Some(50),
+                min_security_score: None,
+                min_quality_score: None,
+                min_metadata_score: None,
+                max_critical_issues: None,
+                max_high_issues: None,
+                max_medium_issues: None,
+                required_checks: vec![],
+                enforce_on_promotion: true,
+                enforce_on_download: false,
+                action: "block".to_string(),
+                accepted_grade_status: AcceptedGradeStatus::Rated,
+            })
+            .await
+            .expect("create gate");
+            assert!(matches!(
+                qc.evaluate_quality_gate(docs, repo_id).await,
+                Err(AppError::NotFound(_))
+            ));
+
+            // The rule passes it too.
+            let rules = PromotionRuleService::new(pool.clone());
+            let rule = rules
+                .create(CreatePromotionRuleInput {
+                    name: format!("rule-4994-nohs-{}", repo_id.as_simple()),
+                    source_repo_id: repo_id,
+                    target_repo_id: target,
+                    is_enabled: true,
+                    max_cve_severity: None,
+                    allowed_licenses: None,
+                    require_signature: false,
+                    min_staging_hours: None,
+                    max_artifact_age_days: None,
+                    min_health_score: Some(50),
+                    auto_promote: false,
+                    accepted_grade_status: AcceptedGradeStatus::Rated,
+                })
+                .await
+                .expect("create rule");
+            let eval = rules
+                .evaluate_artifact(docs, &rule, false)
+                .await
+                .expect("eval");
+            assert!(
+                eval.passed,
+                "no health score: the rule skips the check, as the gate does: {:?}",
+                eval.violations
+            );
+
+            // Once it has a health score, both refuse the unrated repository.
+            perfect_health_4994(&pool, docs).await;
+            let eval = rules
+                .evaluate_artifact(docs, &rule, false)
+                .await
+                .expect("eval");
+            assert!(
+                !eval.passed
+                    && eval
+                        .violations
+                        .iter()
+                        .any(|v| v.contains("grade status is unrated")),
+                "{:?}",
+                eval.violations
+            );
+            let eval = qc.evaluate_quality_gate(docs, repo_id).await.expect("eval");
+            assert!(eval.violations.iter().any(|v| v.rule == "grade_status"));
+            cleanup_repo(&pool, repo_id).await;
+            cleanup_repo(&pool, target).await;
+        }
+
+        /// #4994 item 2: a scan policy with `block_uncataloged` refuses, on
+        /// the download gate and the promotion gate, an artifact whose latest
+        /// completed scan cataloged nothing. Off by default.
+        #[tokio::test]
+        async fn block_uncataloged_refuses_uncataloged_artifacts_4994() {
+            use crate::services::policy_service::PolicyService;
+            use crate::services::promotion_policy_service::PromotionPolicyService;
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let docs = scanned_artifact_4994(&pool, &svc, repo_id, "docs", "not_cataloged").await;
+            let jar = scanned_artifact_4994(&pool, &svc, repo_id, "jar", "complete").await;
+
+            let policies = PolicyService::new(pool.clone());
+            let policy = policies
+                .create_policy(
+                    &format!("p-4994-{}", repo_id.as_simple()),
+                    Some(repo_id),
+                    "critical",
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .await
+                .expect("create policy");
+            assert!(!policy.block_uncataloged, "off by default");
+            let refused = |r: &crate::models::security::PolicyResult| {
+                r.violations.iter().any(|v| v.contains("not_cataloged"))
+            };
+            let r = policies
+                .evaluate_artifact(docs, repo_id)
+                .await
+                .expect("eval");
+            assert!(!refused(&r), "off: not refused: {:?}", r.violations);
+
+            let policy = policies
+                .update_policy_with_uncataloged(
+                    policy.id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("enable block_uncataloged");
+            assert!(policy.block_uncataloged);
+            assert!(
+                policies
+                    .get_policy(policy.id)
+                    .await
+                    .unwrap()
+                    .block_uncataloged
+            );
+            let r = policies
+                .evaluate_artifact(docs, repo_id)
+                .await
+                .expect("eval");
+            assert!(!r.allowed && refused(&r), "{:?}", r.violations);
+            let r = policies
+                .evaluate_artifact(jar, repo_id)
+                .await
+                .expect("eval");
+            assert!(
+                !refused(&r),
+                "a cataloged artifact passes: {:?}",
+                r.violations
+            );
+
+            let promo = PromotionPolicyService::new(pool.clone());
+            let e = promo.evaluate_artifact(docs, repo_id).await.expect("eval");
+            assert!(!e.passed);
+            assert!(
+                e.violations.iter().any(|v| v.rule == "block-uncataloged"),
+                "{:?}",
+                e.violations
+            );
+            let e = promo.evaluate_artifact(jar, repo_id).await.expect("eval");
+            assert!(
+                !e.violations.iter().any(|v| v.rule == "block-uncataloged"),
+                "{:?}",
+                e.violations
+            );
+
+            // A rescan that catalogs the artifact clears it.
+            let s = svc
+                .create_scan_result(docs, repo_id, "dependency")
+                .await
+                .expect("create");
+            complete_as_4336(&svc, s.id, "complete").await;
+            let r = policies
+                .evaluate_artifact(docs, repo_id)
+                .await
+                .expect("eval");
+            assert!(!refused(&r), "{:?}", r.violations);
+            cleanup_repo(&pool, repo_id).await;
+        }
+
         /// Poll until a backend other than `exclude` is waiting on a lock held
         /// by one of `holders`, and return its pid (#5006).
         async fn wait_for_blocked_backend_5006(
@@ -6279,7 +7739,8 @@ mod tests {
         /// completes and its recalculation R2 starts. Before the fix R1
         /// committed the stale score and R2 failed with 40001, so the score
         /// kept counting the jar as unscanned. Now R2 waits for R1 and
-        /// recomputes from a fresh snapshot.
+        /// recomputes from a fresh snapshot. In one process R2 waits on the
+        /// in-process turn (#6315), the snapshot rule is the same
         #[tokio::test]
         async fn concurrent_recalculations_keep_every_completed_scan_5006() {
             let Some(pool) = crate::testing::try_pool_with(8).await else {
@@ -6315,7 +7776,7 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            let r1_pid = wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
+            wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
 
             // Second scan completion: the jar, cataloged with one finding.
             seed_scan_4338(
@@ -6330,7 +7791,8 @@ mod tests {
                 let svc = ScanResultService::new(pool.clone());
                 async move { svc.recalculate_score(repo_id).await }
             });
-            wait_for_blocked_backend_5006(&pool, &[blocker_pid, r1_pid], &[r1_pid]).await;
+            // R2 waits for R1 on the in-process turn (#6315)
+            wait_for_turn_holders_6315(repo_id, 2).await;
 
             blocker.commit().await.expect("release score row");
             let r1 = r1.await.expect("join r1");
@@ -6356,6 +7818,209 @@ mod tests {
             assert!(r1.is_ok(), "first recalculation failed: {:?}", r1.err());
             assert!(r2.is_ok(), "second recalculation failed: {:?}", r2.err());
             cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// #5891: a burst of scan completions in one repository, each followed
+        /// by its own recalculation, as concurrent external ingests do. Before
+        /// the fix an attempt that found the repository lock busy counted
+        /// against the 8-attempt cap, and the last attempt waited for the
+        /// lock inside its REPEATABLE READ snapshot, so with 6 or more at once
+        /// some recalculations returned 40001 (a 500 from the ingest) even
+        /// though the stored score ended up right. Every one must succeed, and
+        /// the stored score must count every scan.
+        #[tokio::test]
+        async fn a_burst_of_concurrent_recalculations_all_succeed_5891() {
+            const WIDTH: usize = 16;
+            const ROUNDS: usize = 3;
+            let Some(pool) = crate::testing::try_pool_with(WIDTH as u32 + 4).await else {
+                return;
+            };
+            for round in 0..ROUNDS {
+                let repo_id = insert_test_repo(&pool).await;
+                let mut artifacts = Vec::with_capacity(WIDTH);
+                for i in 0..WIDTH {
+                    let (aid, _) =
+                        insert_test_artifact(&pool, repo_id, &format!("burst-{round}-{i}")).await;
+                    artifacts.push(aid);
+                }
+                let start = std::sync::Arc::new(tokio::sync::Barrier::new(WIDTH));
+                let tasks: Vec<_> = artifacts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, aid)| {
+                        let svc = ScanResultService::new(pool.clone());
+                        let start = start.clone();
+                        tokio::spawn(async move {
+                            let cve = format!("CVE-2026-5891{round}{i:02}");
+                            start.wait().await;
+                            seed_scan_4338(
+                                &svc,
+                                aid,
+                                repo_id,
+                                "grype",
+                                &[(Severity::High, Some(cve.as_str()), "t", "lib")],
+                            )
+                            .await;
+                            // Every waiter meets on the advisory lock, as
+                            // waiters on different replicas do (#6315)
+                            svc.recalculate_score_under_advisory_lock(repo_id).await
+                        })
+                    })
+                    .collect();
+                let mut failures = Vec::new();
+                for (i, task) in tasks.into_iter().enumerate() {
+                    if let Err(e) = task.await.expect("join") {
+                        failures.push(format!("recalculation {i}: {e}"));
+                    }
+                }
+                assert!(
+                    failures.is_empty(),
+                    "round {round}: {} of {WIDTH} concurrent recalculations failed: {failures:#?}",
+                    failures.len()
+                );
+                let score = svc_score(&pool, repo_id).await;
+                assert_eq!(
+                    score.high_count, WIDTH as i32,
+                    "round {round}: every scan's finding is counted"
+                );
+                assert_eq!(
+                    score.coverage().expect("coverage written").scanned,
+                    WIDTH as i64,
+                    "round {round}: every artifact is scanned"
+                );
+                cleanup_repo(&pool, repo_id).await;
+            }
+        }
+
+        /// #5891: a recalculation cancelled while it holds the repository's
+        /// session-level lock (a client that disconnects mid-ingest) does not
+        /// leave the lock held: the next recalculation of the repository
+        /// completes.
+        #[tokio::test]
+        async fn a_cancelled_recalculation_does_not_keep_the_lock_5891() {
+            let Some(pool) = crate::testing::try_pool_with(6).await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            svc.recalculate_score(repo_id).await.expect("recalculate");
+
+            // Hold the score row so the recalculation stops at its upsert,
+            // with the lock held.
+            let mut blocker = pool.begin().await.expect("begin blocker");
+            let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await
+                .expect("blocker pid");
+            sqlx::query("SELECT 1 FROM repo_security_scores WHERE repository_id = $1 FOR UPDATE")
+                .bind(repo_id)
+                .execute(&mut *blocker)
+                .await
+                .expect("lock score row");
+            let held = tokio::spawn({
+                let svc = ScanResultService::new(pool.clone());
+                async move { svc.recalculate_score(repo_id).await }
+            });
+            wait_for_blocked_backend_5006(&pool, &[blocker_pid], &[]).await;
+            held.abort();
+            let _ = held.await;
+            blocker.commit().await.expect("release score row");
+
+            let next =
+                tokio::time::timeout(Duration::from_secs(15), svc.recalculate_score(repo_id))
+                    .await
+                    .expect("the next recalculation must not wait on a cancelled one's lock");
+            next.expect("the next recalculation succeeds");
+            cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// Poll until `n` recalculations of `repo_id` hold its in-process turn
+        /// handle, the one running and the ones queued behind it (#6315)
+        async fn wait_for_turn_holders_6315(repo_id: Uuid, n: usize) {
+            let turn = score_recalc_turn(repo_id).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            // The cache and this function hold a handle each
+            while std::sync::Arc::strong_count(&turn) < n + 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{n} recalculations did not queue on the in-process turn within 15 s"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// #6315: recalculations of one repository waiting for its score lock,
+        /// held here by another replica, take one pool connection between them.
+        /// Before the fix each waiter held a connection idle in
+        /// `pg_advisory_lock` and a request on the same pool timed out
+        #[tokio::test]
+        async fn waiting_recalculations_leave_the_pool_free_6315() {
+            const WAITERS: usize = 6;
+            let Some(setup) = crate::testing::try_pool_with(2).await else {
+                return;
+            };
+            let repo_id = insert_test_repo(&setup).await;
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(3)
+                .acquire_timeout(Duration::from_secs(30))
+                .connect(&url)
+                .await
+                .expect("pool of 3");
+
+            let mut other_replica = crate::testing::bounded_connect(&url)
+                .await
+                .expect("connect");
+            sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+                .bind(score_recalc_lock_key(repo_id))
+                .execute(&mut other_replica)
+                .await
+                .expect("hold the score lock");
+            let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut other_replica)
+                .await
+                .expect("holder pid");
+
+            let tasks: Vec<_> = (0..WAITERS)
+                .map(|_| {
+                    let svc = ScanResultService::new(pool.clone());
+                    tokio::spawn(async move { svc.recalculate_score(repo_id).await })
+                })
+                .collect();
+            wait_for_blocked_backend_5006(&setup, &[holder_pid], &[]).await;
+            wait_for_turn_holders_6315(repo_id, WAITERS).await;
+
+            let in_use = pool.size() as usize - pool.num_idle();
+            let fresh = tokio::time::timeout(Duration::from_secs(1), pool.acquire()).await;
+            assert!(
+                matches!(fresh, Ok(Ok(_))),
+                "a request on the pool must get a connection while {WAITERS} recalculations wait"
+            );
+            drop(fresh);
+            assert!(
+                in_use <= 1,
+                "{in_use} pool connections held by recalculations waiting for one lock"
+            );
+
+            sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                .bind(score_recalc_lock_key(repo_id))
+                .execute(&mut other_replica)
+                .await
+                .expect("release the score lock");
+            for task in tasks {
+                task.await.expect("join").expect("recalculation succeeds");
+            }
+            sqlx::Connection::close(other_replica).await.ok();
+            pool.close().await;
+            cleanup_repo(&setup, repo_id).await;
+        }
+
+        async fn svc_score(pool: &PgPool, repo_id: Uuid) -> RepoSecurityScore {
+            ScanResultService::new(pool.clone())
+                .get_score(repo_id)
+                .await
+                .expect("get")
+                .expect("score row")
         }
 
         /// #5006: a recalculation whose upsert loses to a concurrent write of
@@ -7100,6 +8765,7 @@ mod tests {
                     source: Some("trivy".into()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    cvss: None,
                 })
                 .collect();
 

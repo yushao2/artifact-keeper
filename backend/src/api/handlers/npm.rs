@@ -52,6 +52,7 @@ use crate::services::npm_attestation_cache::{self as attestation_cache, CachedMe
 use crate::services::npm_packument_cache::{
     self as packument_cache, CachedPackument, NpmPackumentCache,
 };
+use crate::services::quarantine_service;
 use crate::services::upstream_tracing::send_upstream;
 
 // ---------------------------------------------------------------------------
@@ -488,6 +489,22 @@ async fn age_gate_bypasses_packument_cache(state: &SharedState, repo: &RepoInfo)
     }
 }
 
+/// Whether the Package Age Policy can leave versions out of this repo's
+/// packuments (#5933). Like the age gate's, that view moves with the clock (a
+/// held version comes back when its window ends), so it is computed per
+/// request rather than cached. A Virtual checks every member it can reach.
+async fn hold_bypasses_packument_cache(state: &SharedState, repo: &RepoInfo) -> bool {
+    if repo.repo_type == RepositoryType::Remote {
+        quarantine_service::should_quarantine(
+            &quarantine_service::resolve_config(&state.db, repo.id).await,
+        )
+    } else if repo.repo_type == RepositoryType::Virtual {
+        proxy_helpers::virtual_has_quarantine_member(&state.db, repo.id).await
+    } else {
+        false
+    }
+}
+
 /// Pure part of the packument cache-eligibility decision.
 ///
 /// The one remaining reason to bypass the computed-packument cache is the age
@@ -643,7 +660,8 @@ async fn get_package_metadata_cached(
     let repo = resolve_npm_repo(&state.db, repo_key).await?;
     let cache_eligible = packument_cache_eligible(
         repo.repo_type.as_str(),
-        age_gate_bypasses_packument_cache(state, &repo).await,
+        age_gate_bypasses_packument_cache(state, &repo).await
+            || hold_bypasses_packument_cache(state, &repo).await,
     );
     // Server-side caching is safe for Remote AND Virtual, because #2490's
     // LISTEN/NOTIFY fanout (`invalidate_package_and_virtuals`, which explicitly
@@ -959,6 +977,19 @@ pub(crate) fn npm_package_name_from_artifact_path(path: &str) -> Option<&str> {
     segments.next().filter(|s| !s.is_empty())
 }
 
+/// The repository formats this handler serves: `yarn`, `pnpm` and `bower`
+/// repositories speak the npm wire format, publish through the same routes and
+/// serve their packuments through the same cache. A post-write step that must
+/// reach the packument (cache invalidation, dist-tag cleanup) has to match all
+/// four, not only `npm` (#5779).
+pub(crate) const NPM_FAMILY_FORMATS: &[&str] = &["npm", "yarn", "pnpm", "bower"];
+
+/// Whether a repository's `format` key is one this handler serves
+/// ([`NPM_FAMILY_FORMATS`]).
+pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
+    NPM_FAMILY_FORMATS.contains(&format)
+}
+
 /// Invalidate the computed-packument cache for a package after a local write
 /// (publish, dist-tag change, artifact delete), in the hosting repo and in
 /// every virtual repo that includes it — the packument a virtual repo serves
@@ -1049,11 +1080,27 @@ fn validate_package_name(name: &str) -> Result<(), Response> {
                 "Scoped package name must have exactly one '/'",
             ));
         }
+        // #5725: a scope or package part that is a dot segment (`@./x`,
+        // `@scope/.`, also reached as `%2e`) would yield a storage key the
+        // filesystem backend normalises onto another package's key.
+        if rest.split('/').any(crate::formats::npm::is_dot_segment) {
+            return Err(map_status(
+                StatusCode::BAD_REQUEST,
+                "Package name contains a '.' path segment",
+            ));
+        }
     }
     if name.starts_with('.') || name.starts_with('_') {
         return Err(map_status(
             StatusCode::BAD_REQUEST,
             "Package name cannot start with '.' or '_'",
+        ));
+    }
+    // #5725: npm refuses these names outright.
+    if crate::formats::npm::is_npm_blocked_name(name) {
+        return Err(map_status(
+            StatusCode::BAD_REQUEST,
+            "Package name is not allowed",
         ));
     }
     Ok(())
@@ -1649,8 +1696,7 @@ async fn resolve_npm_tarball_upstream(
 // ---------------------------------------------------------------------------
 
 async fn resolve_npm_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
-    proxy_helpers::resolve_repo_by_key(db, repo_key, &["npm", "yarn", "pnpm", "bower"], "an npm")
-        .await
+    proxy_helpers::resolve_repo_by_key(db, repo_key, NPM_FAMILY_FORMATS, "an npm").await
 }
 
 /// Resolve the repository an npm WRITE (publish / dist-tag change) addressed
@@ -1878,14 +1924,15 @@ fn filter_bulk_advisory_request(body: &[u8], policy: &NpmScopePolicy) -> Option<
 
 /// Filter a bulk-advisories response (`{name: [advisories]}`) against the
 /// policy — defence in depth in case upstream returns advisories for names that
-/// were not requested. Parse failure yields an empty object (fail-closed).
-fn filter_bulk_advisory_response(bytes: &[u8], policy: &NpmScopePolicy) -> String {
+/// were not requested. `None` when the body is not an object: the caller reports
+/// the audit as failed rather than as clean (#5631).
+fn filter_bulk_advisory_response(bytes: &[u8], policy: &NpmScopePolicy) -> Option<String> {
     match serde_json::from_slice::<serde_json::Value>(bytes) {
         Ok(serde_json::Value::Object(obj)) => {
             let (filtered, _) = filter_pkg_name_map(&obj, policy);
-            serde_json::Value::Object(filtered).to_string()
+            Some(serde_json::Value::Object(filtered).to_string())
         }
-        _ => serde_json::Value::Object(serde_json::Map::new()).to_string(),
+        _ => None,
     }
 }
 
@@ -1914,7 +1961,7 @@ fn filter_quick_audit_request(body: &[u8], policy: &NpmScopePolicy) -> Option<(B
 
 /// Filter a quick-audit response: keep only `advisories` whose `module_name`
 /// the policy allows. Returns the re-serialised body; `None` when the body is
-/// not an object (caller falls back to the empty audit report).
+/// not an object (the caller reports the audit as failed, #5631).
 fn filter_quick_audit_response(bytes: &[u8], policy: &NpmScopePolicy) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let obj = value.as_object_mut()?;
@@ -2190,100 +2237,317 @@ fn empty_scoped_meta_body(meta_path: &str) -> Bytes {
     }
 }
 
-/// Forward an npm audit POST request to the configured upstream registry.
+/// Wall-clock bound on one npm audit POST to one Remote's upstream (#5631).
 ///
-/// Used by Remote repos to proxy advisory and audit calls to npmjs.org (or
-/// whichever upstream is configured) so `npm audit` works for cached/mirrored
-/// dependencies. The full client body is forwarded verbatim. On any upstream
-/// transport failure (timeout, DNS, TLS, etc.) the helper returns an empty
-/// well-formed response so the audit degrades gracefully instead of failing
-/// the client command. See issue #1400.
-/// POST an npm audit body upstream and return the raw 2xx JSON bytes plus the
-/// upstream content-type. Returns `None` on a non-success status or any
-/// transport/read error, mirroring the empty-fallback semantics of
-/// [`proxy_npm_audit_post`]. Split out so the scope-policy path (#2424) can
-/// post-filter the response before serving it.
-#[allow(clippy::disallowed_methods)] // the exempt call is marked inline below (#1608)
-async fn npm_audit_upstream_json(
-    upstream_url: &str,
-    path: &str,
-    body: Bytes,
-) -> Option<(String, Bytes)> {
-    let base = upstream_url.trim_end_matches('/');
-    let url = format!("{}{}", base, path);
-    let client = crate::services::http_client::default_client();
-    let req = client
-        .post(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .body(body);
+/// The audit runs inside `npm install` as well as `npm audit`, so a stalled
+/// upstream must not hold the client for the shared client's full read
+/// timeout. On expiry the Remote counts as unreachable.
+const NPM_AUDIT_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-    let resp = match send_upstream(req).await {
-        Ok(r) => r,
-        Err(err) => {
-            debug!(
-                target: "npm_audit",
-                upstream = %crate::services::proxy_service::redact_url_for_diagnostics(&url),
-                error = %err,
-                "failed to reach npm audit upstream; serving empty advisories"
-            );
-            return None;
+/// Byte ceiling on an upstream audit answer (advisory JSON, not an artifact).
+const MAX_AUDIT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Which of the two npm audit APIs a request is for (#1400, #5631).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NpmAuditApi {
+    /// `POST /-/npm/v1/security/advisories/bulk` (npm >= 7).
+    Bulk,
+    /// `POST /-/npm/v1/security/audits/quick` (npm 6, some yarn versions).
+    Quick,
+}
+
+impl NpmAuditApi {
+    /// The wire path relative to the upstream root, as sent and as the
+    /// upstream filter matches it.
+    fn upstream_path(self) -> &'static str {
+        match self {
+            NpmAuditApi::Bulk => "-/npm/v1/security/advisories/bulk",
+            NpmAuditApi::Quick => "-/npm/v1/security/audits/quick",
         }
-    };
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
-    // STREAMING-EXEMPT: capped metadata read (upstream npm audit advisory JSON, not an artifact blob); bounded to <=16 MiB via axum::body::to_bytes so a hostile/broken upstream cannot OOM us; over-cap degrades to empty advisories; tracked under #1608
-    match axum::body::to_bytes(Body::from_stream(resp.bytes_stream()), 16 * 1024 * 1024).await {
-        Ok(bytes) => {
-            if !status.is_success() {
-                debug!(
-                    target: "npm_audit",
-                    upstream = %crate::services::proxy_service::redact_url_for_diagnostics(&url),
-                    status = %status,
-                    "npm audit upstream returned non-success; serving empty advisories"
-                );
-                return None;
-            }
-            Some((content_type, bytes))
+    }
+
+    /// The empty answer for a request with no in-scope package (#2424).
+    fn empty_response(self) -> Response {
+        match self {
+            NpmAuditApi::Bulk => empty_advisories_bulk_response(),
+            NpmAuditApi::Quick => empty_audits_quick_response(),
         }
-        Err(err) => {
-            debug!(
-                target: "npm_audit",
-                upstream = %crate::services::proxy_service::redact_url_for_diagnostics(&url),
-                error = %err,
-                "failed to read npm audit upstream body; serving empty advisories"
-            );
-            None
+    }
+
+    fn filter_request(self, body: &[u8], policy: &NpmScopePolicy) -> Option<(Bytes, bool)> {
+        match self {
+            NpmAuditApi::Bulk => filter_bulk_advisory_request(body, policy),
+            NpmAuditApi::Quick => filter_quick_audit_request(body, policy),
+        }
+    }
+
+    fn filter_response(self, bytes: &[u8], policy: &NpmScopePolicy) -> Option<String> {
+        match self {
+            NpmAuditApi::Bulk => filter_bulk_advisory_response(bytes, policy),
+            NpmAuditApi::Quick => filter_quick_audit_response(bytes, policy),
         }
     }
 }
 
-/// Forward an npm audit POST request to the configured upstream registry.
+/// How one Remote answered an npm audit request (#5631).
+#[derive(Debug)]
+enum RemoteAuditOutcome {
+    /// The audit was performed: the upstream's answer, or the empty answer
+    /// for a request none of whose packages the Remote's scope policy serves.
+    Answered(Response),
+    /// This Remote cannot perform the audit without contacting anything: no
+    /// upstream URL, an upstream filter or cache-only mode that refuses the
+    /// audit path, an origin policy that refuses the upstream, or an upstream
+    /// that does not implement the audit API (`404`/`405`/`410`/`501`).
+    NotAvailable(String),
+    /// The upstream was contacted and failed (transport error, timeout, `5xx`,
+    /// an unparseable or over-cap answer). A retry may succeed.
+    Failed(String),
+}
+
+/// Perform an npm audit against the upstream of Remote `remote` (#5631).
 ///
-/// Used by Remote repos to proxy advisory and audit calls to npmjs.org (or
-/// whichever upstream is configured) so `npm audit` works for cached/mirrored
-/// dependencies. The full client body is forwarded verbatim. On any upstream
-/// transport failure (timeout, DNS, TLS, etc.) the helper returns an empty
-/// well-formed response so the audit degrades gracefully instead of failing
-/// the client command. See issue #1400.
-async fn proxy_npm_audit_post(
-    upstream_url: &str,
-    path: &str,
+/// Goes through [`ProxyService::post_json_uncached_capped`], so the Remote's
+/// configured upstream credentials, egress proxy, custom User-Agent and
+/// outbound address policy apply exactly as on its artifact fetches, and
+/// nothing is cached. The Remote's npm scope policy (#2424) filters the
+/// request and the answer.
+///
+/// [`ProxyService::post_json_uncached_capped`]: crate::services::proxy_service::ProxyService::post_json_uncached_capped
+async fn remote_npm_audit(
+    state: &SharedState,
+    remote: &crate::models::repository::Repository,
+    api: NpmAuditApi,
     body: Bytes,
-    empty_fallback: fn() -> Response,
-) -> Response {
-    match npm_audit_upstream_json(upstream_url, path, body).await {
-        Some((content_type, bytes)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, content_type)
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| empty_fallback()),
-        None => empty_fallback(),
+) -> Result<RemoteAuditOutcome, Response> {
+    let Some(ref upstream_url) = remote.upstream_url else {
+        return Ok(RemoteAuditOutcome::NotAvailable(format!(
+            "remote repository '{}' has no upstream URL",
+            remote.key
+        )));
+    };
+    let path = api.upstream_path();
+    // #840 / #5282: a refused path never reaches the upstream. Checked here as
+    // well as inside the proxy service so the refusal is told apart from an
+    // upstream 404.
+    if !crate::services::upstream_filter::upstream_allows(
+        &state.db,
+        remote.id,
+        &remote.key,
+        upstream_url,
+        path,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?
+    {
+        return Ok(RemoteAuditOutcome::NotAvailable(format!(
+            "the upstream filter or cache-only mode of remote repository '{}' refuses the \
+             audit path",
+            remote.key
+        )));
     }
+    let policy = fetch_npm_scope_policy(&state.db, remote.id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let body = if policy.is_active() {
+        // Active policy (#2424): never ask upstream about out-of-scope names.
+        let Some((filtered, kept)) = api.filter_request(&body, &policy) else {
+            return Ok(RemoteAuditOutcome::Answered(audit_request_error(
+                StatusCode::BAD_REQUEST,
+                "audit request body is not a JSON object",
+            )));
+        };
+        if !kept {
+            return Ok(RemoteAuditOutcome::Answered(api.empty_response()));
+        }
+        filtered
+    } else {
+        body
+    };
+    let Some(proxy) = state.proxy_service.as_ref() else {
+        return Ok(RemoteAuditOutcome::Failed(
+            "the proxy service is not configured".to_string(),
+        ));
+    };
+    let sent = crate::services::upstream_circuit::within_own_deadline(
+        NPM_AUDIT_UPSTREAM_TIMEOUT,
+        proxy.post_json_uncached_capped(remote, path, body, MAX_AUDIT_RESPONSE_BYTES),
+    )
+    .await;
+    let (bytes, content_type) = match sent {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(err)) => {
+            debug!(
+                target: "npm_audit",
+                repo_key = %remote.key,
+                error = %err,
+                "npm audit upstream request failed"
+            );
+            return Ok(classify_audit_upstream_error(&remote.key, &err));
+        }
+        Err(_) => {
+            return Ok(RemoteAuditOutcome::Failed(format!(
+                "the upstream of remote repository '{}' did not answer within {}s",
+                remote.key,
+                NPM_AUDIT_UPSTREAM_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    if !policy.is_active() {
+        // Unset/inactive policy: verbatim proxy (#1400).
+        return Ok(RemoteAuditOutcome::Answered(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    CONTENT_TYPE,
+                    content_type.unwrap_or_else(|| "application/json".to_string()),
+                )
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        ));
+    }
+    Ok(match api.filter_response(&bytes, &policy) {
+        Some(filtered) => RemoteAuditOutcome::Answered(build_json_metadata_response(filtered)),
+        None => RemoteAuditOutcome::Failed(format!(
+            "the upstream of remote repository '{}' answered the audit with a body that is \
+             not a JSON object",
+            remote.key
+        )),
+    })
+}
+
+/// Sort a failed upstream audit POST into "this upstream has no audit API"
+/// and "the upstream failed" (#5631).
+fn classify_audit_upstream_error(repo_key: &str, err: &AppError) -> RemoteAuditOutcome {
+    if let AppError::Authorization(_) = err {
+        // #4506: an applicable scan policy refuses this Remote's origin.
+        return RemoteAuditOutcome::NotAvailable(format!(
+            "a scan policy refuses the upstream origin of remote repository '{repo_key}'"
+        ));
+    }
+    let status = crate::services::proxy_service::upstream_error_status(err);
+    let not_implemented = matches!(err, AppError::NotFound(_))
+        || matches!(
+            status,
+            Some(StatusCode::NOT_FOUND)
+                | Some(StatusCode::METHOD_NOT_ALLOWED)
+                | Some(StatusCode::GONE)
+                | Some(StatusCode::NOT_IMPLEMENTED)
+        );
+    if not_implemented {
+        RemoteAuditOutcome::NotAvailable(format!(
+            "the upstream of remote repository '{repo_key}' does not serve the npm audit API"
+        ))
+    } else {
+        RemoteAuditOutcome::Failed(match status {
+            Some(status) => {
+                format!("the upstream of remote repository '{repo_key}' answered {status}")
+            }
+            None => format!("the upstream of remote repository '{repo_key}' could not be reached"),
+        })
+    }
+}
+
+/// Answer an npm audit request on any repository type (#5631).
+///
+/// * Remote: performed against its own upstream.
+/// * Virtual: performed against the first Remote member, in resolution order
+///   and among the members this caller may read (#3323), whose upstream
+///   answers the audit API. Members that cannot answer are skipped.
+/// * Local / Staging: hold no advisory data.
+///
+/// When nothing answers, the reply is an error, never an empty advisory set:
+/// npm renders `{}` as "found 0 vulnerabilities", a false all-clear (#3644,
+/// #5631). `503` when an upstream was contacted and failed (a retry may
+/// succeed), otherwise `501` saying audits are not available through this
+/// repository.
+async fn npm_audit(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo_key: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    api: NpmAuditApi,
+) -> Result<Response, Response> {
+    // npm gzips these POSTs; decode before anything inspects or forwards them (#3644).
+    let body = decode_audit_request_body(headers, body)?;
+    let repo = resolve_npm_repo(&state.db, repo_key).await?;
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
+    if repo.repo_type == RepositoryType::Remote {
+        let outcome = match repo.upstream_url {
+            Some(ref upstream_url) => {
+                let remote = proxy_helpers::build_remote_repo_with_format(
+                    repo.id,
+                    &repo.key,
+                    upstream_url,
+                    RepositoryFormat::Npm,
+                );
+                remote_npm_audit(state, &remote, api, body).await?
+            }
+            None => RemoteAuditOutcome::NotAvailable(format!(
+                "remote repository '{repo_key}' has no upstream URL"
+            )),
+        };
+        match outcome {
+            RemoteAuditOutcome::Answered(resp) => return Ok(resp),
+            RemoteAuditOutcome::NotAvailable(reason) => unavailable.push(reason),
+            RemoteAuditOutcome::Failed(reason) => failures.push(reason),
+        }
+    } else if repo.repo_type == RepositoryType::Virtual {
+        let members = proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id).await?;
+        for member in members
+            .iter()
+            .filter(|m| m.repo_type == RepositoryType::Remote)
+        {
+            match remote_npm_audit(state, member, api, body.clone()).await? {
+                RemoteAuditOutcome::Answered(resp) => return Ok(resp),
+                RemoteAuditOutcome::NotAvailable(reason) => unavailable.push(reason),
+                RemoteAuditOutcome::Failed(reason) => failures.push(reason),
+            }
+        }
+        if unavailable.is_empty() && failures.is_empty() {
+            unavailable.push(format!(
+                "virtual repository '{repo_key}' has no Remote member"
+            ));
+        }
+    } else {
+        unavailable.push(format!(
+            "'{repo_key}' is a hosted repository and holds no advisory data; audit through a \
+             Remote or Virtual repository that proxies a registry with the npm audit API"
+        ));
+    }
+    Err(npm_audit_unavailable(repo_key, &failures, &unavailable))
+}
+
+/// The error answer of an npm audit nothing could perform (#5631).
+fn npm_audit_unavailable(repo_key: &str, failures: &[String], unavailable: &[String]) -> Response {
+    let (status, lead) = if failures.is_empty() {
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            format!("npm audit is not available through repository '{repo_key}'"),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "npm audit could not be performed through repository '{repo_key}': upstream \
+                 unavailable"
+            ),
+        )
+    };
+    let reasons: Vec<&str> = failures
+        .iter()
+        .chain(unavailable)
+        .map(String::as_str)
+        .collect();
+    let message = if reasons.is_empty() {
+        lead
+    } else {
+        format!("{lead}: {}", reasons.join("; "))
+    };
+    audit_request_error(status, &message)
 }
 
 // ---------------------------------------------------------------------------
@@ -2538,7 +2802,12 @@ async fn attestation_cached_meta_fetch(
 ///
 /// Implements the npm registry `/-/<endpoint>` meta namespace:
 ///
-/// - **Remote / Virtual repos** — forwards the request transparently to the
+/// - **Every repository type** — `/-/ping` → `200 {}` and `/-/whoami` →
+///   `200 {"username":"<name>"}` when authenticated, `401
+///   {"error":"unauthenticated"}` otherwise. Both describe this registry and
+///   the caller, so they are never forwarded upstream (#5634).
+///
+/// - **Remote / Virtual repos** — forwards any other request transparently to the
 ///   configured upstream (or the first reachable Remote member, for Virtual).
 ///   This is the correct behaviour for proxy/group repos: the upstream already
 ///   handles these endpoints correctly, so AK acts as a pass-through.
@@ -2549,15 +2818,12 @@ async fn attestation_cached_meta_fetch(
 ///     a cached attestation answer exists, which is served instead;
 ///   - upstream unreachable → `503 upstream unreachable`.
 ///
-///   `/-/ping` and `/-/whoami` on an unreachable upstream (and on a Virtual
-///   whose members cannot answer) are still answered locally, as before.
-///
 /// - **Local / Staging repos** — the registry is self-contained; no upstream
-///   to forward to. Minimal built-in responses:
-///   - `/-/ping` → `200 {}` (standard liveness probe)
-///   - `/-/whoami` → `200 {"username":"<name>"}` when authenticated,
-///     `401 {"error":"unauthenticated"}` otherwise
-///   - All other `/-/` paths → `501 Not Implemented`
+///   to forward to:
+///   - `/-/npm/v1/attestations/{pkg}@{ver}` → `404` (hosted versions carry no
+///     attestations; also on a Virtual with no Remote member)
+///   - All other `/-/` paths → `501 Not Implemented`, an expected answer
+///     that is not logged as an error
 ///
 /// Without this route, the `/:package/:version` catch-all previously matched
 /// `/-/ping` with `package="-"` and `version="ping"`, producing a confusing
@@ -2572,13 +2838,19 @@ async fn npm_meta_get(
     let query = raw_query.0;
     let endpoint = rest.trim_start_matches('/');
 
+    // `/-/ping` and `/-/whoami` ask about this registry and the caller's
+    // identity here, on every repository type (#5634). Forwarded to a Remote's
+    // upstream they were sent anonymously: whoami answered the upstream's 401
+    // (or a username the client never logged in as) and each ping paid an
+    // upstream round trip.
+    if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
+        return resp;
+    }
+
     // Remote: proxy the whole request to upstream, filtered by this repo's own
     // scope policy (#2424) so search cannot list out-of-scope packages.
     if repo.repo_type == RepositoryType::Remote {
         let Some(ref upstream_url) = repo.upstream_url else {
-            if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-                return resp;
-            }
             return Err(npm_meta_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!(
@@ -2606,9 +2878,6 @@ async fn npm_meta_get(
                 return Err(npm_meta_error(StatusCode::NOT_FOUND, reason));
             }
             MetaUpstreamOutcome::Unreachable => {
-                if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-                    return resp;
-                }
                 return Err(npm_meta_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!(
@@ -2663,9 +2932,6 @@ async fn npm_meta_get(
                 MetaUpstreamOutcome::Unreachable => any_unreachable = true,
             }
         }
-        if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-            return resp;
-        }
         if tried_remote {
             return Err(virtual_meta_failure(
                 &repo_key,
@@ -2673,6 +2939,9 @@ async fn npm_meta_get(
                 any_unreachable,
                 &refusals,
             ));
+        }
+        if let Some(resp) = npm_meta_no_attestations(endpoint, &repo_key) {
+            return Err(resp);
         }
         // No Remote member: nothing could answer this endpoint.
         return Err(npm_meta_error(
@@ -2684,10 +2953,9 @@ async fn npm_meta_get(
         ));
     }
 
-    // Local / Staging: serve minimal built-in responses for the standard meta
-    // endpoints.
-    if let Some(resp) = npm_meta_local_stub(endpoint, auth.as_ref()) {
-        return resp;
+    // Local / Staging: `/-/ping` and `/-/whoami` were answered above.
+    if let Some(resp) = npm_meta_no_attestations(endpoint, &repo_key) {
+        return Err(resp);
     }
 
     // All other /-/ endpoints are not implemented for local repos.
@@ -2698,8 +2966,36 @@ async fn npm_meta_get(
 }
 
 /// The `{"error": ...}` body every `/-/` meta failure answers with.
+///
+/// A `501` is the documented answer for a `/-/` endpoint this repository
+/// cannot serve (search on a Local, say), not a server fault, so it is marked
+/// [`crate::error::ExpectedOutcome`] and the HTTP trace layer does not log it
+/// as an ERROR `response failed` line (#5634).
 fn npm_meta_error(status: StatusCode, message: String) -> Response {
-    (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
+    let mut response =
+        (status, axum::Json(serde_json::json!({ "error": message }))).into_response();
+    if status == StatusCode::NOT_IMPLEMENTED {
+        response
+            .extensions_mut()
+            .insert(crate::error::ExpectedOutcome);
+    }
+    response
+}
+
+/// `/-/npm/v1/attestations/{pkg}@{ver}` on a repository with no upstream to
+/// ask: `404`, the answer registry.npmjs.org gives a version published
+/// without provenance. Hosted versions carry no attestations (AK does not keep
+/// publish-time `.sigstore` bundles), so this is the true answer, not a gap.
+///
+/// pnpm's `minimumReleaseAge` check probes this endpoint for every resolved
+/// version; a `501` here made each probe a server error logged at ERROR.
+/// `None` for every other endpoint.
+fn npm_meta_no_attestations(endpoint: &str, repo_key: &str) -> Option<Response> {
+    let spec = endpoint.strip_prefix("npm/v1/attestations/")?;
+    Some(npm_meta_error(
+        StatusCode::NOT_FOUND,
+        format!("no attestations for {spec} in repository '{repo_key}'"),
+    ))
 }
 
 /// The built-in answers for `/-/ping` and `/-/whoami`, which need no upstream.
@@ -2844,145 +3140,49 @@ fn npm_meta_fetch_path(meta_path: &str, query: Option<&str>) -> String {
     }
 }
 
-/// Whether the upstream filter of a Remote admits an npm audit POST to
-/// `path` (#840).
-async fn npm_audit_upstream_allowed(
-    state: &SharedState,
-    repo_id: uuid::Uuid,
-    repo_key: &str,
-    upstream_url: &str,
-    path: &str,
-) -> Result<bool, Response> {
-    crate::services::upstream_filter::upstream_allows(
-        &state.db,
-        repo_id,
-        repo_key,
-        upstream_url,
-        path,
-    )
-    .await
-    .map_err(IntoResponse::into_response)
-}
-
 /// Handler for `POST /npm/{repo_key}/-/npm/v1/security/advisories/bulk`.
 ///
 /// This endpoint is used by `npm audit` (npm >= 7) to look up known security
-/// advisories for the dependency graph. Remote repositories forward the
-/// request to the configured upstream registry. Local, Staging, and Virtual
-/// repositories return an empty advisory map so `npm audit` reports zero
-/// vulnerabilities instead of failing with a 404. See issue #1400.
+/// advisories for the dependency graph. See [`npm_audit`] for how each
+/// repository type answers (#1400, #5631).
 async fn security_advisories_bulk(
     State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    const PATH: &str = "/-/npm/v1/security/advisories/bulk";
-    // npm gzips this POST; decode before anything inspects or forwards it (#3644).
-    let body = decode_audit_request_body(&headers, body)?;
-    let repo = resolve_npm_repo(&state.db, &repo_key).await?;
-
-    if repo.repo_type == RepositoryType::Remote {
-        if let Some(ref upstream_url) = repo.upstream_url {
-            // #840: a path the Remote's upstream filter refuses is never sent
-            // upstream; the audit answers as for a repository with none.
-            if !npm_audit_upstream_allowed(&state, repo.id, &repo_key, upstream_url, PATH).await? {
-                return Ok(empty_advisories_bulk_response());
-            }
-            let policy = fetch_npm_scope_policy(&state.db, repo.id)
-                .await
-                .map_err(IntoResponse::into_response)?;
-            // Unset/inactive policy: verbatim proxy (byte-identical, #1400).
-            if !policy.is_active() {
-                return Ok(proxy_npm_audit_post(
-                    upstream_url,
-                    PATH,
-                    body,
-                    empty_advisories_bulk_response,
-                )
-                .await);
-            }
-            // Active policy (#2424): drop out-of-scope package names from the
-            // request so upstream is never queried about them, then filter the
-            // response as defence in depth. Unparseable body ⇒ fail closed.
-            let Some((filtered_body, kept)) = filter_bulk_advisory_request(&body, &policy) else {
-                return Ok(empty_advisories_bulk_response());
-            };
-            if !kept {
-                return Ok(empty_advisories_bulk_response());
-            }
-            return Ok(
-                match npm_audit_upstream_json(upstream_url, PATH, filtered_body).await {
-                    Some((_ct, bytes)) => {
-                        build_json_metadata_response(filter_bulk_advisory_response(&bytes, &policy))
-                    }
-                    None => empty_advisories_bulk_response(),
-                },
-            );
-        }
-    }
-
-    Ok(empty_advisories_bulk_response())
+    npm_audit(
+        &state,
+        auth.as_ref(),
+        &repo_key,
+        &headers,
+        body,
+        NpmAuditApi::Bulk,
+    )
+    .await
 }
 
 /// Handler for `POST /npm/{repo_key}/-/npm/v1/security/audits/quick`.
 ///
 /// Legacy npm audit endpoint (npm v6) and the path some yarn versions use.
-/// Same Remote-proxy / empty-fallback behaviour as the bulk endpoint above.
-/// See issue #1400.
+/// Answered as the bulk endpoint above (#1400, #5631).
 async fn security_audits_quick(
     State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    const PATH: &str = "/-/npm/v1/security/audits/quick";
-    // npm gzips this POST; decode before anything inspects or forwards it (#3644).
-    let body = decode_audit_request_body(&headers, body)?;
-    let repo = resolve_npm_repo(&state.db, &repo_key).await?;
-
-    if repo.repo_type == RepositoryType::Remote {
-        if let Some(ref upstream_url) = repo.upstream_url {
-            // #840: a path the Remote's upstream filter refuses is never sent
-            // upstream; the audit answers as for a repository with none.
-            if !npm_audit_upstream_allowed(&state, repo.id, &repo_key, upstream_url, PATH).await? {
-                return Ok(empty_audits_quick_response());
-            }
-            let policy = fetch_npm_scope_policy(&state.db, repo.id)
-                .await
-                .map_err(IntoResponse::into_response)?;
-            // Unset/inactive policy: verbatim proxy (byte-identical, #1400).
-            if !policy.is_active() {
-                return Ok(proxy_npm_audit_post(
-                    upstream_url,
-                    PATH,
-                    body,
-                    empty_audits_quick_response,
-                )
-                .await);
-            }
-            // Active policy (#2424): strip out-of-scope names from the request's
-            // requires/dependencies, then filter the response's advisories by
-            // module_name. Unparseable body ⇒ fail closed.
-            let Some((filtered_body, kept)) = filter_quick_audit_request(&body, &policy) else {
-                return Ok(empty_audits_quick_response());
-            };
-            if !kept {
-                return Ok(empty_audits_quick_response());
-            }
-            return Ok(
-                match npm_audit_upstream_json(upstream_url, PATH, filtered_body).await {
-                    Some((_ct, bytes)) => match filter_quick_audit_response(&bytes, &policy) {
-                        Some(filtered) => build_json_metadata_response(filtered),
-                        None => empty_audits_quick_response(),
-                    },
-                    None => empty_audits_quick_response(),
-                },
-            );
-        }
-    }
-
-    Ok(empty_audits_quick_response())
+    npm_audit(
+        &state,
+        auth.as_ref(),
+        &repo_key,
+        &headers,
+        body,
+        NpmAuditApi::Quick,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -3018,6 +3218,19 @@ async fn get_scoped_metadata(
 ) -> Result<Response, Response> {
     let scope = normalize_package_name(&scope);
     let package = normalize_package_name(&package);
+    if let Some((scope_part, name_part)) = encoded_scoped_version_parts(&scope) {
+        let full_name = build_scoped_package_name(scope_part, name_part);
+        validate_package_name(&full_name)?;
+        return get_package_version_metadata(
+            &state,
+            auth.as_ref(),
+            &repo_key,
+            &full_name,
+            &package,
+            base_url.as_str(),
+        )
+        .await;
+    }
     let full_name = build_scoped_package_name(&scope, &package);
     validate_package_name(&full_name)?;
     get_package_metadata_cached(
@@ -3066,7 +3279,15 @@ async fn get_scoped_version_metadata(
     if let Some((scope_part, name_part)) = encoded_scoped_tarball_parts(&scope, &package) {
         let full_name = build_scoped_package_name(scope_part, name_part);
         validate_package_name(&full_name)?;
-        return serve_tarball(&state, auth.as_ref(), &repo_key, &full_name, &version, &ctx).await;
+        return serve_tarball_to_client(
+            &state,
+            auth.as_ref(),
+            &repo_key,
+            &full_name,
+            &version,
+            &ctx,
+        )
+        .await;
     }
     let package = normalize_package_name(&package);
     let full_name = build_scoped_package_name(&scope, &package);
@@ -3088,6 +3309,7 @@ struct NpmMetadataArtifact {
     version: Option<String>,
     checksum_sha256: String,
     metadata: Option<serde_json::Value>,
+    created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Build an npm package metadata JSON response from a set of artifacts.
@@ -3113,6 +3335,30 @@ fn build_npm_metadata_response(
         ),
         want_abbreviated,
     ))
+}
+
+/// The packument `time` map, each live version's publish time plus `created` and `modified`
+/// Yarn's age gate and `npm install --before` read it (#5789)
+fn npm_packument_time(artifacts: &[NpmMetadataArtifact]) -> serde_json::Value {
+    let stamp = |t: &chrono::DateTime<chrono::Utc>| {
+        serde_json::Value::String(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    };
+    let mut time = serde_json::Map::new();
+    let mut created: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut modified: Option<chrono::DateTime<chrono::Utc>> = None;
+    for artifact in artifacts {
+        let Some(version) = &artifact.version else {
+            continue;
+        };
+        time.insert(version.clone(), stamp(&artifact.created_at));
+        created = Some(created.map_or(artifact.created_at, |c| c.min(artifact.created_at)));
+        modified = Some(modified.map_or(artifact.created_at, |m| m.max(artifact.created_at)));
+    }
+    if let (Some(created), Some(modified)) = (created, modified) {
+        time.insert("created".to_string(), stamp(&created));
+        time.insert("modified".to_string(), stamp(&modified));
+    }
+    serde_json::Value::Object(time)
 }
 
 /// Build the FULL packument JSON value from a set of stored artifacts — the
@@ -3175,6 +3421,7 @@ fn build_npm_metadata_value(
         "name": package_name,
         "versions": versions,
         "dist-tags": serde_json::Value::Object(dist_tags),
+        "time": npm_packument_time(artifacts),
     })
 }
 
@@ -3218,15 +3465,21 @@ fn merge_packument_into(acc: &mut serde_json::Value, next: serde_json::Value) {
 /// Choose the `latest` dist-tag for a set of versions when none is recorded.
 ///
 /// Per npm convention `latest` should be the highest **non-prerelease** semver,
-/// never auto-set to a prerelease by recency. We compare on the numeric
-/// `major.minor.patch` core (build metadata and prerelease suffixes are
-/// stripped); a version carrying a `-prerelease` suffix is excluded from the
-/// stable candidates. Falls back to the highest version overall when every
-/// version is a prerelease, and to the last (most-recently-created) version
-/// when nothing parses as semver. Returns `None` only for an empty input.
+/// never auto-set to a prerelease by recency. Versions are compared by SemVer
+/// precedence (build metadata ignored), so among pre-releases of one release
+/// `1.0.0-rc.1` outranks `1.0.0-alpha` whatever order they were published in.
+/// A version that is not strict SemVer but has a numeric `major[.minor[.patch]]`
+/// core still takes part, ranked by that core. Falls back to the highest
+/// version overall when every version is a prerelease, and to the last
+/// (most-recently-created) version when nothing parses. Ties go to the
+/// later-listed version. Returns `None` only for an empty input.
 fn derive_latest_version(versions: &[String]) -> Option<String> {
-    // Parse into (major, minor, patch, is_prerelease); `None` if not semver-ish.
-    fn parse(v: &str) -> Option<(u64, u64, u64, bool)> {
+    // `(precedence key, is_prerelease)`; `None` if not semver-ish.
+    fn parse(v: &str) -> Option<(semver::Version, bool)> {
+        if let Ok(strict) = semver::Version::parse(v) {
+            let is_pre = !strict.pre.is_empty();
+            return Some((strict, is_pre));
+        }
         let core = v.split('+').next().unwrap_or(v); // drop +build metadata
         let (mmp, is_pre) = match core.split_once('-') {
             Some((head, _pre)) => (head, true),
@@ -3236,27 +3489,24 @@ fn derive_latest_version(versions: &[String]) -> Option<String> {
         let major = parts.next()?.parse::<u64>().ok()?;
         let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
         let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-        Some((major, minor, patch, is_pre))
+        Some((semver::Version::new(major, minor, patch), is_pre))
     }
 
-    let mut best_stable: Option<(&String, (u64, u64, u64))> = None;
-    let mut best_any: Option<(&String, (u64, u64, u64))> = None;
-    for v in versions {
-        if let Some((major, minor, patch, is_pre)) = parse(v) {
-            let key = (major, minor, patch);
-            // Prefer the later-listed (more recent) version on ties.
-            if best_any.as_ref().is_none_or(|(_, k)| key >= *k) {
-                best_any = Some((v, key));
-            }
-            if !is_pre && best_stable.as_ref().is_none_or(|(_, k)| key >= *k) {
-                best_stable = Some((v, key));
-            }
-        }
-    }
+    let parsed: Vec<(&String, semver::Version, bool)> = versions
+        .iter()
+        .filter_map(|v| parse(v).map(|(key, is_pre)| (v, key, is_pre)))
+        .collect();
+    // `max_by` keeps the last of equal elements: the later-listed version.
+    let best = |stable_only: bool| {
+        parsed
+            .iter()
+            .filter(|(_, _, is_pre)| !(stable_only && *is_pre))
+            .max_by(|a, b| a.1.cmp_precedence(&b.1))
+            .map(|(v, _, _)| (*v).clone())
+    };
 
-    best_stable
-        .map(|(v, _)| v.clone())
-        .or_else(|| best_any.map(|(v, _)| v.clone()))
+    best(true)
+        .or_else(|| best(false))
         .or_else(|| versions.last().cloned())
 }
 
@@ -3322,6 +3572,7 @@ async fn fetch_npm_artifacts(
             version: a.version,
             checksum_sha256: a.checksum_sha256,
             metadata: a.metadata,
+            created_at: a.created_at,
         })
         .collect())
 }
@@ -3373,21 +3624,17 @@ fn npm_name_shape(package_name: &str) -> NpmNameShape<'_> {
 
 /// Validate an npm scope literal (`@scope`) for the policy allow-list.
 ///
-/// npm scope names follow the same character rules as package names: ASCII
-/// lowercase letters, digits, `-`, `_` and `.`, not starting with `.` or `_`,
-/// and at most 214 characters. Callers normalise to lowercase before
-/// validating, so uppercase input is accepted but stored case-folded.
+/// Uses the scope rule of [`crate::formats::npm::is_valid_npm_name`], so every
+/// scope a valid name can carry can also be allow-listed (#5725): ASCII
+/// lowercase letters, digits, `-`, `_`, `.` and `~` (any of them may lead),
+/// never exactly `.` or `..`, and at most 214 characters. Callers normalise to
+/// lowercase before validating, so uppercase input is accepted but stored
+/// case-folded.
 pub(crate) fn is_valid_npm_scope(scope: &str) -> bool {
     let Some(rest) = scope.strip_prefix('@') else {
         return false;
     };
-    !rest.is_empty()
-        && rest.len() <= 214
-        && !rest.starts_with('.')
-        && !rest.starts_with('_')
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    rest.len() <= 214 && crate::formats::npm::is_valid_npm_scope_segment(rest)
 }
 
 /// Per-repository npm name-namespace policy (#2327).
@@ -3642,15 +3889,29 @@ pub(crate) async fn fetch_npm_virtual_isolate(
 /// `package_name`, i.e. every Remote member must be withheld for this name on
 /// both legs (#3767). The ownership query only runs when the toggle is on, so
 /// a virtual without isolate mode pays one indexed config lookup.
+/// `non_remote_ids` are the Virtual's non-Remote leaves
+/// ([`proxy_helpers::non_remote_leaf_ids`]).
 async fn npm_virtual_isolates_name(
     db: &PgPool,
     virtual_repo_id: uuid::Uuid,
+    non_remote_ids: &[uuid::Uuid],
     package_name: &str,
 ) -> Result<bool, Response> {
     let isolate = fetch_npm_virtual_isolate(db, virtual_repo_id)
         .await
         .map_err(IntoResponse::into_response)?;
-    npm_virtual_owner_isolates(db, virtual_repo_id, package_name, isolate).await
+    if !isolate {
+        return Ok(false);
+    }
+    proxy_helpers::non_remote_ids_own_name_version(
+        db,
+        virtual_repo_id,
+        non_remote_ids,
+        package_name,
+        None,
+        "npm",
+    )
+    .await
 }
 
 /// [`npm_virtual_isolates_name`] for a caller that already read the toggle
@@ -3786,14 +4047,21 @@ async fn get_package_metadata(
     }
 
     let dist_tags = fetch_npm_dist_tags(&state.db, repo.id, package_name).await;
-    build_npm_metadata_response(
+    let mut packument = build_npm_metadata_value(
         &meta_artifacts,
         package_name,
         base_url,
         repo_key,
         &dist_tags,
-        want_abbreviated,
-    )
+    );
+    // The revision `npm unpublish` reads from `GET /{pkg}?write=true` and
+    // sends back as `-rev/{_rev}` (#5403). The abbreviated document carries
+    // no `_rev`, as on the npm registry.
+    if !want_abbreviated {
+        let rows = fetch_npm_package_rows(&state.db, repo.id, package_name).await?;
+        packument["_rev"] = serde_json::Value::String(npm_package_rev(&rows));
+    }
+    Ok(respond_with_packument(packument, want_abbreviated))
 }
 
 /// Fetch the full packument and extract a single version's metadata.
@@ -3946,28 +4214,35 @@ async fn npm_age_gated_tag_view(
     packument: &serde_json::Value,
 ) -> Result<Option<serde_json::Value>, Response> {
     if repo.repo_type == RepositoryType::Remote {
-        let Some(svc) = state.age_gate_service.as_ref() else {
-            return Ok(None);
-        };
-        if !AgeGateService::is_applicable(&proxy_helpers::age_gate_params(repo)) {
-            return Ok(None);
-        }
-        let params = crate::services::age_gate_service::resolve_repo_params(&state.db, repo.id)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        if !AgeGateService::is_applicable(&params) {
-            return Ok(None);
-        }
-        let mut view = packument.clone();
-        svc.filter_npm_packument(&params, package_name, &mut view)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        Ok(Some(view))
-    } else if repo.repo_type == RepositoryType::Virtual {
-        // Without a gated member the gated merge equals the one already built.
-        if state.age_gate_service.is_none()
-            || !proxy_helpers::virtual_has_age_gated_member(&state.db, repo.id).await
+        let mut view = None;
+        if let Some(svc) = state
+            .age_gate_service
+            .as_ref()
+            .filter(|_| AgeGateService::is_applicable(&proxy_helpers::age_gate_params(repo)))
         {
+            let params = crate::services::age_gate_service::resolve_repo_params(&state.db, repo.id)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            if AgeGateService::is_applicable(&params) {
+                let mut gated = packument.clone();
+                svc.filter_npm_packument(&params, package_name, &mut gated)
+                    .await
+                    .map_err(IntoResponse::into_response)?;
+                view = Some(gated);
+            }
+        }
+        // The Package Age Policy leaves its held versions out too (#5933).
+        let hold = quarantine_service::resolve_config(&state.db, repo.id).await;
+        if quarantine_service::should_quarantine(&hold) {
+            let held = view.get_or_insert_with(|| packument.clone());
+            quarantine_service::hide_held_npm_versions(&hold, held, chrono::Utc::now());
+        }
+        Ok(view)
+    } else if repo.repo_type == RepositoryType::Virtual {
+        // Without a gated or held member the merge equals the one already built.
+        let gated = state.age_gate_service.is_some()
+            && proxy_helpers::virtual_has_age_gated_member(&state.db, repo.id).await;
+        if !gated && !proxy_helpers::virtual_has_quarantine_member(&state.db, repo.id).await {
             return Ok(None);
         }
         Ok(Some(
@@ -4073,6 +4348,12 @@ async fn remote_member_packument_value(
                     .map_err(|e| e.into_response())?;
             }
         }
+        // The member's Package Age Policy leaves its held versions out (#5933).
+        quarantine_service::hide_held_npm_versions(
+            &quarantine_service::resolve_config(&state.db, member_id).await,
+            &mut json,
+            chrono::Utc::now(),
+        );
     }
     rewrite_npm_tarball_urls(&mut json, base_url, repo_key, Some(upstream_url));
     Ok(Some(json))
@@ -4321,6 +4602,14 @@ async fn merge_virtual_member_packuments(
         .map_err(IntoResponse::into_response)?;
 
     let mut merged: Option<serde_json::Value> = None;
+    // #5620: a member that could not answer (upstream 5xx, transport failure,
+    // an open breaker) is passed over like a miss, but when no member
+    // contributes the packument is unknowable: 503 + Retry-After, as the
+    // tarball walk answers (#5504), not a 404 npm reports as E404.
+    let mut unavailable = false;
+    // #6589: a member refused by its own upstream limits is the answer when
+    // no member contributes: npm reads the 429's `Retry-After`.
+    let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for batch in members.chunks(packument_member_fanout()) {
         let contributions = futures::future::join_all(batch.iter().map(|member| {
             virtual_member_packument_contribution(
@@ -4335,18 +4624,35 @@ async fn merge_virtual_member_packuments(
         }))
         .await;
         for contribution in contributions {
-            if let Some(value) = contribution? {
-                match merged.as_mut() {
+            match contribution {
+                Ok(Some(value)) => match merged.as_mut() {
                     Some(acc) => merge_packument_into(acc, value),
                     None => merged = Some(value),
+                },
+                Ok(None) => {}
+                Err(resp) if limit_refusals.note(&resp) => {
+                    unavailable = true;
                 }
+                Err(resp) => return Err(resp),
             }
         }
     }
 
-    merged.ok_or_else(|| {
+    merged.ok_or_else(|| packument_walk_miss(unavailable, &limit_refusals))
+}
+
+/// The answer of a virtual packument walk no member contributed to (#5620):
+/// the retryable 503 when a member could not answer, or the member's own
+/// upstream-limit refusal (#6589); the 404 otherwise.
+fn packument_walk_miss(
+    unavailable: bool,
+    limit_refusals: &proxy_helpers::LimitRefusalSlot,
+) -> Response {
+    if unavailable {
+        limit_refusals.unavailable()
+    } else {
         AppError::NotFound("Package not found in any member repository".to_string()).into_response()
-    })
+    }
 }
 
 /// How many virtual members one npm packument request fetches at once (#4240).
@@ -4479,6 +4785,11 @@ async fn virtual_member_packument_contribution(
                 member_key = %member.key,
                 "npm metadata proxy fetch missed for virtual member"
             );
+            // #5620: an unavailable member is reported, so the merge can tell
+            // "nobody has it" from "a member could not say".
+            if proxy_helpers::is_member_unavailable_response(&e) {
+                return Err(e);
+            }
             Ok(None)
         }
     }
@@ -4746,14 +5057,21 @@ async fn rewrite_and_respond_with_age_gate_params(
     want_abbreviated: bool,
 ) -> Result<Response, Response> {
     let mut filtered = content.clone();
-    if let (Some(svc), Ok(mut json)) = (
-        state.age_gate_service.as_ref(),
-        serde_json::from_slice::<serde_json::Value>(&content),
-    ) {
-        if AgeGateService::is_applicable(params) {
-            svc.filter_npm_packument(params, package_name, &mut json)
-                .await
-                .map_err(|e| e.into_response())?;
+    let age_gate = state
+        .age_gate_service
+        .as_ref()
+        .filter(|_| AgeGateService::is_applicable(params));
+    // The Package Age Policy holds a young version's tarball, so the
+    // packument leaves that version out too (#5933).
+    let hold = quarantine_service::resolve_config(&state.db, params.id).await;
+    if age_gate.is_some() || quarantine_service::should_quarantine(&hold) {
+        if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&content) {
+            if let Some(svc) = age_gate {
+                svc.filter_npm_packument(params, package_name, &mut json)
+                    .await
+                    .map_err(|e| e.into_response())?;
+            }
+            quarantine_service::hide_held_npm_versions(&hold, &mut json, chrono::Utc::now());
             filtered = Bytes::from(serde_json::to_vec(&json).unwrap_or_default());
         }
     }
@@ -4798,7 +5116,7 @@ async fn download_tarball(
 ) -> Result<Response, Response> {
     let package = normalize_package_name(&package);
     validate_package_name(&package)?;
-    serve_tarball(&state, auth.as_ref(), &repo_key, &package, &filename, &ctx).await
+    serve_tarball_to_client(&state, auth.as_ref(), &repo_key, &package, &filename, &ctx).await
 }
 
 async fn download_scoped_tarball(
@@ -4811,7 +5129,7 @@ async fn download_scoped_tarball(
     let package = normalize_package_name(&package);
     let full_name = build_scoped_package_name(&scope, &package);
     validate_package_name(&full_name)?;
-    serve_tarball(
+    serve_tarball_to_client(
         &state,
         auth.as_ref(),
         &repo_key,
@@ -4820,6 +5138,29 @@ async fn download_scoped_tarball(
         &ctx,
     )
     .await
+}
+
+/// [`serve_tarball`] as the tarball routes answer it (#5273).
+///
+/// npm fails an install on a `423` and retries a `503`. Under
+/// `fail_closed`, a tarball whose scan is still queued or running when the
+/// request stops waiting is refused `423 scan_pending`, and a retry joins
+/// that scan or finds its verdict, so a first install failed on a refusal a
+/// retry would have resolved. That refusal goes to the client as `503` with
+/// `Retry-After`. A `423` no retry resolves is left as it is, and so is
+/// everything else. [`serve_tarball`] itself keeps answering `423`: its
+/// Virtual walk ends on that status.
+async fn serve_tarball_to_client(
+    state: &SharedState,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    repo_key: &str,
+    package_name: &str,
+    filename: &str,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    serve_tarball(state, auth, repo_key, package_name, filename, ctx)
+        .await
+        .map_err(proxy_helpers::scan_pending_as_retryable_503)
 }
 
 /// Fetch an npm tarball from a virtual member's local storage, matching
@@ -4924,9 +5265,31 @@ pub(crate) enum NpmVirtualOwnership {
 ///   priority-aware (`OwnedAtPriority` / `NotOwned`);
 /// - it does not: the name-only fail-safe (`OwnedNameOnly` / `NotOwned`);
 /// - the name fails `is_valid_npm_name`: the check is skipped (`NotOwned`).
+#[cfg(test)]
 async fn resolve_npm_virtual_ownership(
     db: &PgPool,
     virtual_repo_id: uuid::Uuid,
+    package_name: &str,
+    filename: &str,
+) -> Result<NpmVirtualOwnership, Response> {
+    let expansion = proxy_helpers::fetch_virtual_expansion(db, virtual_repo_id).await?;
+    resolve_npm_virtual_ownership_among(
+        db,
+        virtual_repo_id,
+        &proxy_helpers::non_remote_leaf_ids(&expansion.members),
+        package_name,
+        filename,
+    )
+    .await
+}
+
+/// [`resolve_npm_virtual_ownership`] over the non-Remote leaves of an
+/// expansion the caller already holds, so the guard expands the Virtual once
+/// (#5537).
+async fn resolve_npm_virtual_ownership_among(
+    db: &PgPool,
+    virtual_repo_id: uuid::Uuid,
+    non_remote_ids: &[uuid::Uuid],
     package_name: &str,
     filename: &str,
 ) -> Result<NpmVirtualOwnership, Response> {
@@ -4937,7 +5300,7 @@ async fn resolve_npm_virtual_ownership(
     // that check rejects (uppercase, e.g. `MyPackage`), and the packument leg
     // isolates them case-insensitively, so skipping here would let the
     // tarball leg serve upstream for a name the packument hides.
-    if npm_virtual_isolates_name(db, virtual_repo_id, package_name).await? {
+    if npm_virtual_isolates_name(db, virtual_repo_id, non_remote_ids, package_name).await? {
         return Ok(NpmVirtualOwnership::OwnedNameOnly);
     }
     if !crate::formats::npm::is_valid_npm_name(package_name) {
@@ -4946,18 +5309,29 @@ async fn resolve_npm_virtual_ownership(
     let Some(version) = npm_version_from_tarball_filename(package_name, filename) else {
         // Fail-safe (#3646): no readable version, so fall back to the
         // name-only guard rather than fan out on a shape we cannot read.
-        let owns_name =
-            proxy_helpers::virtual_non_remote_owns_name(db, virtual_repo_id, package_name, "npm")
-                .await?;
+        let owns_name = proxy_helpers::non_remote_ids_own_name_version(
+            db,
+            virtual_repo_id,
+            non_remote_ids,
+            package_name,
+            None,
+            "npm",
+        )
+        .await?;
         return Ok(if owns_name {
             NpmVirtualOwnership::OwnedNameOnly
         } else {
             NpmVirtualOwnership::NotOwned
         });
     };
-    let owner_min_priority =
-        proxy_helpers::npm_virtual_owner_min_priority(db, virtual_repo_id, package_name, &version)
-            .await?;
+    let owner_min_priority = proxy_helpers::npm_virtual_owner_min_priority(
+        db,
+        virtual_repo_id,
+        non_remote_ids,
+        package_name,
+        &version,
+    )
+    .await?;
     Ok(match owner_min_priority {
         Some(min_priority) => NpmVirtualOwnership::OwnedAtPriority(min_priority),
         None => NpmVirtualOwnership::NotOwned,
@@ -4999,10 +5373,16 @@ async fn resolve_npm_virtual_ownership(
 /// the exact tarball URL (a pinned lockfile) cannot stream an out-of-scope
 /// `@scope/pkg` through a Remote member. Non-Remote members are always
 /// eligible.
+///
+/// `leaves` is the Virtual's unfiltered leaf expansion, which the owner
+/// guard and the member ranks are read from, and `members` the set that may
+/// serve (the caller's view of `leaves`): the caller expands the Virtual once
+/// for the whole decision (#5537).
 #[allow(clippy::result_large_err)]
 pub(crate) async fn npm_virtual_eligible_members(
     db: &PgPool,
     virtual_repo_id: uuid::Uuid,
+    leaves: &[proxy_helpers::ExpandedMember],
     members: Vec<crate::models::repository::Repository>,
     package_name: &str,
     filename: &str,
@@ -5013,8 +5393,14 @@ pub(crate) async fn npm_virtual_eligible_members(
     ),
     Response,
 > {
-    let ownership =
-        resolve_npm_virtual_ownership(db, virtual_repo_id, package_name, filename).await?;
+    let ownership = resolve_npm_virtual_ownership_among(
+        db,
+        virtual_repo_id,
+        &proxy_helpers::non_remote_leaf_ids(leaves),
+        package_name,
+        filename,
+    )
+    .await?;
     let member_ids: Vec<uuid::Uuid> = members.iter().map(|m| m.id).collect();
     let scope_policies = fetch_npm_scope_policies(db, &member_ids)
         .await
@@ -5025,10 +5411,7 @@ pub(crate) async fn npm_virtual_eligible_members(
         .collect();
     let members = match ownership {
         NpmVirtualOwnership::OwnedAtPriority(owner_min_priority) => {
-            // The priorities map is fetched only when an owner exists — one
-            // indexed query on exactly the requests the guard engages on.
-            let member_priorities =
-                proxy_helpers::fetch_virtual_member_priorities(db, virtual_repo_id).await?;
+            let member_priorities = proxy_helpers::virtual_member_ranks(leaves);
             members
                 .into_iter()
                 .filter(|m| {
@@ -5305,15 +5688,22 @@ async fn serve_tarball(
 
         // The supply-chain shadowing guard (#1217, #3646, #3955) and the
         // per-member scope policy (#2424): see `npm_virtual_eligible_members`.
-        let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
+        let expansion = proxy_helpers::fetch_virtual_expansion(&state.db, repo.id).await?;
+        let members = expansion.members.iter().map(|m| m.repo.clone()).collect();
         // #3178: authorize the member set against the CALLER before any
         // format-specific filtering, so a member this caller could not read
         // directly can never reach the byte resolver.
         let members =
             proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members).await?;
-        let (ownership, members) =
-            npm_virtual_eligible_members(&state.db, repo.id, members, package_name, filename)
-                .await?;
+        let (ownership, members) = npm_virtual_eligible_members(
+            &state.db,
+            repo.id,
+            &expansion.members,
+            members,
+            package_name,
+            filename,
+        )
+        .await?;
 
         // Passing `None` to the resolver when the guard suppresses every
         // Remote member is the load-bearing security primitive: see
@@ -5423,8 +5813,13 @@ async fn serve_tarball(
         // (no regression). The shared `resolve_virtual_download_from_members` is
         // deliberately left untouched so maven/hex and other formats are
         // unaffected.
+        // #5810: the virtual's member-fallback policy. In strict mode a
+        // scanning member that could not answer cuts the walk there: only the
+        // members ranked above it may still serve, else the answer is 503.
+        let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
+        let mut strict_cut = None;
         if let Some(proxy) = proxy_for_virtual {
-            for member in &members {
+            for (rank, member) in members.iter().enumerate() {
                 if member.repo_type != RepositoryType::Remote {
                     continue;
                 }
@@ -5476,6 +5871,12 @@ async fn serve_tarball(
                         {
                             return Err(resp);
                         }
+                        if fallback.is_strict()
+                            && proxy_helpers::is_member_unavailable_response(&resp)
+                        {
+                            strict_cut = Some(rank);
+                            break;
+                        }
                         debug!(
                             member_key = %member.key,
                             status = %status,
@@ -5486,6 +5887,10 @@ async fn serve_tarball(
                 }
             }
         }
+        let members = match strict_cut {
+            Some(cut) => members[..cut].to_vec(),
+            None => members,
+        };
 
         // #3785: a Remote member whose upstream publishes tarballs outside the
         // registry-standard `/-/` layout (GitHub Packages' `/download/…`) is
@@ -5500,12 +5905,17 @@ async fn serve_tarball(
         let member_fetch_urls =
             npm_virtual_member_fetch_urls(proxy_for_virtual, &members, package_name, filename)
                 .await;
-        let result = proxy_helpers::resolve_virtual_download_from_members_with_fetch_urls(
+        // #5129: these members serve without the inline scan, so a Remote
+        // member's fresh cached tarball may be answered with a presigned
+        // redirect once every fast-path gate passes.
+        let download = proxy_helpers::resolve_virtual_download_or_redirect(
+            state,
             members,
+            fallback,
             proxy_for_virtual,
             &upstream_path,
             &member_fetch_urls,
-            Some(ctx),
+            ctx,
             |member_id, location| {
                 let db = db.clone();
                 let state = state.clone();
@@ -5517,7 +5927,18 @@ async fn serve_tarball(
                 }
             },
         )
-        .await?;
+        .await
+        .map_err(|resp| match strict_cut {
+            // Nothing above the unavailable scanning member served (#5810).
+            Some(_) if !proxy_helpers::is_member_policy_block_response(&resp) => {
+                proxy_helpers::member_unavailable_response()
+            }
+            _ => resp,
+        })?;
+        let result = match download {
+            proxy_helpers::VirtualDownload::Redirect(redirect) => return Ok(redirect),
+            proxy_helpers::VirtualDownload::Stream(result) => result,
+        };
 
         // Always serve npm virtual-repo tarballs as `application/gzip`,
         // overriding whatever content type the proxy-cache sidecar recorded
@@ -5579,6 +6000,16 @@ async fn serve_tarball(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(map_storage_err)?;
+    // #4989: verify the stored bytes against the row (#4323).
+    let stream = crate::storage::verify::verify_row_serve(
+        stream,
+        &artifact.checksum_sha256,
+        &artifact.path,
+        artifact.size_bytes,
+        ctx.is_head,
+        || format!("{repo_key}/{}", artifact.path),
+    )
+    .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
@@ -5868,7 +6299,10 @@ async fn npm_lookup_within<T>(
     limit: std::time::Duration,
     lookup: impl std::future::Future<Output = Option<T>>,
 ) -> Option<T> {
-    tokio::time::timeout(limit, lookup).await.ok().flatten()
+    crate::services::upstream_circuit::within_own_deadline(limit, lookup)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Cache-only sibling of [`resolve_npm_tarball_upstream`]'s source lookup:
@@ -6236,6 +6670,18 @@ fn extract_version_tarball(
     })
 }
 
+/// Lock-name namespace of the hosted npm publish lock (#5399).
+const NPM_PUBLISH_LOCK_NAMESPACE: &str = "npm-publish";
+
+/// The 409 a publish of an already-published `name@version` answers.
+fn npm_version_exists(package_name: &str, version: &str) -> Response {
+    AppError::Conflict(format!(
+        "Version {} of {} already exists",
+        version, package_name
+    ))
+    .into_response()
+}
+
 /// Store a single npm version: check duplicates, write to storage, insert DB
 /// records, and update the package_versions table.
 #[allow(clippy::too_many_arguments)]
@@ -6266,12 +6712,10 @@ async fn store_npm_version(
     .await
     .map_err(map_db_err)?;
 
+    // Unlocked fast path; the authoritative check runs under the publish lock
+    // below (#5399).
     if existing.is_some() {
-        return Err(AppError::Conflict(format!(
-            "Version {} of {} already exists",
-            ver.version, package_name
-        ))
-        .into_response());
+        return Err(npm_version_exists(package_name, &ver.version));
     }
 
     super::cleanup_soft_deleted_artifact_checked(
@@ -6300,9 +6744,9 @@ async fn store_npm_version(
     )
     .await?;
 
-    // Store the tarball. On a shared cloud namespace the key is repo-scoped
-    // (#4293), so the guard below only ever refuses a key another repository
-    // could own on the legacy flat scheme (`STORAGE_KEY_SCHEME=flat`).
+    // On a shared cloud namespace the key is repo-scoped (#4293), so the guard
+    // below only ever refuses a key another repository could own on the
+    // legacy flat scheme (`STORAGE_KEY_SCHEME=flat`).
     let storage_key = build_npm_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &location.backend,
@@ -6311,66 +6755,128 @@ async fn store_npm_version(
     );
     proxy_helpers::guard_cross_repo_write(state, repo_id, &location.backend, &storage_key).await?;
     let storage = state.storage_for_repo_or_500(location)?;
-    storage
-        .put(&storage_key, Bytes::from(ver.tarball_bytes.clone()))
-        .await
-        .map_err(map_storage_err)?;
 
-    // Atomic quota admission, in the same transaction as the INSERT so
-    // concurrent publishes into the repository (or any sibling repository of
-    // a capped project) cannot jointly over-admit. A denial here is only
-    // reachable when a concurrent upload consumed the headroom after the
-    // preflight above.
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo_id,
-        &artifact_path,
-        size_bytes,
-    )
-    .await?;
-
-    // Insert artifact record
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
+    // #5399: every publish of one `name@version` writes the same
+    // path-derived key, so the duplicate check above cannot decide a race.
+    // The storage write runs INSIDE the publishing transaction, after
+    // `lock_publish_key`: concurrent publishes of one version serialise here,
+    // and a loser sees the winner's committed row under the lock BEFORE its
+    // write and answers 409 without touching the winner's object. Every
+    // failure after the write rolls the row back and runs
+    // `discard_unreferenced_publish_object`, which takes the same lock and
+    // removes the object only when no committed row names it.
+    let published: Result<uuid::Uuid, Response> = async {
+        let mut tx = state.db.begin().await.map_err(map_db_err)?;
+        super::publish_lock::lock_publish_key(
+            &mut tx,
+            NPM_PUBLISH_LOCK_NAMESPACE,
+            repo_id,
+            &location.backend,
+            &storage_key,
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo_id,
-        artifact_path,
-        package_name,
-        ver.version,
-        size_bytes,
-        ver.sha256,
-        "application/gzip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_db_err)?;
+        .await
+        .map_err(map_db_err)?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifacts \
+             WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
+        )
+        .bind(repo_id)
+        .bind(&artifact_path)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        if taken {
+            return Err(npm_version_exists(package_name, &ver.version));
+        }
 
-    // Store metadata
-    let npm_metadata = serde_json::json!({
-        "name": package_name,
-        "version": ver.version,
-        "version_data": ver.version_data,
-    });
+        // Write while holding only this key's publish lock. The
+        // repository-wide locks this transaction takes next (the quota
+        // admission's ledger and project rows, and the usage-ledger row the
+        // `artifacts` insert trigger updates) are acquired after the write, so
+        // a slow object write never stalls other publishes into the same
+        // repository or project (the ordering of #4892).
+        storage
+            .put(&storage_key, Bytes::from(ver.tarball_bytes.clone()))
+            .await
+            .map_err(map_storage_err)?;
 
-    sqlx::query(
-        "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
-         VALUES ($1, 'npm', $2) \
-         ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
-    )
-    .bind(artifact_id)
-    .bind(&npm_metadata)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_db_err)?;
-    tx.commit().await.map_err(map_db_err)?;
+        // Atomic quota admission, in the same transaction as the INSERT so
+        // concurrent publishes into the repository (or any sibling repository
+        // of a capped project) cannot jointly over-admit. A denial here is
+        // only reachable when a concurrent upload consumed the headroom after
+        // the preflight above.
+        super::publish_quota::admit_publish_in_tx(
+            &mut tx,
+            &state.db,
+            repo_id,
+            &artifact_path,
+            size_bytes,
+        )
+        .await?;
+
+        // `ON CONFLICT DO NOTHING` returns no row when a writer that does not
+        // take the publish lock committed this path first: answer the same
+        // 409 as the locked check rather than the 500 a bare unique violation
+        // on `artifacts (repository_id, path)` raised.
+        let artifact_id: uuid::Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO artifacts (
+                repository_id, path, name, version, size_bytes,
+                checksum_sha256, content_type, storage_key, uploaded_by
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (repository_id, path) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(repo_id)
+        .bind(&artifact_path)
+        .bind(package_name)
+        .bind(&ver.version)
+        .bind(size_bytes)
+        .bind(&ver.sha256)
+        .bind("application/gzip")
+        .bind(&storage_key)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| npm_version_exists(package_name, &ver.version))?;
+
+        let npm_metadata = serde_json::json!({
+            "name": package_name,
+            "version": ver.version,
+            "version_data": ver.version_data,
+        });
+        sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+             VALUES ($1, 'npm', $2) \
+             ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2",
+        )
+        .bind(artifact_id)
+        .bind(&npm_metadata)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(artifact_id)
+    }
+    .await;
+    let artifact_id = match published {
+        Ok(id) => id,
+        Err(response) => {
+            super::publish_lock::discard_unreferenced_publish_object(
+                &state.db,
+                &storage,
+                NPM_PUBLISH_LOCK_NAMESPACE,
+                repo_id,
+                &location.backend,
+                &storage_key,
+            )
+            .await;
+            return Err(response);
+        }
+    };
 
     crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo_id, artifact_id)
         .await;
@@ -6393,6 +6899,7 @@ async fn store_npm_version(
     crate::services::package_service::register_published_package_with_metadata(
         &state.db,
         &state.event_bus,
+        crate::services::package_service::PublishedArtifact::new(artifact_id, user_id),
         repo_id,
         package_name,
         &ver.version,
@@ -6778,8 +7285,13 @@ async fn dist_tags_delete(
 // `DELETE /{pkg}/-rev/{_rev}`. It reads a 404 on any of them as "already
 // gone", so these must exist or an unpublish silently does nothing.
 //
-// This registry keeps no packument revisions and serves no `_rev`, so the
-// client sends `-rev/undefined`; any `{rev}` is accepted.
+// The hosted full packument carries a `_rev` derived from the package's live
+// rows ([`npm_package_rev`], #5403). A packument rewrite or whole-package
+// unpublish whose `{rev}` no longer matches answers 409, so an unpublish
+// computed from an old packument cannot remove a version published after the
+// client read it. See [`check_npm_unpublish_rev`] for clients that send no
+// revision (`-rev/undefined`). The tarball delete names its one file and is
+// not checked.
 
 /// One live artifact row of an npm package, as unpublish sees it.
 struct NpmPackageRow {
@@ -6852,6 +7364,53 @@ async fn fetch_npm_package_rows(
         .collect())
 }
 
+/// The `_rev` of a hosted npm package: `<live row count>-<digest>`, the digest
+/// a SHA-256 over the sorted ids of its live artifact rows (#5403). Any
+/// publish, unpublish or delete of the package changes it.
+fn npm_package_rev(rows: &[NpmPackageRow]) -> String {
+    use sha2::Digest;
+    let mut ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
+    ids.sort();
+    let mut hasher = sha2::Sha256::new();
+    for id in &ids {
+        hasher.update(id.as_bytes());
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    format!("{}-{}", ids.len(), &digest[..32])
+}
+
+/// The `{rev}` a client sends when its packument carried no `_rev` (one read
+/// before #5403, or a hand-rolled client).
+const NPM_REV_UNDEFINED: &str = "undefined";
+
+/// Refuse an unpublish computed from a packument that is no longer current
+/// (#5403): 409 unless `rev` is the package's [`npm_package_rev`] over the
+/// same `rows` the unpublish acts on.
+///
+/// A client without a revision (`-rev/undefined`) is let through only when
+/// `removed_versions` is `None` (the whole-package unpublish, which removes
+/// everything either way) or exactly one version, which is what
+/// `npm unpublish <pkg>@<version>` removes; a rewrite that would remove more
+/// is the over-delete a concurrent publish causes and answers 409 too.
+#[allow(clippy::result_large_err)]
+fn check_npm_unpublish_rev(
+    rows: &[NpmPackageRow],
+    rev: &str,
+    removed_versions: Option<usize>,
+) -> Result<(), Response> {
+    let current = npm_package_rev(rows);
+    let accepted =
+        rev == current || (rev == NPM_REV_UNDEFINED && removed_versions.is_none_or(|n| n == 1));
+    if accepted {
+        return Ok(());
+    }
+    Err(AppError::Conflict(format!(
+        "the package changed since its packument was read (revision {rev} is not \
+         the current {current}); fetch it again with ?write=true and retry"
+    ))
+    .into_response())
+}
+
 /// The versions a `PUT /{pkg}/-rev/{rev}` packument keeps.
 #[allow(clippy::result_large_err)]
 fn parse_unpublish_packument(
@@ -6884,6 +7443,45 @@ fn rows_not_kept<'a>(
         .collect()
 }
 
+/// Drop every dist-tag of `package` that points at one of `versions` once no
+/// live `artifacts` row of that version is left in the repository (#5604).
+///
+/// Shared by `npm unpublish` and every soft delete that goes through
+/// `ArtifactService::finish_delete` (the REST artifact delete included), so a
+/// tag can never outlive the version it names: a stale `latest` would
+/// otherwise come back into force the moment that version is republished,
+/// overriding the semver-derived `latest` of newer versions. `latest` is not
+/// rewritten here; once its tag is gone the packument derives it again from
+/// the versions that are left ([`derive_latest_version`]). A no-op for a
+/// package without a dist-tags row (every non-npm artifact).
+pub(crate) async fn drop_dist_tags_for_deleted_versions(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    package: &str,
+    versions: &[String],
+) -> sqlx::Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE npm_dist_tags t SET tags = COALESCE( \
+             (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(t.tags) e \
+              WHERE NOT (e.value #>> '{}' = ANY($3) AND NOT EXISTS ( \
+                  SELECT 1 FROM artifacts a \
+                  WHERE a.repository_id = t.repository_id AND a.name = t.name \
+                    AND a.version = e.value #>> '{}' AND a.is_deleted = false))), \
+             '{}'::jsonb), updated_at = NOW() \
+         WHERE t.repository_id = $1 AND t.name = $2 \
+           AND EXISTS (SELECT 1 FROM jsonb_each(t.tags) e WHERE e.value #>> '{}' = ANY($3))",
+    )
+    .bind(repo_id)
+    .bind(package)
+    .bind(versions)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Remove `rows` through `ArtifactService` (soft delete, audit,
 /// `artifact.deleted` webhook, replication delete tasks, search removal),
 /// drop dist-tags that pointed at a removed version (`latest` is then derived
@@ -6906,18 +7504,9 @@ async fn unpublish_npm_rows(
         }
         removed_versions.extend(row.version.clone());
     }
-    sqlx::query(
-        "UPDATE npm_dist_tags SET tags = COALESCE( \
-             (SELECT jsonb_object_agg(key, value) FROM jsonb_each(tags) \
-              WHERE NOT (value #>> '{}' = ANY($3))), '{}'::jsonb), updated_at = NOW() \
-         WHERE repository_id = $1 AND name = $2",
-    )
-    .bind(repo.id)
-    .bind(package)
-    .bind(&removed_versions)
-    .execute(&state.db)
-    .await
-    .map_err(map_db_err)?;
+    drop_dist_tags_for_deleted_versions(&state.db, repo.id, package, &removed_versions)
+        .await
+        .map_err(map_db_err)?;
     let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
         .bind(repo.id)
         .execute(&state.db)
@@ -6947,6 +7536,7 @@ async fn unpublish_versions_for(
     auth: Option<&AuthExtension>,
     repo_key: &str,
     package: &str,
+    rev: &str,
     body: &[u8],
 ) -> Result<Response, Response> {
     let repo = resolve_npm_unpublish_target(state, auth, repo_key).await?;
@@ -6964,6 +7554,13 @@ async fn unpublish_versions_for(
         )
         .into_response());
     }
+    // `removed` comes from the same `rows` the revision is checked over, so a
+    // version published after this read is neither checked nor removed.
+    let removed_versions: std::collections::HashSet<&str> = removed
+        .iter()
+        .filter_map(|r| r.version.as_deref())
+        .collect();
+    check_npm_unpublish_rev(&rows, rev, Some(removed_versions.len()))?;
     unpublish_npm_rows(state, auth, &repo, package, &removed).await?;
     Ok(npm_ok_response())
 }
@@ -6974,12 +7571,14 @@ async fn unpublish_package_for(
     auth: Option<&AuthExtension>,
     repo_key: &str,
     package: &str,
+    rev: &str,
 ) -> Result<Response, Response> {
     let repo = resolve_npm_unpublish_target(state, auth, repo_key).await?;
     let rows = fetch_npm_package_rows(&state.db, repo.id, package).await?;
     if rows.is_empty() {
         return Err(npm_package_not_found(package));
     }
+    check_npm_unpublish_rev(&rows, rev, None)?;
     let all: Vec<&NpmPackageRow> = rows.iter().collect();
     unpublish_npm_rows(state, auth, &repo, package, &all).await?;
     let _ = sqlx::query("DELETE FROM npm_dist_tags WHERE repository_id = $1 AND name = $2")
@@ -7051,58 +7650,58 @@ fn encoded_scoped_unpublish_name(scope: &str, rev_segment: &str) -> Result<Strin
 async fn unpublish_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, package, _rev)): Path<(String, String, String)>,
+    Path((repo_key, package, rev)): Path<(String, String, String)>,
     body: Bytes,
 ) -> Result<Response, Response> {
     let package = unscoped_unpublish_name(&package)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
 }
 
 async fn unpublish_scoped_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, scope, package, _rev)): Path<(String, String, String, String)>,
+    Path((repo_key, scope, package, rev)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<Response, Response> {
     let package = scoped_unpublish_name(&scope, &package)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
 }
 
 async fn unpublish_encoded_scoped_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, scope, rev_segment, _rev)): Path<(String, String, String, String)>,
+    Path((repo_key, scope, rev_segment, rev)): Path<(String, String, String, String)>,
     body: Bytes,
 ) -> Result<Response, Response> {
     let package = encoded_scoped_unpublish_name(&scope, &rev_segment)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
 }
 
 async fn unpublish_package(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, package, _rev)): Path<(String, String, String)>,
+    Path((repo_key, package, rev)): Path<(String, String, String)>,
 ) -> Result<Response, Response> {
     let package = unscoped_unpublish_name(&package)?;
-    unpublish_package_for(&state, auth.as_ref(), &repo_key, &package).await
+    unpublish_package_for(&state, auth.as_ref(), &repo_key, &package, &rev).await
 }
 
 async fn unpublish_scoped_package(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, scope, package, _rev)): Path<(String, String, String, String)>,
+    Path((repo_key, scope, package, rev)): Path<(String, String, String, String)>,
 ) -> Result<Response, Response> {
     let package = scoped_unpublish_name(&scope, &package)?;
-    unpublish_package_for(&state, auth.as_ref(), &repo_key, &package).await
+    unpublish_package_for(&state, auth.as_ref(), &repo_key, &package, &rev).await
 }
 
 async fn unpublish_encoded_scoped_package(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, scope, rev_segment, _rev)): Path<(String, String, String, String)>,
+    Path((repo_key, scope, rev_segment, rev)): Path<(String, String, String, String)>,
 ) -> Result<Response, Response> {
     let package = encoded_scoped_unpublish_name(&scope, &rev_segment)?;
-    unpublish_package_for(&state, auth.as_ref(), &repo_key, &package).await
+    unpublish_package_for(&state, auth.as_ref(), &repo_key, &package, &rev).await
 }
 
 async fn unpublish_tarball(
@@ -7191,6 +7790,23 @@ fn rewrite_npm_tarball_urls(
                 if let Some(d) = dist.as_object_mut() {
                     d.insert("tarball".to_string(), serde_json::Value::String(url));
                 }
+            }
+            // #6572: npm keeps only the pathname of `dist.attestations.url`
+            // and resolves it against the registry's origin, so an upstream
+            // URL sends `npm audit signatures` outside the repository prefix
+            if let Some(url) = dist
+                .get_mut("attestations")
+                .and_then(|a| a.get_mut("url"))
+                .filter(|u| u.is_string())
+            {
+                let spec = url
+                    .as_str()
+                    .and_then(|u| u.split_once("/-/npm/v1/attestations/"))
+                    .map(|(_, spec)| spec.to_string())
+                    .unwrap_or_else(|| format!("{}@{version}", pkg_name.replace('/', "%2f")));
+                *url = serde_json::Value::String(format!(
+                    "{base_url}/npm/{repo_key}/-/npm/v1/attestations/{spec}"
+                ));
             }
         }
     }
@@ -7347,6 +7963,15 @@ fn build_npm_storage_key(
     scheme.write_key(storage_backend, "npm", repo_id, artifact_path)
 }
 
+/// Split the decoded scope of an encoded scoped version request (#5790)
+///
+/// `GET /{repo}/@scope%2fname/{version}` matches the scoped packument route
+/// with the decoded scope `scope/name` and the version as the package,
+/// so this returns `(scope, name)` for that shape and `None` for a plain `@scope/name`
+fn encoded_scoped_version_parts(decoded_scope: &str) -> Option<(&str, &str)> {
+    decoded_scope.split_once('/')
+}
+
 /// Build a scoped package name from scope and package.
 fn build_scoped_package_name(scope: &str, package: &str) -> String {
     format!("@{}/{}", scope, package)
@@ -7420,7 +8045,7 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7638,7 +8263,7 @@ mod tests {
     fn bulk_advisory_response_filters_names() {
         let p = policy_with_patterns(&[], Some(false), &["lodash*"]);
         let body = br#"{"lodash":[{"id":1}],"express":[{"id":2}]}"#;
-        let out = filter_bulk_advisory_response(body, &p);
+        let out = filter_bulk_advisory_response(body, &p).expect("object");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v.get("lodash").is_some());
         assert!(v.get("express").is_none());
@@ -8149,8 +8774,13 @@ mod tests {
         assert!(!is_valid_npm_scope("types"));
         assert!(!is_valid_npm_scope("@"));
         assert!(!is_valid_npm_scope("@Types")); // callers lowercase first
-        assert!(!is_valid_npm_scope("@.hidden"));
-        assert!(!is_valid_npm_scope("@_private"));
+                                                // #5725: npm allows a scope to start with `.`, `_`, `-` or `~`.
+        for scope in ["@.hidden", "@_private", "@-dash", "@~tilde"] {
+            assert!(is_valid_npm_scope(scope), "{scope}");
+        }
+        assert!(!is_valid_npm_scope("@."));
+        assert!(!is_valid_npm_scope("@.."));
+        assert!(!is_valid_npm_scope("@a b"));
         assert!(!is_valid_npm_scope("@sc/ope"));
         assert!(!is_valid_npm_scope(&format!("@{}", "a".repeat(215))));
     }
@@ -8920,6 +9550,100 @@ mod tests {
         );
     }
 
+    /// #5129 security: a virtual that scans on proxy over a Remote member
+    /// that does not still sends that member through the inline scan gate
+    /// (#3023, stricter of the two policies), so the member's fresh cached
+    /// tarball is never handed out as a presigned redirect. Control: with no
+    /// scan policy on either, the same request redirects. DB-backed.
+    #[tokio::test]
+    async fn test_virtual_tarball_never_redirects_when_the_virtual_scans_5129_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = format!("redir5129-{}", uuid::Uuid::new_v4().simple());
+        let file = format!("{package}-1.0.0.tgz");
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package, "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": {"name": package, "version": "1.0.0",
+                    "dist": {"tarball": format!("{}/{package}/-/{file}", upstream.uri())}}}
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}/-/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"cached-body".to_vec()))
+            .mount(&upstream)
+            .await;
+
+        let (remote_id, remote_key, _remote_dir) =
+            tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(remote_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure remote member");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(fx.repo_id)
+        .bind(remote_id)
+        .execute(&fx.pool)
+        .await
+        .expect("attach member");
+        tdh::publish_repo(&fx.pool, remote_id).await;
+
+        // The member's fresh cache entry, on a backend that can presign.
+        let scope = crate::services::proxy_cache_scope::ProxyCacheScope::unscoped();
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(fx.pool.clone(), scope.clone());
+        let cache_path = format!("{package}/-/{file}");
+        backend.seed_fresh_entry(
+            &crate::services::proxy_service::ProxyService::cache_storage_key(
+                &scope,
+                &remote_key,
+                &cache_path,
+            )
+            .unwrap(),
+            &crate::services::proxy_service::ProxyService::cache_metadata_key(
+                &scope,
+                &remote_key,
+                &cache_path,
+            )
+            .unwrap(),
+        );
+        let state = tdh::build_state_with_proxy_presigned(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy,
+        );
+        let app = tdh::router_anon(super::router(), state);
+        let uri = format!("/{}/{package}/-/{file}", fx.repo_key);
+
+        let (status, body) = tdh::send(app.clone(), tdh::get(uri.clone())).await;
+        assert!(
+            status.is_redirection(),
+            "control: an unscanned member's fresh cached tarball redirects, got {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // The virtual scans; the member does not.
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+        let (status, _) = tdh::send(app, tdh::get(uri)).await;
+        assert!(
+            !status.is_redirection(),
+            "a member the virtual scans must go through the scan gate, never a redirect \
+             (got {status})"
+        );
+    }
+
     /// #3646: every `dist.tarball` a Virtual packument advertises must be
     /// downloadable from that same Virtual, in both member orders, scoped and
     /// unscoped. A hosted member holding ONE fork build of a name must not
@@ -9307,6 +10031,17 @@ mod tests {
         crate::api::handlers::test_db_helpers::Fixture,
         Vec<crate::models::repository::Repository>,
     )> {
+        setup_ownership_rig_owning("fail-safe-pkg").await
+    }
+
+    /// [`setup_3955_ownership_rig`] with the hosted member owning
+    /// `package@1.0.0` instead of `fail-safe-pkg@1.0.0`.
+    async fn setup_ownership_rig_owning(
+        package: &str,
+    ) -> Option<(
+        crate::api::handlers::test_db_helpers::Fixture,
+        Vec<crate::models::repository::Repository>,
+    )> {
         use crate::api::handlers::test_db_helpers as tdh;
 
         let fx = tdh::Fixture::setup("virtual", "npm").await?;
@@ -9325,17 +10060,18 @@ mod tests {
             .expect("attach member");
         }
         let local_repo = tdh::make_repo_info(local_id, &local_key, &local_dir, "local", None);
-        let artifact_path = "fail-safe-pkg/1.0.0/fail-safe-pkg-1.0.0.tgz";
+        let basename = package.rsplit('/').next().unwrap_or(package);
+        let artifact_path = format!("{package}/1.0.0/{basename}-1.0.0.tgz");
         tdh::seed_artifact(
             &fx.state,
             &fx.pool,
             &local_repo,
             &format!("npm/{artifact_path}"),
-            artifact_path,
-            "fail-safe-pkg",
+            &artifact_path,
+            package,
             "1.0.0",
             "application/gzip",
-            Bytes::from_static(b"tgz:fail-safe-pkg-1.0.0"),
+            Bytes::from(format!("tgz:{package}-1.0.0")),
             fx.user_id,
         )
         .await;
@@ -9462,6 +10198,66 @@ mod tests {
                 matches!(invalid, NpmVirtualOwnership::NotOwned),
                 "an invalid npm name must skip the ownership check ({filename}), got {invalid:?}"
             );
+        }
+    }
+
+    /// #5725: a hosted `@_scope/x` (a name npm accepts) withholds the Remote
+    /// tarball. `is_valid_npm_name` used to reject a scope starting with `_`,
+    /// `.` or `~`, so the guard skipped the ownership check (`NotOwned`) and
+    /// the Remote member stayed eligible: it could shadow the hosted bytes.
+    /// Runs the same member filter and proxy decision `serve_tarball` does.
+    #[tokio::test]
+    async fn test_tarball_ownership_npm_scoped_shapes_withhold_proxy_5725() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        for package in ["@_scope/x", "@.scope/x", "@~scope/x", "@scope/_x"] {
+            let Some((fx, members)) = setup_ownership_rig_owning(package).await else {
+                return;
+            };
+            let expansion = proxy_helpers::fetch_virtual_expansion(&fx.pool, fx.repo_id)
+                .await
+                .expect("virtual expansion");
+            let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+            let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+            let basename = package.rsplit('/').next().unwrap();
+            let mut outcomes = Vec::new();
+            for filename in [format!("{basename}-1.0.0.tgz"), format!("{basename}.tgz")] {
+                let (ownership, eligible) = npm_virtual_eligible_members(
+                    &fx.pool,
+                    fx.repo_id,
+                    &expansion.members,
+                    members.clone(),
+                    package,
+                    &filename,
+                )
+                .await
+                .expect("eligible members");
+                let remote_eligible = eligible
+                    .iter()
+                    .any(|m| m.repo_type == RepositoryType::Remote);
+                let proxied =
+                    npm_virtual_resolver_proxy(ownership, &eligible, Some(proxy.as_ref()))
+                        .is_some();
+                outcomes.push((filename, ownership, remote_eligible && proxied));
+            }
+            fx.teardown().await;
+
+            assert!(
+                matches!(outcomes[0].1, NpmVirtualOwnership::OwnedAtPriority(1)),
+                "{package}: the hosted owner must be found, got {:?}",
+                outcomes[0].1
+            );
+            assert!(
+                matches!(outcomes[1].1, NpmVirtualOwnership::OwnedNameOnly),
+                "{package}: the name-only fail-safe must engage, got {:?}",
+                outcomes[1].1
+            );
+            for (filename, _, remote_can_serve) in &outcomes {
+                assert!(
+                    !remote_can_serve,
+                    "{package} ({filename}): no Remote member may serve the hosted tarball"
+                );
+            }
         }
     }
 
@@ -10957,6 +11753,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_encoded_scoped_version_parts_5790() {
+        assert_eq!(
+            encoded_scoped_version_parts("acme/lib"),
+            Some(("acme", "lib"))
+        );
+        assert_eq!(encoded_scoped_version_parts("acme"), None);
+        let (scope, name) = encoded_scoped_version_parts("acme/lib/x").unwrap();
+        assert!(validate_package_name(&build_scoped_package_name(scope, name)).is_err());
+        let (scope, name) = encoded_scoped_version_parts("../lib").unwrap();
+        assert!(validate_package_name(&build_scoped_package_name(scope, name)).is_err());
+    }
+
     // -----------------------------------------------------------------------
     // validate_npm_package_name
     // -----------------------------------------------------------------------
@@ -11003,6 +11812,93 @@ mod tests {
     fn test_validate_npm_package_name_max_length() {
         let name = "a".repeat(214);
         assert!(validate_package_name(&name).is_ok());
+    }
+
+    /// #5725: a scope or package part that is `.` or `..` would give a
+    /// storage key the filesystem backend normalises onto another package's
+    /// key, and npm refuses `node_modules` / `favicon.ico` outright.
+    #[test]
+    fn test_validate_npm_package_name_rejects_dot_segments_and_blocked_5725() {
+        for name in [
+            "@./x",
+            "@../x",
+            "@scope/.",
+            "@scope/..",
+            "@./.",
+            "node_modules",
+            "favicon.ico",
+            "Node_Modules",
+            "FAVICON.ICO",
+        ] {
+            assert!(validate_package_name(name).is_err(), "{name}");
+        }
+        for name in [
+            "@_s/x",
+            "@.s/x",
+            "@~s/x",
+            "@s/_x",
+            "@s/x.",
+            "@scope/node_modules",
+            "http",
+            "buffer",
+        ] {
+            assert!(validate_package_name(name).is_ok(), "{name}");
+        }
+    }
+
+    /// #5725: the dot-segment and blocked-name rejections hold on the real
+    /// routes, including the percent-encoded spellings the router decodes
+    /// into the path parameters. Validation runs before any database access,
+    /// so a lazily connecting pool is enough.
+    #[tokio::test]
+    async fn test_routes_reject_dot_segment_and_blocked_names_5725() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let dir = std::env::temp_dir().join(format!("ak-npm-5725-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let state = tdh::build_state(tdh::lazy_pool(), dir.to_str().unwrap());
+        let gets = [
+            "/npm/repo/@scope/%2e",
+            "/npm/repo/@scope/%2E",
+            "/npm/repo/@scope/%2e%2e",
+            "/npm/repo/@%2e/x",
+            "/npm/repo/@%2e%2e/x",
+            "/npm/repo/@scope%2f%2e",
+            "/npm/repo/@scope/%2e/1.0.0",
+            "/npm/repo/@scope/%2e/-/x-1.0.0.tgz",
+            "/npm/repo/@%2e/x/-/x-1.0.0.tgz",
+            "/npm/repo/node_modules",
+            "/npm/repo/favicon.ico",
+            "/npm/repo/NODE_MODULES/1.0.0",
+            "/npm/repo/node_modules/-/node_modules-1.0.0.tgz",
+        ];
+        let mut results = Vec::new();
+        for uri in gets {
+            let (status, _) = tdh::send(
+                tdh::router_anon(npm_mounted_router(), state.clone()),
+                tdh::get(uri.to_string()),
+            )
+            .await;
+            results.push((uri, status));
+        }
+        for uri in [
+            "/npm/repo/@scope/%2e",
+            "/npm/repo/@%2e/x",
+            "/npm/repo/node_modules",
+        ] {
+            let (status, _) = tdh::send(
+                tdh::router_anon(npm_mounted_router(), state.clone()),
+                tdh::put_json(uri.to_string(), Bytes::from_static(b"{}")),
+            )
+            .await;
+            results.push((uri, status));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let wrong: Vec<_> = results
+            .iter()
+            .filter(|(_, status)| *status != StatusCode::BAD_REQUEST)
+            .collect();
+        assert!(wrong.is_empty(), "every request must be a 400: {wrong:?}");
     }
 
     #[tokio::test]
@@ -11602,6 +12498,7 @@ mod tests {
             version: Some(version.to_string()),
             checksum_sha256: sha256.to_string(),
             metadata: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
         }
     }
 
@@ -11731,6 +12628,7 @@ mod tests {
                     "main": "index.js"
                 }
             })),
+            created_at: chrono::DateTime::UNIX_EPOCH,
         }];
 
         let body =
@@ -11754,6 +12652,7 @@ mod tests {
                 version: None,
                 checksum_sha256: SHA256_ABCD.to_string(),
                 metadata: None,
+                created_at: chrono::DateTime::UNIX_EPOCH,
             },
         ];
 
@@ -11763,6 +12662,48 @@ mod tests {
         let versions = body["versions"].as_object().unwrap();
         assert_eq!(versions.len(), 1);
         assert!(versions.contains_key("1.0.0"));
+    }
+
+    #[test]
+    fn test_build_npm_metadata_value_emits_time_5789() {
+        let at = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let artifacts = vec![
+            NpmMetadataArtifact {
+                created_at: at("2024-03-01T10:00:00.123Z"),
+                ..make_artifact("pkg/1.0.0/pkg-1.0.0.tgz", "1.0.0", SHA256_ZEROS)
+            },
+            NpmMetadataArtifact {
+                created_at: at("2024-03-02T11:30:00Z"),
+                ..make_artifact("pkg/1.0.1/pkg-1.0.1.tgz", "1.0.1", SHA256_ABCD)
+            },
+            NpmMetadataArtifact {
+                version: None,
+                created_at: at("2025-01-01T00:00:00Z"),
+                ..make_artifact("pkg/x/pkg-x.tgz", "x", SHA256_ABCD)
+            },
+        ];
+
+        let full = build_npm_metadata_value(
+            &artifacts,
+            "pkg",
+            "http://localhost:8080",
+            "npm-hosted",
+            &serde_json::Map::new(),
+        );
+
+        assert_eq!(full["time"]["1.0.0"], "2024-03-01T10:00:00.123Z");
+        assert_eq!(full["time"]["1.0.1"], "2024-03-02T11:30:00.000Z");
+        assert_eq!(full["time"]["created"], "2024-03-01T10:00:00.123Z");
+        assert_eq!(full["time"]["modified"], "2024-03-02T11:30:00.000Z");
+        assert_eq!(full["time"].as_object().unwrap().len(), 4);
+        assert_eq!(
+            abbreviate_packument(&full)["modified"],
+            "2024-03-02T11:30:00.000Z"
+        );
     }
 
     // Integrity preservation tests (issue #745)
@@ -11977,6 +12918,7 @@ mod tests {
             checksum_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
             metadata: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
         }];
         let scoped = vec![NpmMetadataArtifact {
             path: "@types/mdurl/2.0.0/mdurl-2.0.0.tgz".to_string(),
@@ -11984,6 +12926,7 @@ mod tests {
             checksum_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                 .to_string(),
             metadata: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
         }];
 
         let resp_unscoped = build_npm_metadata_response(
@@ -12275,6 +13218,107 @@ mod tests {
         cleanup().await;
     }
 
+    /// #5159: a `popularity` rule's name checks run on the npm Remote
+    /// tarball path. A homoglyph of the seed package `lodash` (Cyrillic `о`)
+    /// is refused before any upstream fetch; `lodash` itself is served.
+    #[tokio::test]
+    async fn test_remote_tarball_popularity_rule_blocks_homoglyph_5159() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let homoglyph = "l\u{043e}dash";
+        let seed_bytes = b"\x1f\x8b\x08lodash-5159";
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/lodash/-/lodash-4.17.21.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(seed_bytes.as_ref()))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        // The Remote tarball path consults the packument first; its content
+        // does not matter here.
+        Mock::given(method("GET"))
+            .and(path("/lodash"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&mock_server)
+            .await;
+        // Any other upstream request (the homoglyph's) is a failure.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(10)
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, curation_enabled = true, \
+             curation_default_action = 'allow' WHERE id = $2",
+        )
+        .bind(mock_server.uri())
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("point at mock upstream and enable curation");
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, rule_type, config, created_by) \
+             VALUES ($1, '*', '*', '*', 'block', 100, '#5159', 'popularity', $2, $3)",
+        )
+        .bind(fx.repo_id)
+        .bind(serde_json::json!({"block_typosquat": true, "download_name_checks": true}))
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert popularity rule");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+
+        let encoded = urlencoding::encode(homoglyph);
+        let (blocked_status, blocked_body) = tdh::send(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!(
+                "/{}/{encoded}/-/{encoded}-4.17.21.tgz",
+                fx.repo_key
+            )),
+        )
+        .await;
+        let (seed_status, seed_body) = tdh::send(
+            tdh::router_anon(router(), state),
+            tdh::get(format!("/{}/lodash/-/lodash-4.17.21.tgz", fx.repo_key)),
+        )
+        .await;
+
+        let _ = sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM proxy_cache_artifacts WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
+        let _ = std::fs::remove_dir_all(&fx.storage_dir);
+
+        assert_eq!(blocked_status, StatusCode::FORBIDDEN);
+        let blocked: serde_json::Value = serde_json::from_slice(&blocked_body).unwrap();
+        assert_eq!(blocked["error"], "curation_blocked");
+        assert_eq!(blocked["package"], homoglyph);
+        assert!(
+            blocked["reason"].as_str().unwrap().contains("'lodash'"),
+            "{blocked}"
+        );
+        assert_eq!(seed_status, StatusCode::OK);
+        assert_eq!(&seed_body[..], seed_bytes.as_ref());
+        // Dropping the server verifies the `.expect` counts.
+        drop(mock_server);
+    }
+
     /// #5504: the shared virtual artifact walk reads a member's upstream 5xx
     /// as "could not answer" on every format that uses it, not only Maven:
     /// with the higher-priority member missing (404), an npm Virtual tarball
@@ -12312,6 +13356,68 @@ mod tests {
                 (503, StatusCode::SERVICE_UNAVAILABLE),
                 (403, StatusCode::NOT_FOUND)
             ]
+        );
+    }
+
+    /// #5574: the hosted counterpart of the test above. A hosted npm member
+    /// whose stored tarball cannot be read is unavailable, so a Virtual tarball
+    /// nothing else serves answers a retryable 503 instead of the 404 a build
+    /// tool caches; a genuine missing row stays a 404.
+    #[tokio::test]
+    async fn test_virtual_tarball_503s_when_a_hosted_member_storage_fails_5574() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let path = "is-number5574/-/is-number5574-7.0.0.tgz";
+        let (local_id, _, local_dir) = tdh::create_repo(&pool, "local", "npm").await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&pool, "virtual", "npm").await;
+        tdh::publish_repo(&pool, local_id).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        tdh::link_virtual_member(&pool, virtual_id, local_id, 0).await;
+        // The row names a storage key no object exists under: every read of
+        // the bytes fails, as on a storage outage.
+        sqlx::query(
+            "INSERT INTO artifacts \
+             (repository_id, path, name, version, size_bytes, checksum_sha256, \
+              content_type, storage_key) \
+             VALUES ($1, $2, 'is-number5574', '7.0.0', 3, $3, 'application/gzip', $4)",
+        )
+        .bind(local_id)
+        .bind(path)
+        .bind("ab".repeat(32))
+        .bind(format!("npm/{path}.unreadable"))
+        .execute(&pool)
+        .await
+        .expect("seed hosted tarball row");
+
+        let state = tdh::build_state(pool.clone(), virtual_dir.to_str().unwrap());
+        let request = || tdh::get(format!("/{virtual_key}/{path}"));
+        let (unreadable, _) = tdh::send(tdh::router_anon(router(), state.clone()), request()).await;
+
+        // A missing row is still a miss, not an outage.
+        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(local_id)
+            .execute(&pool)
+            .await
+            .expect("drop hosted tarball row");
+        let (missing, _) = tdh::send(tdh::router_anon(router(), state.clone()), request()).await;
+
+        for id in [virtual_id, local_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&virtual_dir);
+
+        assert_eq!(
+            (unreadable, missing),
+            (StatusCode::SERVICE_UNAVAILABLE, StatusCode::NOT_FOUND),
+            "a hosted member's storage fault must answer 503, a missing row 404"
         );
     }
 
@@ -12435,6 +13541,41 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn test_advertised_tarball_filename_npm_scoped_shapes_5725() {
+        let up = Some("https://npm.pkg.github.com");
+        for (name, expected) in [
+            ("@_scope/x", "x-1.2.3.tgz"),
+            ("@.scope/x", "x-1.2.3.tgz"),
+            ("@~scope/x", "x-1.2.3.tgz"),
+            ("@scope/_x", "_x-1.2.3.tgz"),
+        ] {
+            assert_eq!(
+                npm_advertised_tarball_filename(
+                    "https://npm.pkg.github.com/download/@scope/x/1.2.3/abc",
+                    name,
+                    "1.2.3",
+                    up
+                )
+                .as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+        for name in ["@./x", "@scope/.", "node_modules"] {
+            assert_eq!(
+                npm_advertised_tarball_filename(
+                    "https://npm.pkg.github.com/download/x/1.2.3/abc",
+                    name,
+                    "1.2.3",
+                    up
+                ),
+                None,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -13658,6 +14799,295 @@ mod tests {
         cleanup().await;
     }
 
+    /// #5933: with the Package Age Policy on, a packument whose upstream
+    /// `Last-Modified` falls inside the window is served (the older version
+    /// stays installable), while the young version's tarball is still held.
+    #[tokio::test]
+    async fn test_age_policy_holds_the_young_tarball_not_the_packument_5933_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = chrono::Utc::now();
+        let released_now = now.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let packument = serde_json::json!({
+            "name": "agepkg",
+            "dist-tags": {"latest": "2.0.0"},
+            "versions": {
+                "1.0.0": {"name": "agepkg", "version": "1.0.0", "dist": {
+                    "tarball": format!("{}/agepkg/-/agepkg-1.0.0.tgz", upstream.uri())}},
+                "2.0.0": {"name": "agepkg", "version": "2.0.0", "dist": {
+                    "tarball": format!("{}/agepkg/-/agepkg-2.0.0.tgz", upstream.uri())}},
+            },
+            "time": {"1.0.0": "2015-10-21T07:28:00.000Z", "2.0.0": now.to_rfc3339()}
+        });
+        Mock::given(method("GET"))
+            .and(path("/agepkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", released_now.as_str())
+                    .set_body_json(&packument),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/agepkg/-/agepkg-2.0.0.tgz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("last-modified", released_now.as_str())
+                    .set_body_bytes(b"young-tarball".as_ref()),
+            )
+            .mount(&upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), \
+                    ($1, 'quarantine_duration_minutes', '1440')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable the Package Age Policy");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
+        let auth = tdh::admin_auth_ext();
+
+        let listing = super::get_package_metadata(
+            &state,
+            auth.as_ref(),
+            &fx.repo_key,
+            "agepkg",
+            "http://localhost",
+            false,
+        )
+        .await;
+        let tarball = super::download_tarball(
+            axum::extract::State(state.clone()),
+            axum::Extension(auth.clone()),
+            axum::extract::Path((
+                fx.repo_key.clone(),
+                "agepkg".to_string(),
+                "agepkg-2.0.0.tgz".to_string(),
+            )),
+            Default::default(),
+        )
+        .await;
+
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
+        let _ = std::fs::remove_dir_all(&fx.storage_dir);
+
+        let listing = match listing {
+            Ok(r) => r,
+            Err(r) => panic!(
+                "a packument with a young release must not be held, got {}",
+                r.status()
+            ),
+        };
+        assert_eq!(listing.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listing.into_body(), 1 << 20)
+            .await
+            .expect("read packument");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("parse packument");
+        assert!(json["versions"].get("1.0.0").is_some(), "{json}");
+        let status = match tarball {
+            Ok(r) => r.status(),
+            Err(r) => r.status(),
+        };
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "the young version's tarball stays held"
+        );
+    }
+
+    /// The version `npm install <range>` picks from a served packument.
+    fn npm_range_pick(packument: &serde_json::Value, range: &str) -> Option<String> {
+        let req = semver::VersionReq::parse(range).expect("range");
+        packument["versions"]
+            .as_object()?
+            .keys()
+            .filter_map(|v| semver::Version::parse(v).ok())
+            .filter(|v| req.matches(v))
+            .max()
+            .map(|v| v.to_string())
+    }
+
+    /// #5933: with the Package Age Policy on, the packument leaves out the
+    /// version whose tarball is still held and moves `latest` back, so
+    /// `^1.21.0` resolves to 1.21.0 rather than stopping at 1.21.1's 409. When
+    /// the window ends the version is listed again, so the view is not cached.
+    #[tokio::test]
+    async fn test_age_policy_hides_the_held_version_from_the_packument_5933_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let released = chrono::Utc::now() - chrono::Duration::hours(2);
+        let released_http = released.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let packument = serde_json::json!({
+            "name": "heldpkg",
+            "dist-tags": {"latest": "1.21.1"},
+            "versions": {
+                "1.21.0": {"name": "heldpkg", "version": "1.21.0", "dist": {
+                    "tarball": format!("{}/heldpkg/-/heldpkg-1.21.0.tgz", upstream.uri())}},
+                "1.21.1": {"name": "heldpkg", "version": "1.21.1", "dist": {
+                    "tarball": format!("{}/heldpkg/-/heldpkg-1.21.1.tgz", upstream.uri())}},
+            },
+            "time": {
+                "created": "2015-10-21T07:28:00.000Z",
+                "modified": released.to_rfc3339(),
+                "1.21.0": "2015-10-21T07:28:00.000Z",
+                "1.21.1": released.to_rfc3339()
+            }
+        });
+        Mock::given(method("GET"))
+            .and(path("/heldpkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", released_http.as_str())
+                    .set_body_json(&packument),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/heldpkg/-/heldpkg-1.21.1.tgz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("last-modified", released_http.as_str())
+                    .set_body_bytes(b"young-tarball".as_ref()),
+            )
+            .mount(&upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        async fn set_window(pool: &PgPool, repo_id: uuid::Uuid, minutes: &str) {
+            sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+                .bind(repo_id)
+                .execute(pool)
+                .await
+                .expect("clear the policy");
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) \
+                 VALUES ($1, 'quarantine_enabled', 'true'), \
+                        ($1, 'quarantine_duration_minutes', $2)",
+            )
+            .bind(repo_id)
+            .bind(minutes)
+            .execute(pool)
+            .await
+            .expect("set the Package Age Policy");
+            crate::services::quarantine_service::invalidate_config_cache(repo_id);
+        }
+        async fn serve(
+            state: &SharedState,
+            auth: Option<&AuthExtension>,
+            repo_key: &str,
+        ) -> (StatusCode, Option<serde_json::Value>) {
+            let response = super::get_package_metadata_cached(
+                state,
+                auth,
+                repo_key,
+                "heldpkg",
+                "http://localhost",
+                &HeaderMap::new(),
+            )
+            .await;
+            let response = match response {
+                Ok(r) => r,
+                Err(r) => r,
+            };
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("read packument");
+            (status, serde_json::from_slice(&body).ok())
+        }
+
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
+        assert!(
+            state.npm_packument_cache.is_some(),
+            "the packument cache is on"
+        );
+        let auth = tdh::admin_auth_ext();
+
+        // A day's window holds the 2 hour old 1.21.1.
+        set_window(&fx.pool, fx.repo_id, "1440").await;
+        let held = serve(&state, auth.as_ref(), &fx.repo_key).await;
+        let tarball = super::download_tarball(
+            axum::extract::State(state.clone()),
+            axum::Extension(auth.clone()),
+            axum::extract::Path((
+                fx.repo_key.clone(),
+                "heldpkg".to_string(),
+                "heldpkg-1.21.1.tgz".to_string(),
+            )),
+            Default::default(),
+        )
+        .await;
+        // An hour's window has passed for it.
+        set_window(&fx.pool, fx.repo_id, "60").await;
+        let after = serve(&state, auth.as_ref(), &fx.repo_key).await;
+
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
+        let _ = std::fs::remove_dir_all(&fx.storage_dir);
+
+        let (status, held) = held;
+        assert_eq!(status, StatusCode::OK);
+        let held = held.expect("packument JSON");
+        assert!(held["versions"].get("1.21.1").is_none(), "{held}");
+        assert!(held["time"].get("1.21.1").is_none(), "{held}");
+        assert!(held["versions"].get("1.21.0").is_some(), "{held}");
+        assert_eq!(held["dist-tags"]["latest"], "1.21.0");
+        assert_eq!(npm_range_pick(&held, "^1.21.0").as_deref(), Some("1.21.0"));
+        let status = match tarball {
+            Ok(r) => r.status(),
+            Err(r) => r.status(),
+        };
+        assert_eq!(status, StatusCode::CONFLICT, "1.21.1's tarball stays held");
+
+        let (status, after) = after;
+        assert_eq!(status, StatusCode::OK);
+        let after = after.expect("packument JSON");
+        assert!(after["versions"].get("1.21.1").is_some(), "{after}");
+        assert_eq!(after["dist-tags"]["latest"], "1.21.1");
+        assert_eq!(npm_range_pick(&after, "^1.21.0").as_deref(), Some("1.21.1"));
+    }
+
     /// GHSA-qxv7-p3mq-88fv: a remote npm tarball whose bytes disagree with
     /// the packument's `dist.integrity` must be SERVED (the client verifies
     /// the SRI itself) but NEVER CACHED — a second pull refetches upstream
@@ -13968,51 +15398,152 @@ mod tests {
         }
     }
 
-    /// Integration: a Hosted (Local) npm repo must serve `npm audit` with an
-    /// empty advisories object instead of returning 404. Without this, npm
-    /// audit fails the entire CI build. Tests the full router path so the
-    /// route table actually includes the new endpoint.
+    /// The two audit endpoints and a request body each accepts.
+    const AUDIT_ENDPOINTS_5631: [(&str, &str); 2] = [
+        (
+            "-/npm/v1/security/advisories/bulk",
+            r#"{"express":["4.17.0"]}"#,
+        ),
+        (
+            "-/npm/v1/security/audits/quick",
+            r#"{"name":"app","version":"1.0.0","requires":{"express":"^4.17.0"},"dependencies":{"express":{"version":"4.17.0"}}}"#,
+        ),
+    ];
+
+    /// POST one audit request through the router.
+    async fn post_audit_5631(
+        state: &crate::api::SharedState,
+        repo_key: &str,
+        endpoint: &str,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let app = tdh::router_anon(super::router(), state.clone());
+        let req = tdh::post(
+            format!("/{repo_key}/{endpoint}"),
+            "application/json",
+            Bytes::from(body.to_string()),
+        );
+        let (status, bytes) = tdh::send(app, req).await;
+        let parsed = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            panic!(
+                "audit answer must be JSON, got {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        (status, parsed)
+    }
+
+    /// The audit answer of a request nothing could perform (#5631): an error
+    /// status with an `error` message, never an advisory set.
+    fn assert_audit_refused_5631(
+        status: StatusCode,
+        body: &serde_json::Value,
+        expected: StatusCode,
+        context: &str,
+    ) {
+        assert_eq!(status, expected, "{context}: {body}");
+        assert_ne!(
+            body,
+            &serde_json::json!({}),
+            "{context}: never the empty map"
+        );
+        assert!(
+            body.get("advisories").is_none(),
+            "{context}: never an advisory report: {body}"
+        );
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("npm audit"),
+            "{context}: the error says audits are unavailable: {body}"
+        );
+    }
+
+    /// Attach a new `repo_type` npm repository to virtual `virtual_id` at
+    /// `priority`, public, with `upstream` as its upstream URL.
+    async fn attach_audit_member_5631(
+        pool: &sqlx::PgPool,
+        virtual_id: uuid::Uuid,
+        repo_type: &str,
+        upstream: Option<&str>,
+        priority: i32,
+    ) -> uuid::Uuid {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let (member_id, _key, dir) = tdh::create_repo(pool, repo_type, "npm").await;
+        let _ = std::fs::remove_dir_all(dir);
+        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+            .bind(upstream)
+            .bind(member_id)
+            .execute(pool)
+            .await
+            .expect("configure member");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(virtual_id)
+        .bind(member_id)
+        .bind(priority)
+        .execute(pool)
+        .await
+        .expect("attach member");
+        member_id
+    }
+
+    async fn drop_audit_members_5631(pool: &sqlx::PgPool, members: &[uuid::Uuid]) {
+        for member_id in members {
+            for sql in [
+                "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
+                "DELETE FROM repository_config WHERE repository_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(member_id).execute(pool).await;
+            }
+        }
+    }
+
+    /// State with a proxy service, as production runs: the audit forward goes
+    /// through it so a Remote's credentials and egress settings apply.
+    fn audit_state_5631(
+        fx: &crate::api::handlers::test_db_helpers::Fixture,
+    ) -> crate::api::SharedState {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy)
+    }
+
+    /// #5631: a hosted npm repository holds no advisory data, so both audit
+    /// endpoints answer `501` saying audits are not available through it.
+    /// Before, they answered `{}` / a zero-vulnerability report with `200`,
+    /// which npm prints as "found 0 vulnerabilities".
     #[tokio::test]
-    async fn test_local_repo_advisories_bulk_returns_empty_object() {
+    async fn test_hosted_repo_audit_answers_501_not_an_empty_report_5631() {
         use crate::api::handlers::test_db_helpers as tdh;
 
         let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
             return;
         };
-
-        let state = tdh::build_state(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
-        let app = tdh::router_anon(super::router(), state);
-
-        let uri = format!("/{}/-/npm/v1/security/advisories/bulk", fx.repo_key);
-        let body = serde_json::json!({
-            "express": ["4.17.0"],
-        })
-        .to_string();
-        let req = tdh::post(uri, "application/json", Bytes::from(body));
-        let (status, bytes) = tdh::send(app, req).await;
-
-        let cleanup_pool = fx.pool.clone();
-        let cleanup_repo = fx.repo_id;
-        let cleanup_user = fx.user_id;
-        let cleanup_dir = fx.storage_dir.clone();
-        let cleanup = || async move {
-            tdh::cleanup(&cleanup_pool, cleanup_repo, cleanup_user).await;
-            let _ = std::fs::remove_dir_all(&cleanup_dir);
-        };
-
-        if status != StatusCode::OK {
-            cleanup().await;
-            panic!("Local npm repo must answer audit with 200, got {status}");
+        let state = audit_state_5631(&fx);
+        let mut answers = Vec::new();
+        for (endpoint, body) in AUDIT_ENDPOINTS_5631 {
+            answers.push((
+                endpoint,
+                post_audit_5631(&state, &fx.repo_key, endpoint, body).await,
+            ));
         }
+        fx.teardown().await;
 
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("response must be JSON");
-        assert!(
-            parsed.is_object() && parsed.as_object().unwrap().is_empty(),
-            "Local repo audit must return empty object, got {parsed:?}"
-        );
-
-        cleanup().await;
+        for (endpoint, (status, body)) in answers {
+            assert_audit_refused_5631(status, &body, StatusCode::NOT_IMPLEMENTED, endpoint);
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hosted repository"),
+                "{endpoint}: {body}"
+            );
+        }
     }
 
     /// Integration: a Remote npm repo must forward the audit POST body
@@ -14044,8 +15575,8 @@ mod tests {
         });
         let client_request = serde_json::json!({"express": ["4.17.0"]});
 
-        // The audit passthrough goes through `send_upstream` (#4455): without
-        // `traceparent` the mock does not match and the test fails.
+        // The audit passthrough goes through the upstream send path (#4455):
+        // without `traceparent` the mock does not match and the test fails.
         let _otel = crate::testing::otel::trace_upstream_sends();
         Mock::given(method("POST"))
             .and(path("/-/npm/v1/security/advisories/bulk"))
@@ -14066,56 +15597,34 @@ mod tests {
             .await
             .expect("update upstream_url");
 
-        let state = tdh::build_state(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
-        let app = tdh::router_anon(super::router(), state);
+        let state = audit_state_5631(&fx);
+        let (status, parsed) = post_audit_5631(
+            &state,
+            &fx.repo_key,
+            "-/npm/v1/security/advisories/bulk",
+            &client_request.to_string(),
+        )
+        .await;
+        fx.teardown().await;
 
-        let uri = format!("/{}/-/npm/v1/security/advisories/bulk", fx.repo_key);
-        let req = tdh::post(
-            uri,
-            "application/json",
-            Bytes::from(client_request.to_string()),
-        );
-        let (status, bytes) = tdh::send(app, req).await;
-
-        let cleanup_pool = fx.pool.clone();
-        let cleanup_repo = fx.repo_id;
-        let cleanup_user = fx.user_id;
-        let cleanup_dir = fx.storage_dir.clone();
-        let cleanup = || async move {
-            tdh::cleanup(&cleanup_pool, cleanup_repo, cleanup_user).await;
-            let _ = std::fs::remove_dir_all(&cleanup_dir);
-        };
-
-        if status != StatusCode::OK {
-            cleanup().await;
-            panic!("Remote npm repo must proxy audit to upstream with 200, got {status}");
-        }
-
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("response must be JSON");
+        assert_eq!(status, StatusCode::OK, "{parsed}");
         assert_eq!(
             parsed, upstream_response,
             "Remote audit response must be the upstream payload verbatim"
         );
-
-        cleanup().await;
     }
 
-    /// Integration: a Remote npm repo whose upstream is unreachable must
-    /// degrade gracefully and return an empty advisories object so the
-    /// developer's `npm audit` command still exits cleanly. This is the
-    /// fallback contract callers depend on when the upstream is offline.
+    /// #5631: a Remote whose upstream is unreachable answers `503`, not the
+    /// empty advisory set it answered before (#1400's graceful degradation
+    /// reported an audit that never ran as "found 0 vulnerabilities").
     #[tokio::test]
-    async fn test_remote_repo_advisories_bulk_falls_back_when_upstream_down() {
+    async fn test_remote_repo_audit_answers_503_when_upstream_down_5631() {
         use crate::api::handlers::test_db_helpers as tdh;
 
         let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
             return;
         };
-
-        // Point at a localhost port that nothing is listening on. This is
-        // SSRF-safe through default_client because the request itself never
-        // completes; we just need a guaranteed connection failure.
+        // Nothing listens on port 1: a guaranteed connection failure.
         sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
             .bind("http://127.0.0.1:1")
             .bind(fx.repo_id)
@@ -14123,42 +15632,371 @@ mod tests {
             .await
             .expect("update upstream_url");
 
-        let state = tdh::build_state(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
-        let app = tdh::router_anon(super::router(), state);
+        let state = audit_state_5631(&fx);
+        let mut answers = Vec::new();
+        for (endpoint, body) in AUDIT_ENDPOINTS_5631 {
+            answers.push((
+                endpoint,
+                post_audit_5631(&state, &fx.repo_key, endpoint, body).await,
+            ));
+        }
+        fx.teardown().await;
 
-        let uri = format!("/{}/-/npm/v1/security/advisories/bulk", fx.repo_key);
-        let req = tdh::post(
-            uri,
-            "application/json",
-            Bytes::from(r#"{"express":["4.17.0"]}"#.as_bytes().to_vec()),
-        );
-        let (status, bytes) = tdh::send(app, req).await;
+        for (endpoint, (status, body)) in answers {
+            assert_audit_refused_5631(status, &body, StatusCode::SERVICE_UNAVAILABLE, endpoint);
+        }
+    }
 
-        let cleanup_pool = fx.pool.clone();
-        let cleanup_repo = fx.repo_id;
-        let cleanup_user = fx.user_id;
-        let cleanup_dir = fx.storage_dir.clone();
-        let cleanup = || async move {
-            tdh::cleanup(&cleanup_pool, cleanup_repo, cleanup_user).await;
-            let _ = std::fs::remove_dir_all(&cleanup_dir);
+    /// #5631: `npm audit` through a Virtual is answered by its Remote member,
+    /// with that member's upstream credentials. A Local member holds no
+    /// advisories and a Remote member whose upstream lacks the audit API
+    /// (`404`) are skipped; the first member that answers wins and its body is
+    /// served verbatim. Before, every Virtual answered `{}`.
+    #[tokio::test]
+    async fn test_virtual_audit_forwards_to_npmjs_remote_member_5631() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
         };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("public virtual");
 
-        if status != StatusCode::OK {
-            cleanup().await;
-            panic!(
-                "Remote npm repo must degrade to empty advisories on upstream \
-                 failure, got {status}"
-            );
+        // A registry without the audit API (a plain mirror).
+        let mirror = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&mirror)
+            .await;
+
+        let npmjs = MockServer::start().await;
+        let bulk_answer = serde_json::json!({
+            "express": [{"id": 1096820, "severity": "high", "vulnerable_versions": "<4.19.2"}]
+        });
+        let quick_answer = serde_json::json!({
+            "actions": [],
+            "advisories": {"1096820": {"module_name": "express", "severity": "high"}},
+            "muted": [],
+            "metadata": {"vulnerabilities": {"info": 0, "low": 0, "moderate": 0, "high": 1, "critical": 0}}
+        });
+        for ((endpoint, body), answer) in AUDIT_ENDPOINTS_5631
+            .iter()
+            .zip([bulk_answer.clone(), quick_answer.clone()])
+        {
+            let request: serde_json::Value = serde_json::from_str(body).unwrap();
+            let mock = Mock::given(method("POST"))
+                .and(path(format!("/{endpoint}")))
+                .and(body_json(request));
+            let mock = if std::env::var("JWT_SECRET").is_ok()
+                || std::env::var("SSO_ENCRYPTION_KEY").is_ok()
+            {
+                mock.and(header("authorization", "Bearer npm-audit-token-5631"))
+            } else {
+                mock
+            };
+            mock.respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(answer),
+            )
+            .expect(1)
+            .mount(&npmjs)
+            .await;
         }
 
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("response must be JSON");
-        assert!(
-            parsed.is_object() && parsed.as_object().unwrap().is_empty(),
-            "fallback response must be an empty object, got {parsed:?}"
-        );
+        let members = vec![
+            attach_audit_member_5631(&fx.pool, fx.repo_id, "local", None, 1).await,
+            attach_audit_member_5631(&fx.pool, fx.repo_id, "remote", Some(&mirror.uri()), 2).await,
+            attach_audit_member_5631(&fx.pool, fx.repo_id, "remote", Some(&npmjs.uri()), 3).await,
+        ];
+        // `save_upstream_auth` needs an encryption key; with one configured the
+        // npmjs mock only answers a request carrying the member's token.
+        if std::env::var("JWT_SECRET").is_ok() || std::env::var("SSO_ENCRYPTION_KEY").is_ok() {
+            let creds = crate::services::upstream_auth::build_credentials_json(
+                &crate::services::upstream_auth::UpstreamAuthType::Bearer {
+                    token: "npm-audit-token-5631".to_string(),
+                },
+            );
+            crate::services::upstream_auth::save_upstream_auth(
+                &fx.pool, members[2], "bearer", &creds,
+            )
+            .await
+            .expect("save upstream auth");
+        }
 
-        cleanup().await;
+        let state = audit_state_5631(&fx);
+        let mut answers = Vec::new();
+        for (endpoint, body) in AUDIT_ENDPOINTS_5631 {
+            answers.push(post_audit_5631(&state, &fx.repo_key, endpoint, body).await);
+        }
+        drop_audit_members_5631(&fx.pool, &members).await;
+        fx.teardown().await;
+
+        assert_eq!(answers[0], (StatusCode::OK, bulk_answer), "bulk audit");
+        assert_eq!(answers[1], (StatusCode::OK, quick_answer), "quick audit");
+        // wiremock verifies on drop: the mirror was asked (and skipped) once
+        // per endpoint, the npmjs member answered each endpoint once.
+    }
+
+    /// #5631: a Virtual with no member that can perform an audit answers `501`
+    /// saying audits are not available through it, never `{}`. Covers a
+    /// Virtual with no members and one whose only members are a Local and a
+    /// Remote whose upstream filter refuses the audit path.
+    #[tokio::test]
+    async fn test_virtual_audit_without_capable_member_answers_501_5631() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::upstream_filter::{save_upstream_filter, UpstreamFilter};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("public virtual");
+        let state = audit_state_5631(&fx);
+
+        let mut empty_virtual = Vec::new();
+        for (endpoint, body) in AUDIT_ENDPOINTS_5631 {
+            empty_virtual.push((
+                endpoint,
+                post_audit_5631(&state, &fx.repo_key, endpoint, body).await,
+            ));
+        }
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"leaked":[]}"#))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        let members = vec![
+            attach_audit_member_5631(&fx.pool, fx.repo_id, "local", None, 1).await,
+            attach_audit_member_5631(&fx.pool, fx.repo_id, "remote", Some(&upstream.uri()), 2)
+                .await,
+        ];
+        save_upstream_filter(
+            &fx.pool,
+            members[1],
+            &UpstreamFilter {
+                include_patterns: vec![],
+                exclude_patterns: vec!["^-/npm/v1/security/".to_string()],
+            },
+        )
+        .await
+        .expect("save filter");
+        crate::services::upstream_filter::invalidate_cached_filter(members[1]).await;
+
+        let mut no_capable = Vec::new();
+        for (endpoint, body) in AUDIT_ENDPOINTS_5631 {
+            no_capable.push((
+                endpoint,
+                post_audit_5631(&state, &fx.repo_key, endpoint, body).await,
+            ));
+        }
+        drop_audit_members_5631(&fx.pool, &members).await;
+        fx.teardown().await;
+
+        for (endpoint, (status, body)) in empty_virtual {
+            assert_audit_refused_5631(status, &body, StatusCode::NOT_IMPLEMENTED, endpoint);
+            assert!(
+                body["error"].as_str().unwrap().contains("no Remote member"),
+                "{endpoint}: {body}"
+            );
+        }
+        for (endpoint, (status, body)) in no_capable {
+            assert_audit_refused_5631(status, &body, StatusCode::NOT_IMPLEMENTED, endpoint);
+            assert!(
+                body["error"].as_str().unwrap().contains("upstream filter"),
+                "{endpoint}: {body}"
+            );
+        }
+    }
+
+    /// #5631: when the Virtual's only capable member is unreachable the audit
+    /// answers `503` (a retry may succeed), not `{}`.
+    #[tokio::test]
+    async fn test_virtual_audit_member_unreachable_answers_503_5631() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("public virtual");
+        let members = vec![
+            attach_audit_member_5631(
+                &fx.pool,
+                fx.repo_id,
+                "remote",
+                Some("http://127.0.0.1:1"),
+                1,
+            )
+            .await,
+        ];
+        let state = audit_state_5631(&fx);
+        let mut answers = Vec::new();
+        for (endpoint, body) in AUDIT_ENDPOINTS_5631 {
+            answers.push((
+                endpoint,
+                post_audit_5631(&state, &fx.repo_key, endpoint, body).await,
+            ));
+        }
+        drop_audit_members_5631(&fx.pool, &members).await;
+        fx.teardown().await;
+
+        for (endpoint, (status, body)) in answers {
+            assert_audit_refused_5631(status, &body, StatusCode::SERVICE_UNAVAILABLE, endpoint);
+        }
+    }
+
+    /// #2424 through the #5631 path: a Remote member's scope policy filters
+    /// the forwarded audit. Out-of-scope names never reach the upstream, the
+    /// answer is filtered as defence in depth, a request with no in-scope
+    /// package is the empty answer without upstream contact, and a body that
+    /// is not a JSON object is a `400`, not `{}`.
+    #[tokio::test]
+    async fn test_virtual_audit_applies_member_scope_policy_5631() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("public virtual");
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/-/npm/v1/security/advisories/bulk"))
+            .and(body_json(serde_json::json!({"@types/node": ["18.0.0"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "@types/node": [{"id": 1}],
+                "express": [{"id": 2}]
+            })))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/-/npm/v1/security/audits/quick"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let members = vec![
+            attach_audit_member_5631(&fx.pool, fx.repo_id, "remote", Some(&upstream.uri()), 1)
+                .await,
+        ];
+        for (key, value) in [
+            (NPM_ALLOWED_SCOPES_KEY, "[\"@types\"]"),
+            (NPM_ALLOW_UNSCOPED_KEY, "false"),
+        ] {
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
+            )
+            .bind(members[0])
+            .bind(key)
+            .bind(value)
+            .execute(&fx.pool)
+            .await
+            .expect("store member policy");
+        }
+        let state = audit_state_5631(&fx);
+        let bulk = "-/npm/v1/security/advisories/bulk";
+        let quick = "-/npm/v1/security/audits/quick";
+        let mixed = post_audit_5631(
+            &state,
+            &fx.repo_key,
+            bulk,
+            r#"{"@types/node":["18.0.0"],"express":["4.17.0"]}"#,
+        )
+        .await;
+        let none_in_scope =
+            post_audit_5631(&state, &fx.repo_key, bulk, r#"{"express":["4.17.0"]}"#).await;
+        let not_an_object = post_audit_5631(&state, &fx.repo_key, bulk, "[]").await;
+        let quick_non_object = post_audit_5631(
+            &state,
+            &fx.repo_key,
+            quick,
+            r#"{"requires":{"@types/node":"^18"},"dependencies":{"@types/node":{"version":"18.0.0"}}}"#,
+        )
+        .await;
+        drop_audit_members_5631(&fx.pool, &members).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            mixed,
+            (
+                StatusCode::OK,
+                serde_json::json!({"@types/node": [{"id": 1}]})
+            ),
+            "only the in-scope name is asked about and answered"
+        );
+        assert_eq!(
+            none_in_scope,
+            (StatusCode::OK, serde_json::json!({})),
+            "nothing in scope: the repository serves none of the packages"
+        );
+        assert_eq!(
+            not_an_object.0,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            not_an_object.1
+        );
+        assert_audit_refused_5631(
+            quick_non_object.0,
+            &quick_non_object.1,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an upstream answer that is not an object fails the audit",
+        );
+    }
+
+    /// #5631: the request-side helpers never yield an empty advisory set on
+    /// their own; an upstream answer that is not a JSON object fails the audit.
+    #[test]
+    fn test_audit_response_filters_reject_non_object_answers_5631() {
+        let p = policy_with_patterns(&[], Some(false), &["lodash*"]);
+        for api in [super::NpmAuditApi::Bulk, super::NpmAuditApi::Quick] {
+            assert!(api.filter_response(b"not json", &p).is_none(), "{api:?}");
+            assert!(api.filter_response(b"[]", &p).is_none(), "{api:?}");
+        }
+        let failed = super::npm_audit_unavailable("r", &["boom".to_string()], &[]);
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let unavailable = super::npm_audit_unavailable("r", &[], &["nope".to_string()]);
+        assert_eq!(unavailable.status(), StatusCode::NOT_IMPLEMENTED);
+        let err = AppError::BadGateway(
+            "Upstream returned error status 405 Method Not Allowed: https://u".to_string(),
+        );
+        assert!(matches!(
+            super::classify_audit_upstream_error("r", &err),
+            super::RemoteAuditOutcome::NotAvailable(_)
+        ));
+        let err = AppError::ServiceUnavailable(
+            "Upstream returned error status 502 Bad Gateway: https://u".to_string(),
+        );
+        assert!(matches!(
+            super::classify_audit_upstream_error("r", &err),
+            super::RemoteAuditOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            super::classify_audit_upstream_error("r", &AppError::Authorization("x".into())),
+            super::RemoteAuditOutcome::NotAvailable(_)
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -14219,6 +16057,62 @@ mod tests {
     #[test]
     fn test_derive_latest_empty_is_none() {
         assert_eq!(derive_latest_version(&[]), None);
+    }
+
+    /// `derive_latest_version` against npm's `semver` (reference fixture):
+    /// the highest stable version, or the highest version overall when every
+    /// one is a pre-release.
+    #[test]
+    fn derive_latest_version_follows_semver_precedence() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test_fixtures/reference/npm.json"))
+                .unwrap();
+        let versions: Vec<(String, u64, bool)> = fixture["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["valid"].as_bool().unwrap())
+            .map(|r| {
+                (
+                    r["version"].as_str().unwrap().to_string(),
+                    r["rank"].as_u64().unwrap(),
+                    r["prerelease"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        let mut wrong = 0;
+        let mut total = 0;
+        let mut examples: Vec<String> = Vec::new();
+        // Deterministic windows of 4 over a stride, in both directions.
+        for start in 0..versions.len().saturating_sub(4) {
+            for stride in [1usize, 7, 13] {
+                let mut set: Vec<&(String, u64, bool)> = (0..4)
+                    .map(|k| &versions[(start + k * stride) % versions.len()])
+                    .collect();
+                for _ in 0..2 {
+                    set.reverse();
+                    total += 1;
+                    let input: Vec<String> = set.iter().map(|v| v.0.clone()).collect();
+                    let stable_best = set.iter().filter(|v| !v.2).map(|v| v.1).max();
+                    let best_rank =
+                        stable_best.unwrap_or_else(|| set.iter().map(|v| v.1).max().unwrap());
+                    let got = derive_latest_version(&input).unwrap();
+                    let got_rank = set.iter().find(|v| v.0 == got).unwrap().1;
+                    if got_rank != best_rank {
+                        wrong += 1;
+                        if examples.len() < 10 {
+                            examples.push(format!("latest of {input:?} = {got:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            wrong,
+            0,
+            "{wrong} of {total} sets disagree with semver:\n{}",
+            examples.join("\n")
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -15477,10 +17371,10 @@ mod tests {
             (status, String::from_utf8_lossy(&body).into_owned())
         };
         let (status, body) = quota_body(second.expect_err("over the project cap")).await;
-        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("Project storage quota exceeded"), "{body}");
         let (status, body) = quota_body(sibling.expect_err("sibling shares the cap")).await;
-        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("Project storage quota exceeded"), "{body}");
         assert_eq!(member_versions, vec!["1.0.0".to_string()]);
         assert_eq!(sibling_rows, 0, "a rejected publish must not land");
@@ -15884,10 +17778,80 @@ mod tests {
         );
     }
 
-    /// Remote repo: `/-/ping` is forwarded to the upstream registry and the
-    /// upstream response (200 `{}`) is returned verbatim to the client.
+    /// #5634: on a Remote, `/-/ping` and `/-/whoami` are answered here and
+    /// never sent upstream; whoami names the AK caller (or is 401 without
+    /// one), not whatever the upstream says about an anonymous request.
     #[tokio::test]
-    async fn test_remote_repo_meta_ping_proxied_to_upstream() {
+    async fn test_remote_repo_meta_ping_and_whoami_answered_locally_5634() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"error":"upstream"}"#))
+            .mount(&mock_server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(mock_server.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("update upstream_url");
+
+        let anon = tdh::router_anon(super::router(), fx.state.clone());
+        let authed = fx.router_with_auth(super::router());
+        let (ping, ping_body) =
+            tdh::send(anon.clone(), tdh::get(format!("/{}/-/ping", fx.repo_key))).await;
+        let (anon_who, _) = tdh::send(anon, tdh::get(format!("/{}/-/whoami", fx.repo_key))).await;
+        let (who, who_body) =
+            tdh::send(authed, tdh::get(format!("/{}/-/whoami", fx.repo_key))).await;
+        let upstream_calls = mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len();
+        let username = fx.username.clone();
+        fx.teardown().await;
+
+        assert_eq!(ping, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ping_body).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(anon_who, StatusCode::UNAUTHORIZED);
+        assert_eq!(who, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&who_body).unwrap(),
+            serde_json::json!({ "username": username })
+        );
+        assert_eq!(upstream_calls, 0, "ping/whoami must not reach the upstream");
+    }
+
+    /// #5634: the documented `501` for a `/-/` endpoint a Local cannot serve
+    /// is an expected answer, so the trace layer does not log it as an ERROR.
+    #[test]
+    fn test_meta_501_is_an_expected_outcome_5634() {
+        let r = npm_meta_error(StatusCode::NOT_IMPLEMENTED, "x".into());
+        assert!(r
+            .extensions()
+            .get::<crate::error::ExpectedOutcome>()
+            .is_some());
+        let r = npm_meta_error(StatusCode::SERVICE_UNAVAILABLE, "x".into());
+        assert!(r
+            .extensions()
+            .get::<crate::error::ExpectedOutcome>()
+            .is_none());
+    }
+
+    /// Remote repo: a `/-/` meta request other than ping/whoami is forwarded
+    /// to the upstream registry and the upstream response (200 `{}`) is
+    /// returned verbatim to the client.
+    #[tokio::test]
+    async fn test_remote_repo_meta_search_proxied_to_upstream() {
         use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -15901,7 +17865,7 @@ mod tests {
         // The `/-/` meta passthrough goes through `send_upstream` (#4455).
         let _otel = crate::testing::otel::trace_upstream_sends();
         Mock::given(method("GET"))
-            .and(path("/-/ping"))
+            .and(path("/-/v1/search"))
             .and(wiremock::matchers::header_exists("traceparent"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -15919,7 +17883,7 @@ mod tests {
             .expect("update upstream_url");
 
         let app = tdh::router_anon(super::router(), fx.state.clone());
-        let uri = format!("/{}/-/ping", fx.repo_key);
+        let uri = format!("/{}/-/v1/search?text=x", fx.repo_key);
         let req = tdh::get(uri);
         let (status, bytes) = tdh::send(app, req).await;
 
@@ -15928,19 +17892,19 @@ mod tests {
         assert_eq!(
             status,
             StatusCode::OK,
-            "Remote /-/ping must be proxied; got {status}"
+            "Remote /-/v1/search must be proxied; got {status}"
         );
         let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("upstream ping body must be JSON");
+            serde_json::from_slice(&bytes).expect("upstream search body must be JSON");
         assert!(
             parsed.is_object() && parsed.as_object().unwrap().is_empty(),
-            "proxied /-/ping must return the upstream payload, got {parsed:?}"
+            "proxied /-/v1/search must return the upstream payload, got {parsed:?}"
         );
     }
 
     /// #840: a Remote's upstream filter covers the `/-/` meta passthrough and
-    /// npm audit. A refused search is a 404 and an excluded audit answers the
-    /// empty advisories body, both without contacting the upstream; a path the
+    /// npm audit. A refused search is a 404 and an excluded audit answers 501
+    /// (#5631), both without contacting the upstream; a path the
     /// filter admits is still proxied. Before, neither passthrough consulted
     /// the filter.
     #[tokio::test]
@@ -16011,7 +17975,7 @@ mod tests {
             .await
             .unwrap_or_default()
             .len();
-        let (ping_status, _) = tdh::send(app, tdh::get(format!("/{}/-/ping", fx.repo_key))).await;
+        let (ping_status, _) = tdh::send(app, tdh::get(format!("/{}/-/all", fx.repo_key))).await;
         let after_ping = mock_server
             .received_requests()
             .await
@@ -16025,11 +17989,15 @@ mod tests {
             StatusCode::NOT_FOUND,
             "a refused search is a 404"
         );
-        assert_eq!(audit_status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&audit_body).unwrap(),
-            serde_json::json!({}),
-            "an excluded audit answers the empty advisories body, not the upstream's"
+        // #5631: an excluded audit says audits are unavailable here rather
+        // than answering the empty advisories body.
+        assert_eq!(audit_status, StatusCode::NOT_IMPLEMENTED);
+        let audit_body: serde_json::Value = serde_json::from_slice(&audit_body).unwrap();
+        assert!(
+            audit_body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("upstream filter")),
+            "an excluded audit names the refusal, not the upstream's answer: {audit_body}"
         );
         assert_eq!(after_refused, 0, "refused paths never reach the upstream");
         assert_eq!(
@@ -16653,6 +18621,48 @@ mod tests {
         );
     }
 
+    /// #5620: a virtual packument no member contributed to is the walk's
+    /// retryable 503 when a member could not answer (so the cached packument
+    /// is not evicted either), and the 404 otherwise.
+    #[test]
+    fn test_packument_walk_miss_5620() {
+        let none = proxy_helpers::LimitRefusalSlot::default();
+        let down = packument_walk_miss(true, &none);
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert!(!is_definitive_missing_status(down.status()));
+        assert_eq!(
+            packument_walk_miss(false, &none).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// #6589: a packument walk whose only unavailable member was refused by
+    /// its own upstream budget answers that 429 with `Retry-After`, not the
+    /// generic 503.
+    #[test]
+    fn packument_walk_miss_answers_a_member_limit_refusal_6589() {
+        let member = proxy_helpers::UpstreamLimitRefusal::Budget(Box::new(
+            crate::services::quota::QuotaRefusal::upstream_budget(
+                "npm-remote",
+                10,
+                10,
+                chrono::Utc::now(),
+                90,
+            ),
+        ))
+        .into_response();
+        let slot = proxy_helpers::LimitRefusalSlot::default();
+        assert!(
+            slot.note(&member),
+            "a limit refusal is an unavailable member"
+        );
+        let answer = packument_walk_miss(true, &slot);
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(answer.headers()[axum::http::header::RETRY_AFTER], "90");
+        assert!(!is_definitive_missing_status(answer.status()));
+    }
+
     #[test]
     fn test_is_definitive_missing_status() {
         assert!(is_definitive_missing_status(StatusCode::NOT_FOUND));
@@ -17093,11 +19103,100 @@ mod tests {
         // request was answered from cache.
         fx.teardown().await;
     }
+
+    /// #6572: a proxied packument's `dist.attestations.url` points under the
+    /// repository, so the pathname npm keeps reaches this repository's
+    /// attestation endpoint instead of `/-/npm/v1/...` at the origin
+    #[tokio::test]
+    async fn test_remote_packument_attestation_url_stays_in_the_repository_6572() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let upstream = server.uri();
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/@babel(%2[fF]|/)traverse$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "@babel/traverse",
+                "dist-tags": {"latest": "7.29.15"},
+                "versions": {"7.29.15": {
+                    "name": "@babel/traverse",
+                    "version": "7.29.15",
+                    "dist": {
+                        "tarball": format!("{upstream}/@babel/traverse/-/traverse-7.29.15.tgz"),
+                        "attestations": {
+                            "url": format!("{upstream}/-/npm/v1/attestations/@babel%2ftraverse@7.29.15"),
+                            "provenance": {"predicateType": "https://slsa.dev/provenance/v1"}
+                        }
+                    }
+                }}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/-/npm/v1/attestations/@babel(%2[fF]|/)traverse@7\.29\.15$",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"attestations": []})),
+            )
+            .mount(&server)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(&upstream)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the repo at the mock upstream");
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_dir.path().to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), &fx.storage_dir.to_string_lossy(), proxy);
+
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state.clone()),
+            tdh::get(format!("/{}/@babel%2ftraverse", fx.repo_key)),
+        )
+        .await;
+        let doc: serde_json::Value = serde_json::from_slice(&body).expect("packument JSON");
+        let url = doc["versions"]["7.29.15"]["dist"]["attestations"]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        // What npm requests: the URL's pathname, here relative to `/npm`
+        let in_repo = url
+            .split_once("/npm/")
+            .map(|(_, rest)| format!("/{rest}"))
+            .unwrap_or_default();
+        let (attestation_status, _) = tdh::send(
+            tdh::router_anon(super::router(), state),
+            tdh::get(in_repo.clone()),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!url.starts_with(&upstream), "still the upstream: {url}");
+        assert_eq!(
+            in_repo,
+            format!(
+                "/{}/-/npm/v1/attestations/@babel%2ftraverse@7.29.15",
+                fx.repo_key
+            )
+        );
+        assert_eq!(attestation_status, StatusCode::OK);
+    }
 }
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod db_cov_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -17119,6 +19218,50 @@ mod db_cov_tests {
             let app = fx.router_with_auth(super::router());
             let _ = tdh::send(app, tdh::get(uri)).await;
         }
+        fx.teardown().await;
+    }
+
+    /// #5790: `@scope%2fname/<version>` is a version document, not a 400
+    #[tokio::test]
+    async fn test_encoded_scoped_version_metadata_5790() {
+        use axum::http::{HeaderMap, StatusCode};
+
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let published = super::publish_package(
+            &fx.state,
+            Some(tdh::make_auth(fx.user_id, &fx.username)),
+            &fx.repo_key,
+            "@acme/lib",
+            &HeaderMap::new(),
+            publish_body("@acme/lib", "1.0.0"),
+        )
+        .await;
+        assert!(published.is_ok(), "publish must succeed");
+
+        let k = fx.repo_key.clone();
+        for uri in [
+            format!("/{k}/@acme%2flib/1.0.0"),
+            format!("/{k}/@acme%2Flib/latest"),
+            format!("/{k}/@acme/lib/1.0.0"),
+        ] {
+            let app = fx.router_with_auth(super::router());
+            let (status, body) = tdh::send(app, tdh::get(uri.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&body).expect("version json");
+            assert_eq!(doc["name"], "@acme/lib", "{uri}");
+            assert_eq!(doc["version"], "1.0.0", "{uri}");
+        }
+
+        let app = fx.router_with_auth(super::router());
+        let (status, _) = tdh::send(app, tdh::get(format!("/{k}/@acme%2flib%2fx/1.0.0"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         fx.teardown().await;
     }
 
@@ -17196,6 +19339,55 @@ mod db_cov_tests {
             .expect("read packument body");
         let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
         (status, cache_control, json)
+    }
+
+    /// #5789: a hosted packument carries `time`, so Yarn's age gate and
+    /// `npm install --before` can see when each version was published
+    #[tokio::test]
+    async fn test_local_packument_has_publish_time_5789() {
+        use axum::http::{HeaderMap, StatusCode};
+
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        for version in ["1.0.0", "1.0.1"] {
+            let published = super::publish_package(
+                &fx.state,
+                Some(tdh::make_auth(fx.user_id, &fx.username)),
+                &fx.repo_key,
+                "timepkg",
+                &HeaderMap::new(),
+                publish_body("timepkg", version),
+            )
+            .await;
+            assert!(published.is_ok(), "publish {version} must succeed");
+        }
+        for (version, at) in [
+            ("1.0.0", "2024-03-01T10:00:00Z"),
+            ("1.0.1", "2024-03-02T11:30:00Z"),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET created_at = $3::timestamptz \
+                 WHERE repository_id = $1 AND name = 'timepkg' AND version = $2",
+            )
+            .bind(fx.repo_id)
+            .bind(version)
+            .bind(at)
+            .execute(&fx.pool)
+            .await
+            .expect("pin created_at");
+        }
+
+        let (status, _, body) = fetch_packument_json(&fx.state, &fx.repo_key, "timepkg").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["time"]["1.0.0"], "2024-03-01T10:00:00.000Z",
+            "got {body:?}"
+        );
+        assert_eq!(body["time"]["1.0.1"], "2024-03-02T11:30:00.000Z");
+        assert_eq!(body["time"]["created"], "2024-03-01T10:00:00.000Z");
+        assert_eq!(body["time"]["modified"], "2024-03-02T11:30:00.000Z");
+        fx.teardown().await;
     }
 
     /// Minimal `npm publish` body for one version.
@@ -17619,7 +19811,15 @@ mod db_cov_tests {
     /// Attach a freshly created local npm repo as a member of the fixture's
     /// virtual repo. Returns the member's `(id, key, storage_dir)`.
     async fn attach_local_member(fx: &tdh::Fixture) -> (uuid::Uuid, String, std::path::PathBuf) {
-        let (member_id, member_key, member_dir) = tdh::create_repo(&fx.pool, "local", "npm").await;
+        attach_local_member_of(fx, "npm").await
+    }
+
+    /// [`attach_local_member`] for a Local of another npm-family `format`.
+    async fn attach_local_member_of(
+        fx: &tdh::Fixture,
+        format: &str,
+    ) -> (uuid::Uuid, String, std::path::PathBuf) {
+        let (member_id, member_key, member_dir) = tdh::create_repo(&fx.pool, "local", format).await;
         sqlx::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
@@ -17915,6 +20115,246 @@ mod db_cov_tests {
             .expect("update upstream_url");
         std::fs::remove_dir_all(&fx.storage_dir).expect("wipe proxy cache");
         std::fs::create_dir_all(&fx.storage_dir).expect("recreate storage dir");
+    }
+
+    /// Admin auth for the trash and lifecycle handlers
+    fn admin_auth(fx: &tdh::Fixture) -> crate::api::middleware::auth::AuthExtension {
+        let mut auth = tdh::make_auth(fx.user_id, &fx.username);
+        auth.is_admin = true;
+        auth
+    }
+
+    /// A Virtual over one published Local with `package` 1.0.0 and 2.0.0
+    async fn virtual_with_two_versions(
+        fx: &tdh::Fixture,
+        package: &str,
+    ) -> (uuid::Uuid, String, std::path::PathBuf) {
+        virtual_with_two_versions_of(fx, package, "npm").await
+    }
+
+    /// [`virtual_with_two_versions`] with a Local member of `format`.
+    async fn virtual_with_two_versions_of(
+        fx: &tdh::Fixture,
+        package: &str,
+        format: &str,
+    ) -> (uuid::Uuid, String, std::path::PathBuf) {
+        let (member_id, member_key, member_dir) = attach_local_member_of(fx, format).await;
+        for version in ["1.0.0", "2.0.0"] {
+            let published = super::publish_package(
+                &fx.state,
+                Some(tdh::make_auth(fx.user_id, &fx.username)),
+                &member_key,
+                package,
+                &axum::http::HeaderMap::new(),
+                publish_body(package, version),
+            )
+            .await;
+            assert!(published.is_ok(), "publish {version} must succeed");
+        }
+        (member_id, member_key, member_dir)
+    }
+
+    /// #5779. FAILS BEFORE THE FIX: a version restored from the trash stayed
+    /// out of the Virtual's cached packument until the entry expired
+    #[tokio::test]
+    async fn trash_restore_invalidates_the_virtual_packument_5779() {
+        use axum::extract::{Path, State};
+        use axum::Extension;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = "trash-restore-5779";
+        let (member_id, member_key, member_dir) = virtual_with_two_versions(&fx, package).await;
+
+        // Into the trash behind the handlers' back, then a fresh Virtual entry without it
+        let trashed: uuid::Uuid = sqlx::query_scalar(
+            "UPDATE artifacts SET is_deleted = true \
+             WHERE repository_id = $1 AND name = $2 AND version = '1.0.0' RETURNING id",
+        )
+        .bind(member_id)
+        .bind(package)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("trash 1.0.0");
+        super::invalidate_packument_caches(&fx.state, member_id, &member_key, package).await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_null(), "got {warm:?}");
+        assert!(warm["versions"]["2.0.0"].is_object(), "got {warm:?}");
+
+        let restored = crate::api::handlers::trash::restore_trashed_artifact(
+            State(fx.state.clone()),
+            Extension(admin_auth(&fx)),
+            Path(trashed),
+        )
+        .await;
+        assert!(restored.is_ok(), "trash restore must succeed");
+        let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(
+            after["versions"]["1.0.0"].is_object(),
+            "a trash restore must invalidate the Virtual packument; got {after:?}"
+        );
+
+        cleanup_member(&fx, member_id, &member_dir).await;
+        fx.teardown().await;
+    }
+
+    /// #5779. FAILS BEFORE THE FIX: a retention sweep left the swept version
+    /// in the Virtual's cached packument until the entry expired
+    /// Age `version` of `package` in `repo_id` past a 7-day retention window
+    /// and run a `max_age_days` policy scoped to that repository through the
+    /// handler, as the lifecycle UI does. Returns the policy id.
+    async fn run_retention_on(
+        fx: &tdh::Fixture,
+        repo_id: uuid::Uuid,
+        package: &str,
+        version: &str,
+    ) -> uuid::Uuid {
+        use axum::extract::{Path, State};
+        use axum::Extension;
+        sqlx::query(
+            "UPDATE artifacts SET created_at = NOW() - INTERVAL '30 days', \
+             updated_at = NOW() - INTERVAL '30 days' \
+             WHERE repository_id = $1 AND name = $2 AND version = $3",
+        )
+        .bind(repo_id)
+        .bind(package)
+        .bind(version)
+        .execute(&fx.pool)
+        .await
+        .expect("age the version");
+        let policy = crate::services::lifecycle_service::LifecycleService::new(fx.pool.clone())
+            .create_policy(
+                crate::services::lifecycle_service::CreateLifecyclePolicyRequest {
+                    applies_to_all: false,
+                    repository_ids: None,
+                    repository_id: Some(repo_id),
+                    name: format!("expire-7d-{}", repo_id.simple()),
+                    description: None,
+                    policy_type: "max_age_days".to_string(),
+                    config: serde_json::json!({"days": 7}),
+                    priority: None,
+                    cron_schedule: None,
+                    enabled: None,
+                },
+            )
+            .await
+            .expect("create lifecycle policy");
+        let run = crate::api::handlers::lifecycle::execute_policy(
+            State(fx.state.clone()),
+            Extension(admin_auth(fx)),
+            Path(policy.id),
+        )
+        .await
+        .expect("execute policy");
+        assert_eq!(run.0.artifacts_removed, 1, "{:?}", run.0);
+        policy.id
+    }
+
+    #[test]
+    fn npm_family_formats_are_every_format_the_handler_serves_5779() {
+        for format in ["npm", "yarn", "pnpm", "bower"] {
+            assert!(super::is_npm_family_format_key(format), "{format}");
+        }
+        for format in ["maven", "pypi", "generic", "NPM", ""] {
+            assert!(!super::is_npm_family_format_key(format), "{format}");
+        }
+    }
+
+    /// A retention sweep of a `pnpm` Local (served by this handler and its
+    /// packument cache) must invalidate the Virtual's packument too; the
+    /// sweep used to match `format = 'npm'` only (#5779).
+    #[tokio::test]
+    async fn retention_sweep_of_a_pnpm_member_invalidates_the_virtual_packument_5779() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "pnpm").await else {
+            return;
+        };
+        let package = "pnpm-retention-5779";
+        let (member_id, _, member_dir) = virtual_with_two_versions_of(&fx, package, "pnpm").await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
+
+        let policy = run_retention_on(&fx, member_id, package, "1.0.0").await;
+        let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&fx.pool)
+            .await;
+        cleanup_member(&fx, member_id, &member_dir).await;
+        fx.teardown().await;
+        assert!(
+            after["versions"]["1.0.0"].is_null(),
+            "a retention sweep of a pnpm member must invalidate the Virtual packument; \
+             got {after:?}"
+        );
+        assert!(after["versions"]["2.0.0"].is_object(), "got {after:?}");
+    }
+
+    /// The REST artifact delete in a `yarn` Local must invalidate the Virtual
+    /// packument, as it does for an `npm` Local (#2162, #5779).
+    #[tokio::test]
+    async fn rest_delete_in_a_yarn_member_invalidates_the_virtual_packument_5779() {
+        use axum::extract::{Path, State};
+        use axum::http::HeaderMap;
+        use axum::Extension;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "yarn").await else {
+            return;
+        };
+        let package = "yarn-rest-delete-5779";
+        let (member_id, member_key, member_dir) =
+            virtual_with_two_versions_of(&fx, package, "yarn").await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
+
+        let deleted = crate::api::handlers::repositories::delete_artifact(
+            State(fx.state.clone()),
+            Extension(Some(admin_auth(&fx))),
+            Path((member_key, format!("{package}/1.0.0/{package}-1.0.0.tgz"))),
+            axum::extract::Query(
+                crate::api::handlers::repositories::DeleteArtifactQuery::default(),
+            ),
+            HeaderMap::new(),
+        )
+        .await;
+        let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+
+        cleanup_member(&fx, member_id, &member_dir).await;
+        fx.teardown().await;
+        assert!(deleted.is_ok(), "REST delete must succeed: {deleted:?}");
+        assert!(
+            after["versions"]["1.0.0"].is_null(),
+            "a REST delete in a yarn member must invalidate the Virtual packument; \
+             got {after:?}"
+        );
+        assert!(after["versions"]["2.0.0"].is_object(), "got {after:?}");
+    }
+
+    #[tokio::test]
+    async fn retention_sweep_invalidates_the_virtual_packument_5779() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = "retention-sweep-5779";
+        let (member_id, _, member_dir) = virtual_with_two_versions(&fx, package).await;
+        let (_, _, warm) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(warm["versions"]["1.0.0"].is_object(), "got {warm:?}");
+
+        let policy = run_retention_on(&fx, member_id, package, "1.0.0").await;
+        let (_, _, after) = fetch_packument_json(&fx.state, &fx.repo_key, package).await;
+        assert!(
+            after["versions"]["1.0.0"].is_null(),
+            "a retention sweep must invalidate the Virtual packument; got {after:?}"
+        );
+        assert!(after["versions"]["2.0.0"].is_object(), "got {after:?}");
+
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy)
+            .execute(&fx.pool)
+            .await;
+        cleanup_member(&fx, member_id, &member_dir).await;
+        fx.teardown().await;
     }
 
     /// End-to-end #2162 stale-while-revalidate on a remote repo: with a zero
@@ -18316,7 +20756,7 @@ mod db_cov_tests {
 // ---------------------------------------------------------------------------
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod proxy_scan_block_tests {
     use super::*;
@@ -19045,6 +21485,362 @@ mod proxy_scan_block_tests {
         }
     }
 
+    /// #5273: a tarball whose scan is still running when the request stops
+    /// waiting is refused with a status npm retries. The tarball routes answer
+    /// `503` with `Retry-After` and the `scan_pending` body, where they
+    /// answered a `423` that fails `npm install`; `serve_tarball` underneath
+    /// still answers the `423` its Virtual walk ends on. The scan outlasts both
+    /// requests in real time: no paused clock next to a database pool.
+    #[tokio::test]
+    async fn test_tarball_route_answers_a_pending_scan_503_with_retry_after_5273() {
+        use crate::api::handlers::proxy_scan_inflight::REQUEST_ANSWER_BY;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let tarball = honest_tgz("slowscan-widget", "1.0.0");
+        let digest = sha256_hex(&tarball);
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_tarball_upstream(
+            &upstream,
+            "slowscan-widget",
+            "slowscan-widget-1.0.0.tgz",
+            &tarball,
+            None,
+        )
+        .await;
+        point_upstream(&fx, &upstream).await;
+        enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let state = tdh::build_scan_state_with_leaf_scanners(
+            &fx,
+            &storage_path,
+            vec![std::sync::Arc::new(VersionedCveScanner::new(
+                Some("grype-0.84.0-test"),
+                MockCveRescan::Hang(std::time::Duration::from_secs(120)),
+            ))],
+        );
+        let auth = tdh::admin_auth_ext();
+        let ctx = crate::api::middleware::download_telemetry::DownloadContext::default();
+        let answer_in = std::time::Duration::from_secs(1);
+
+        // What the client is sent.
+        let routed = REQUEST_ANSWER_BY
+            .scope(
+                tokio::time::Instant::now() + answer_in,
+                super::serve_tarball_to_client(
+                    &state,
+                    auth.as_ref(),
+                    &fx.repo_key,
+                    "slowscan-widget",
+                    "slowscan-widget-1.0.0.tgz",
+                    &ctx,
+                ),
+            )
+            .await;
+        // What the handler underneath answers, on a retry that joins the scan.
+        let inner = REQUEST_ANSWER_BY
+            .scope(
+                tokio::time::Instant::now() + answer_in,
+                super::serve_tarball(
+                    &state,
+                    auth.as_ref(),
+                    &fx.repo_key,
+                    "slowscan-widget",
+                    "slowscan-widget-1.0.0.tgz",
+                    &ctx,
+                ),
+            )
+            .await;
+
+        cleanup_proxy_scan_row(&fx.pool, &digest).await;
+        fx.teardown().await;
+
+        let routed = match routed {
+            Ok(r) => panic!(
+                "a tarball with no verdict must not be served under fail_closed, got {}",
+                r.status()
+            ),
+            Err(resp) => resp,
+        };
+        assert_eq!(
+            routed.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "npm retries a 503 and gives up on a 423"
+        );
+        let retry_after = proxy_helpers::SCAN_PENDING_RETRY_AFTER_SECS.to_string();
+        assert_eq!(
+            routed.headers()[axum::http::header::RETRY_AFTER],
+            retry_after.as_str()
+        );
+        let body = axum::body::to_bytes(routed.into_body(), 16 * 1024)
+            .await
+            .expect("scan_pending body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("scan_pending JSON");
+        assert_eq!(json["error"], "scan_pending");
+        assert_eq!(json["file"], "slowscan-widget-1.0.0.tgz");
+
+        let inner = match inner {
+            Ok(r) => panic!("the retry must wait on the scan too, got {}", r.status()),
+            Err(resp) => resp,
+        };
+        assert_eq!(inner.status(), StatusCode::LOCKED);
+        assert!(inner.headers().get("Retry-After").is_none());
+    }
+
+    /// Native-client tests are optional locally, but must not skip in CI.
+    fn npm_available() -> bool {
+        let available = std::process::Command::new("npm")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        let required = std::env::var("AK_TESTS_REQUIRE_NPM").is_ok_and(|v| !v.is_empty());
+        assert!(
+            available || !required,
+            "AK_TESTS_REQUIRE_NPM is set but npm is unavailable"
+        );
+        available
+    }
+
+    /// Exercise the real npm client against the download handler, including a
+    /// Virtual member that must not fall through while its scan is pending.
+    /// The first request has no remaining wait budget; later requests can wait
+    /// for the same background scan. No paused clock runs beside the DB pool.
+    async fn npm_install_retries_pending_scan(blocked: bool) {
+        use crate::api::handlers::proxy_scan_inflight::REQUEST_ANSWER_BY;
+        use std::sync::{atomic::Ordering, Arc, Mutex};
+        use std::time::Duration;
+
+        if !npm_available() {
+            eprintln!("skipping: npm not available");
+            return;
+        }
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = if blocked {
+            "retry-blocked"
+        } else {
+            "retry-clean"
+        };
+        let filename = format!("{package}-1.0.0.tgz");
+        let tarball = honest_tgz(package, "1.0.0");
+        let digest = sha256_hex(&tarball);
+        let upstream = wiremock::MockServer::start().await;
+        mount_tarball_upstream(&upstream, package, &filename, &tarball, None).await;
+        let fallback = wiremock::MockServer::start().await;
+        mount_tarball_upstream(&fallback, package, &filename, &tarball, Some(0)).await;
+        let (first, _, first_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream.uri(), 1).await;
+        let (second, _, second_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &fallback.uri(), 2).await;
+        enable_proxy_scan(&fx.pool, first, "fail_closed").await;
+
+        let outcome = if blocked {
+            &MockCveRescan::CatalogedVulnerable("retry-blocked", "1.0.0")
+        } else {
+            &MockCveRescan::Cataloged("retry-clean", "1.0.0")
+        };
+        let (scanner, scans) = VersionedCveScanner::counting(
+            Some("grype-0.84.0-test"),
+            MockCveRescan::HangThen(Duration::from_secs(1), outcome),
+        );
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let state =
+            tdh::build_scan_state_with_leaf_scanners(&fx, &storage_path, vec![Arc::new(scanner)]);
+        // Keep the scan queued until the first refusal is captured, even on
+        // a slow CI runner. The retry then waits for its actual verdict.
+        let permits = crate::services::scanner_service::test_helpers::hold_all_scan_permits().await;
+        let permits = Arc::new(Mutex::new(Some(permits)));
+        let responses = Arc::new(Mutex::new(Vec::new()));
+        let observed = responses.clone();
+        let repo_key = fx.repo_key.clone();
+        let route = format!("/npm/{repo_key}/{package}/-/{filename}");
+        let app = axum::Router::new().route(
+            &route,
+            axum::routing::get(move || {
+                let state = state.clone();
+                let repo_key = repo_key.clone();
+                let filename = filename.clone();
+                let observed = observed.clone();
+                let permits = permits.clone();
+                async move {
+                    let first_request = observed.lock().unwrap().is_empty();
+                    let budget = if first_request {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    let result = REQUEST_ANSWER_BY
+                        .scope(
+                            tokio::time::Instant::now() + budget,
+                            super::download_tarball(
+                                State(state),
+                                Extension(tdh::admin_auth_ext()),
+                                Path((repo_key, package.to_string(), filename)),
+                                Default::default(),
+                            ),
+                        )
+                        .await;
+                    let resp = match result {
+                        Ok(resp) | Err(resp) => resp,
+                    };
+                    let (parts, body) = resp.into_parts();
+                    let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    observed.lock().unwrap().push((
+                        parts.status,
+                        parts.headers.get(axum::http::header::RETRY_AFTER).cloned(),
+                        body.clone(),
+                    ));
+                    if first_request {
+                        drop(permits.lock().unwrap().take());
+                    }
+                    Response::from_parts(parts, axum::body::Body::from(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let install_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            install_dir.path().join("package.json"),
+            r#"{"name":"retry-probe","version":"1.0.0","private":true}"#,
+        )
+        .unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(45),
+            tokio::process::Command::new("npm")
+                .args([
+                    "install",
+                    "--ignore-scripts",
+                    "--no-audit",
+                    "--no-fund",
+                    "--fetch-retries=2",
+                    "--fetch-retry-mintimeout=10",
+                    "--fetch-retry-maxtimeout=20",
+                    "--fetch-timeout=20000",
+                    "--cache",
+                ])
+                .arg(install_dir.path().join("cache"))
+                .arg(format!("http://{address}{route}"))
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .current_dir(install_dir.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        fallback.verify().await;
+        cleanup_proxy_scan_row(&fx.pool, &digest).await;
+        cleanup_npm_member(&fx.pool, first, &first_dir).await;
+        cleanup_npm_member(&fx.pool, second, &second_dir).await;
+        fx.teardown().await;
+
+        let output = output
+            .expect("npm install timed out")
+            .expect("npm is required for #5273");
+        assert_eq!(
+            output.status.success(),
+            !blocked,
+            "npm stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            install_dir
+                .path()
+                .join("node_modules")
+                .join(package)
+                .join("package.json")
+                .exists(),
+            !blocked
+        );
+        let responses = responses.lock().unwrap();
+        assert!(responses.len() >= 2, "the same install must retry");
+        assert_eq!(responses[0].0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(responses[0].1.as_ref().unwrap(), "5");
+        let pending: serde_json::Value = serde_json::from_slice(&responses[0].2).unwrap();
+        assert_eq!(pending["error"], "scan_pending");
+        let final_status = if blocked {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::OK
+        };
+        for (status, _, body) in responses.iter().skip(1) {
+            assert_eq!(*status, final_status);
+            if blocked {
+                let denied: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(denied["error"], "scan_blocked");
+            } else {
+                assert_eq!(body, &tarball);
+            }
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "retries reuse the scan");
+    }
+
+    #[tokio::test]
+    async fn test_npm_install_retries_pending_virtual_scan_then_installs_5273() {
+        npm_install_retries_pending_scan(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_npm_install_retries_pending_virtual_scan_then_blocks_5273() {
+        npm_install_retries_pending_scan(true).await;
+    }
+
+    /// #5273: a refusal no retry resolves stays `423` on the tarball routes.
+    /// With no scanner on the state the scan is inconclusive for good, and a
+    /// `503` would only make npm ask twice more before failing the same way.
+    #[tokio::test]
+    async fn test_tarball_route_keeps_423_for_a_scan_that_cannot_run_5273() {
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let tarball = honest_tgz("noscanner-widget", "1.0.0");
+
+        let upstream = wiremock::MockServer::start().await;
+        mount_tarball_upstream(
+            &upstream,
+            "noscanner-widget",
+            "noscanner-widget-1.0.0.tgz",
+            &tarball,
+            None,
+        )
+        .await;
+        point_upstream(&fx, &upstream).await;
+        enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+
+        let result = super::serve_tarball_to_client(
+            &state,
+            tdh::admin_auth_ext().as_ref(),
+            &fx.repo_key,
+            "noscanner-widget",
+            "noscanner-widget-1.0.0.tgz",
+            &Default::default(),
+        )
+        .await;
+
+        fx.teardown().await;
+
+        let resp = match result {
+            Ok(r) => panic!(
+                "fail-closed must never serve unscanned bytes, got {}",
+                r.status()
+            ),
+            Err(resp) => resp,
+        };
+        assert_eq!(resp.status(), StatusCode::LOCKED);
+        assert!(resp.headers().get("Retry-After").is_none());
+    }
+
     /// Fail-open first pull serves LOUDLY: 200 with `X-AK-Scan: pending`, the
     /// digest header, and byte-identical content.
     #[tokio::test]
@@ -19679,7 +22475,7 @@ mod proxy_scan_block_tests {
 /// `StreamingFetchResult` and had no `content_encoding` parameter at all, so
 /// every proxied arm served coded bytes advertised as a plain gzip tarball --
 /// npm then writes what it cannot inflate and fails the integrity check.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod content_encoding_forwarding_tests {
     use super::*;
@@ -19999,11 +22795,98 @@ mod content_encoding_forwarding_tests {
 /// the end-to-end pin of the same property through the cache.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_packument_member_authz_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+
+    /// #6589: a packument merge over Remote members `(upstream status,
+    /// limit)` in priority order, returning the walk's error status and
+    /// `code` (the merge never contributes: every member fails).
+    async fn merge_over(members: &[(u16, tdh::RemoteLimit)]) -> Option<(StatusCode, String)> {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let fx = tdh::Fixture::setup("virtual", "npm").await?;
+        let package = "limit-refusal-pkg";
+        let mut repos = Vec::new();
+        let mut servers = Vec::new();
+        for (priority, (status, limit)) in members.iter().enumerate() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(*status).set_body_json(serde_json::json!({
+                        "name": package, "dist-tags": {}, "versions": {},
+                        "padding": "x".repeat(512),
+                    })),
+                )
+                .mount(&server)
+                .await;
+            let (id, _, dir) = tdh::limited_remote(&fx.pool, "npm", &server.uri(), *limit).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority as i32 + 1).await;
+            repos.push((id, dir));
+            servers.push(server);
+        }
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let repo = fx.repo_info("virtual", None);
+        let merged = super::collect_virtual_packument(
+            &state,
+            None,
+            &repo,
+            &fx.repo_key,
+            package,
+            "http://localhost",
+            false,
+        )
+        .await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+        let resp = merged.expect_err("no member contributes");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        Some((
+            status,
+            json["code"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
+    /// #6589 review: a refused member does not mask another member's outage
+    /// (503 either way round); with every member refused, the
+    /// highest-priority refusal answers, whichever finished first.
+    #[tokio::test]
+    async fn packument_merge_answers_a_refusal_only_without_an_outage_6589() {
+        use tdh::RemoteLimit::{BudgetSpent, None as NoLimit, TooLarge};
+        for (members, want) in [
+            (
+                [(200, BudgetSpent), (503, NoLimit)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(503, NoLimit), (200, TooLarge)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                [(200, TooLarge), (200, BudgetSpent)],
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                [(200, BudgetSpent), (200, TooLarge)],
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let Some((status, code)) = merge_over(&members).await else {
+                return;
+            };
+            assert_eq!(status, want, "{members:?}: code={code}");
+        }
+    }
 
     #[test]
     fn a_packument_request_holds_at_most_half_the_metadata_budget() {
@@ -20401,7 +23284,7 @@ mod virtual_packument_member_authz_tests {
 
 /// #4365 item 1: npm decides by route (every tarball is a package); the
 /// cache key is the tarball path the fetch already used.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -20434,7 +23317,7 @@ mod serve_key_4365_tests {
 /// `DELETE /{pkg}/-rev/{rev}` (the whole package). None of them was routed, so
 /// the client read the 404 as "already gone" and exited 0 having removed
 /// nothing.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unpublish_4025_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -20576,15 +23459,28 @@ mod unpublish_4025_tests {
 
     /// What libnpmpublish sends for `npm unpublish <pkg>@<version>`: the
     /// `?write=true` packument with the version (and every dist-tag pointing
-    /// at it) removed, PUT to `/{pkg}/-rev/{_rev}`. This registry sends no
-    /// `_rev`, so the client's URL carries `undefined`.
+    /// at it) removed, PUT to `/{pkg}/-rev/{_rev}` (#5403: the packument's
+    /// own `_rev`).
     async fn npm_unpublish_version(
         fx: &tdh::Fixture,
         app: axum::Router,
         uri_name: &str,
         version: &str,
     ) -> (StatusCode, bytes::Bytes) {
-        let (_, mut pkg) = packument(fx, uri_name).await;
+        let (_, pkg) = packument(fx, uri_name).await;
+        let rev = pkg["_rev"].as_str().unwrap_or("undefined").to_string();
+        put_packument_without(app, fx, uri_name, pkg, version, &rev).await
+    }
+
+    /// `PUT /{pkg}/-rev/{rev}` with `pkg` minus `version` and its dist-tags.
+    async fn put_packument_without(
+        app: axum::Router,
+        fx: &tdh::Fixture,
+        uri_name: &str,
+        mut pkg: serde_json::Value,
+        version: &str,
+        rev: &str,
+    ) -> (StatusCode, bytes::Bytes) {
         pkg["versions"].as_object_mut().unwrap().remove(version);
         let tags = pkg["dist-tags"].as_object_mut().unwrap();
         tags.retain(|_, v| v.as_str() != Some(version));
@@ -20592,11 +23488,113 @@ mod unpublish_4025_tests {
             app,
             request(
                 "PUT",
-                format!("/{}/{}/-rev/undefined", fx.repo_key, uri_name),
+                format!("/{}/{}/-rev/{rev}", fx.repo_key, uri_name),
                 bytes::Bytes::from(serde_json::to_vec(&pkg).unwrap()),
             ),
         )
         .await
+    }
+
+    /// #5403: the revision changes with every publish and unpublish, and
+    /// only the current one (or, for a client without one, a removal of
+    /// exactly one version) passes.
+    #[test]
+    fn test_npm_unpublish_rev_check_5403() {
+        let row = |v: &str| super::NpmPackageRow {
+            id: uuid::Uuid::new_v4(),
+            version: Some(v.to_string()),
+            path: String::new(),
+        };
+        let mut rows = vec![row("1.0.0"), row("1.1.0")];
+        let rev_a = super::npm_package_rev(&rows);
+        assert!(rev_a.starts_with("2-"), "{rev_a}");
+        rows.reverse();
+        assert_eq!(
+            super::npm_package_rev(&rows),
+            rev_a,
+            "row order is irrelevant"
+        );
+        rows.push(row("2.0.0"));
+        let rev_b = super::npm_package_rev(&rows);
+        assert_ne!(rev_a, rev_b);
+
+        assert!(super::check_npm_unpublish_rev(&rows, &rev_b, Some(1)).is_ok());
+        assert!(super::check_npm_unpublish_rev(&rows, &rev_b, None).is_ok());
+        for (rev, removed) in [
+            (rev_a.as_str(), Some(1)),
+            (rev_a.as_str(), None),
+            ("3-deadbeef", Some(1)),
+            ("undefined", Some(2)),
+        ] {
+            let err = super::check_npm_unpublish_rev(&rows, rev, removed).unwrap_err();
+            assert_eq!(err.status(), StatusCode::CONFLICT, "{rev} {removed:?}");
+        }
+        assert!(super::check_npm_unpublish_rev(&rows, "undefined", Some(1)).is_ok());
+        assert!(super::check_npm_unpublish_rev(&rows, "undefined", None).is_ok());
+    }
+
+    /// #5403: `npm unpublish` reads the packument, then rewrites it. A
+    /// version published in between used to be missing from the rewrite and
+    /// was unpublished with the one the client asked for (200 both times).
+    /// Now the stale `-rev` answers 409 for the version rewrite, the
+    /// whole-package unpublish and a revision-less rewrite that would remove
+    /// two versions, and every version survives; a retry from a fresh read
+    /// removes only the version asked for.
+    #[tokio::test]
+    async fn test_npm_unpublish_with_stale_rev_cannot_remove_newer_version_5403() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        make_owner(&fx).await;
+        let pkg = "unpub-rev-race";
+        publish(&fx, pkg, pkg, "1.0.0").await;
+        let (_, read_a) = packument(&fx, pkg).await;
+        let rev_a = read_a["_rev"].as_str().expect("served _rev").to_string();
+        publish(&fx, pkg, pkg, "1.1.0").await;
+        let (_, read_b) = packument(&fx, pkg).await;
+        let rev_b = read_b["_rev"].as_str().expect("served _rev").to_string();
+        // Published after the client read `read_b`.
+        publish(&fx, pkg, pkg, "2.0.0").await;
+
+        let (stale_delete, _) = tdh::send(
+            owner_router(&fx),
+            request(
+                "DELETE",
+                format!("/{}/{pkg}/-rev/{rev_a}", fx.repo_key),
+                bytes::Bytes::new(),
+            ),
+        )
+        .await;
+        let (stale_put, stale_body) =
+            put_packument_without(owner_router(&fx), &fx, pkg, read_b.clone(), "1.0.0", &rev_b)
+                .await;
+        let (legacy_put, _) =
+            put_packument_without(owner_router(&fx), &fx, pkg, read_b, "1.0.0", "undefined").await;
+        let (_, after_stale) = packument(&fx, pkg).await;
+        let (fresh, _) = npm_unpublish_version(&fx, owner_router(&fx), pkg, "1.0.0").await;
+        let (_, after_fresh) = packument(&fx, pkg).await;
+        fx.teardown().await;
+
+        assert_ne!(rev_a, rev_b, "a publish moves the revision");
+        assert_eq!(stale_delete, StatusCode::CONFLICT);
+        assert_eq!(
+            stale_put,
+            StatusCode::CONFLICT,
+            "{}",
+            String::from_utf8_lossy(&stale_body)
+        );
+        assert_eq!(
+            legacy_put,
+            StatusCode::CONFLICT,
+            "a revision-less rewrite that would remove two versions"
+        );
+        assert_eq!(
+            version_keys(&after_stale),
+            vec!["1.0.0", "1.1.0", "2.0.0"],
+            "nothing was removed by the stale requests"
+        );
+        assert_eq!(fresh, StatusCode::OK);
+        assert_eq!(version_keys(&after_fresh), vec!["1.1.0", "2.0.0"]);
     }
 
     fn version_keys(pkg: &serde_json::Value) -> Vec<String> {
@@ -20911,6 +23909,7 @@ mod unpublish_4025_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -20973,7 +23972,7 @@ mod duplicate_entry_tests {
 
 /// #5150: only a gated member that hosts the requested version may veto it
 /// through an npm virtual, and every other unknown stays fail-closed.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_member_miss_5150_tests {
@@ -21520,7 +24519,7 @@ mod age_gate_member_miss_5150_tests {
 /// repository is cache-only) answers with a status and message naming that
 /// cause. Before, every such request fell through to the Local stub and
 /// answered `501 "... is not implemented for local repositories"`.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod meta_upstream_failure_5345_tests {
     use super::*;
@@ -21676,16 +24675,35 @@ mod meta_upstream_failure_5345_tests {
     }
 
     #[tokio::test]
-    async fn local_repository_keeps_its_501() {
+    async fn local_repository_answers_attestations_404_and_keeps_its_501() {
         let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
             return;
         };
         let app = fx.router_anon(super::router());
+        let (status, error) = get_meta(app.clone(), &fx.repo_key, ATTESTATION).await;
+        let (keys_status, keys_error) = get_meta(app, &fx.repo_key, "npm/v1/keys").await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert!(
+            error.contains("no attestations for lodash@4.17.21"),
+            "{error}"
+        );
+        assert_eq!(keys_status, StatusCode::NOT_IMPLEMENTED, "{keys_error}");
+        assert!(keys_error.contains(LOCAL_STUB), "{keys_error}");
+    }
+
+    #[tokio::test]
+    async fn virtual_without_remote_member_answers_attestations_404() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let app = fx.router_with_auth(super::router());
         let (status, error) = get_meta(app, &fx.repo_key, ATTESTATION).await;
         fx.teardown().await;
 
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{error}");
-        assert!(error.contains(LOCAL_STUB), "{error}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert!(error.contains("no attestations"), "{error}");
     }
 
     #[test]
@@ -21695,5 +24713,675 @@ mod meta_upstream_failure_5345_tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let resp = virtual_meta_failure("v", "v1/search", false, &refusals);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+/// #5604 / #5632: deleting an npm version — through the REST artifact API or
+/// `npm unpublish` — must stop advertising it: no dist-tag may keep naming it
+/// (a stale `latest` comes back into force when the version is republished),
+/// and the package catalog's Latest and version list must move off it.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod delete_cleanup_5604_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::extract::{Path, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::Extension;
+
+    fn publish_body(package: &str, version: &str) -> bytes::Bytes {
+        use base64::Engine;
+        let tarball_b64 =
+            base64::engine::general_purpose::STANDARD.encode(format!("tgz-{package}-{version}"));
+        bytes::Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "name": package,
+                "dist-tags": { "latest": version },
+                "versions": { version: { "name": package, "version": version } },
+                "_attachments": {
+                    format!("{package}-{version}.tgz"): { "data": tarball_b64 }
+                }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn admin(fx: &tdh::Fixture) -> crate::api::middleware::auth::AuthExtension {
+        tdh::admin_auth(fx.user_id, &fx.username)
+    }
+
+    fn npm_app(fx: &tdh::Fixture) -> axum::Router {
+        tdh::router_with_auth(super::router(), fx.state.clone(), admin(fx))
+    }
+
+    async fn publish(fx: &tdh::Fixture, pkg: &str, version: &str) {
+        let (status, body) = tdh::send(
+            npm_app(fx),
+            tdh::put_json(
+                format!("/{}/{pkg}", fx.repo_key),
+                publish_body(pkg, version),
+            ),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "publish {pkg}@{version}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    async fn tag(fx: &tdh::Fixture, pkg: &str, tag: &str, version: &str) {
+        let (status, body) = tdh::send(
+            npm_app(fx),
+            tdh::put_json(
+                format!("/{}/-/package/{pkg}/dist-tags/{tag}", fx.repo_key),
+                bytes::Bytes::from(serde_json::to_vec(version).unwrap()),
+            ),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "dist-tag {tag}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    async fn dist_tags(fx: &tdh::Fixture, pkg: &str) -> serde_json::Value {
+        let (status, body) =
+            tdh::send(npm_app(fx), tdh::get(format!("/{}/{pkg}", fx.repo_key))).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let pkg: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        pkg["dist-tags"].clone()
+    }
+
+    async fn stored_tags(fx: &tdh::Fixture, pkg: &str) -> serde_json::Value {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT tags FROM npm_dist_tags WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(pkg)
+        .fetch_optional(&fx.pool)
+        .await
+        .unwrap()
+        .unwrap_or(serde_json::Value::Null)
+    }
+
+    async fn rest_delete(fx: &tdh::Fixture, pkg: &str, version: &str) {
+        crate::api::handlers::repositories::delete_artifact(
+            State(fx.state.clone()),
+            Extension(Some(admin(fx))),
+            Path((
+                fx.repo_key.clone(),
+                format!("{pkg}/{version}/{pkg}-{version}.tgz"),
+            )),
+            Query(Default::default()),
+            HeaderMap::new(),
+        )
+        .await
+        .expect("REST delete");
+    }
+
+    /// `npm unpublish <pkg>@<version>`: the `?write=true` packument without
+    /// the version, PUT to `/{pkg}/-rev/{rev}`.
+    async fn unpublish(fx: &tdh::Fixture, pkg: &str, version: &str) {
+        let (_, body) = tdh::send(
+            npm_app(fx),
+            tdh::get(format!("/{}/{pkg}?write=true", fx.repo_key)),
+        )
+        .await;
+        let mut doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        doc["versions"].as_object_mut().unwrap().remove(version);
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/{}/{pkg}/-rev/undefined", fx.repo_key))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&doc).unwrap()))
+            .unwrap();
+        let (status, body) = tdh::send(npm_app(fx), req).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+
+    /// `(package id, Latest)` as `/api/v1/packages` lists it, and the
+    /// version list `/api/v1/packages/{id}/versions` reports.
+    async fn catalog(fx: &tdh::Fixture, pkg: &str) -> (String, Vec<String>) {
+        let app = || {
+            tdh::router_with_auth(
+                crate::api::handlers::packages::router(),
+                fx.state.clone(),
+                admin(fx),
+            )
+        };
+        let (status, body) = tdh::send(
+            app(),
+            tdh::get(format!("/?repository_key={}&search={pkg}", fx.repo_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let item = &list["items"][0];
+        let id = item["id"].as_str().expect("package listed").to_string();
+        let latest = item["version"].as_str().unwrap().to_string();
+        let (status, body) = tdh::send(app(), tdh::get(format!("/{id}/versions"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let versions: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let versions = versions["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["version"].as_str().unwrap().to_string())
+            .collect();
+        (latest, versions)
+    }
+
+    /// The stored catalog row itself, not just what the read path shows.
+    async fn stored_catalog_latest(fx: &tdh::Fixture, pkg: &str) -> String {
+        sqlx::query_scalar("SELECT version FROM packages WHERE repository_id = $1 AND name = $2")
+            .bind(fx.repo_id)
+            .bind(pkg)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The #5604 sequence: `latest` tagged at 1.0.0, 1.0.0 deleted through the
+    /// REST API, republished, then 1.2.0 published. `latest` must be 1.2.0,
+    /// not the tag that outlived its version.
+    #[tokio::test]
+    async fn rest_delete_drops_dist_tags_of_the_deleted_version_5604() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let pkg = "rest-del-tags";
+        publish(&fx, pkg, "1.0.0").await;
+        publish(&fx, pkg, "1.1.0").await;
+        tag(&fx, pkg, "latest", "1.0.0").await;
+        tag(&fx, pkg, "stable", "1.0.0").await;
+        tag(&fx, pkg, "next", "1.1.0").await;
+        assert_eq!(dist_tags(&fx, pkg).await["latest"], "1.0.0");
+
+        rest_delete(&fx, pkg, "1.0.0").await;
+        let after_delete = dist_tags(&fx, pkg).await;
+        let stored_after_delete = stored_tags(&fx, pkg).await;
+
+        publish(&fx, pkg, "1.0.0").await;
+        publish(&fx, pkg, "1.2.0").await;
+        let final_tags = dist_tags(&fx, pkg).await;
+        fx.teardown().await;
+
+        assert_eq!(after_delete["latest"], "1.1.0", "falls back while deleted");
+        assert_eq!(
+            stored_after_delete,
+            serde_json::json!({ "next": "1.1.0" }),
+            "every tag naming 1.0.0 is dropped; the others are kept"
+        );
+        assert_eq!(
+            final_tags["latest"], "1.2.0",
+            "a republished 1.0.0 must not get its old latest tag back"
+        );
+        assert!(final_tags.get("stable").is_none());
+        assert_eq!(final_tags["next"], "1.1.0");
+    }
+
+    /// #5632: after a REST delete of the newest version, the catalog's Latest
+    /// and version list move to what is left (stored row and read path).
+    #[tokio::test]
+    async fn rest_delete_moves_catalog_latest_5632() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let pkg = "rest-del-catalog";
+        publish(&fx, pkg, "1.0.0").await;
+        publish(&fx, pkg, "1.1.0").await;
+        let before = catalog(&fx, pkg).await;
+
+        rest_delete(&fx, pkg, "1.1.0").await;
+        let after = catalog(&fx, pkg).await;
+        let stored = stored_catalog_latest(&fx, pkg).await;
+        fx.teardown().await;
+
+        assert_eq!(before.0, "1.1.0");
+        assert_eq!(after.0, "1.0.0", "Latest moves off the deleted version");
+        assert_eq!(after.1, vec!["1.0.0"], "the deleted version is not listed");
+        assert_eq!(stored, "1.0.0", "the stored catalog row is recomputed");
+    }
+
+    /// #5632, the inverse direction: a trash restore of the deleted newest
+    /// version moves the catalog's Latest back up to it (the read-side
+    /// backstop cannot, since the version it moved down to is live).
+    #[tokio::test]
+    async fn trash_restore_moves_catalog_latest_back_5632() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let pkg = "restore-catalog";
+        publish(&fx, pkg, "1.0.0").await;
+        publish(&fx, pkg, "1.1.0").await;
+        publish(&fx, pkg, "2.0.0").await;
+        let id = tdh::artifact_id_at(
+            &fx.pool,
+            fx.repo_id,
+            &format!("{pkg}/2.0.0/{pkg}-2.0.0.tgz"),
+        )
+        .await;
+
+        rest_delete(&fx, pkg, "2.0.0").await;
+        let deleted = catalog(&fx, pkg).await;
+        crate::api::handlers::trash::trash_service(&fx.state)
+            .restore(id)
+            .await
+            .expect("restore");
+        let restored = catalog(&fx, pkg).await;
+        let stored = stored_catalog_latest(&fx, pkg).await;
+        let tags = dist_tags(&fx, pkg).await;
+        fx.teardown().await;
+
+        assert_eq!(deleted.0, "1.1.0");
+        assert_eq!(
+            restored.0, "2.0.0",
+            "Latest goes back to the restored version"
+        );
+        assert_eq!(restored.1, vec!["2.0.0", "1.1.0", "1.0.0"]);
+        assert_eq!(stored, "2.0.0", "the stored catalog row is re-pointed");
+        assert_eq!(tags["latest"], "2.0.0");
+    }
+
+    /// #5632 through `npm unpublish`: same catalog outcome, and the dist-tag
+    /// cleanup unpublish already did still holds.
+    #[tokio::test]
+    async fn unpublish_moves_catalog_latest_5632() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let pkg = "unpub-catalog";
+        publish(&fx, pkg, "1.0.0").await;
+        publish(&fx, pkg, "1.1.0").await;
+        publish(&fx, pkg, "2.0.0").await;
+        tag(&fx, pkg, "latest", "2.0.0").await;
+
+        unpublish(&fx, pkg, "2.0.0").await;
+        let after = catalog(&fx, pkg).await;
+        let stored = stored_catalog_latest(&fx, pkg).await;
+        let tags = dist_tags(&fx, pkg).await;
+        fx.teardown().await;
+
+        assert_eq!(after.0, "1.1.0", "Latest moves off the unpublished version");
+        assert_eq!(after.1, vec!["1.1.0", "1.0.0"]);
+        assert_eq!(stored, "1.1.0");
+        assert_eq!(tags["latest"], "1.1.0");
+    }
+
+    /// Run a live `max_age_days` policy over the fixture repository that
+    /// removes everything older than 30 days.
+    async fn run_retention(fx: &tdh::Fixture) -> i64 {
+        use crate::services::lifecycle_service::{CreateLifecyclePolicyRequest, LifecycleService};
+        let service = LifecycleService::new(fx.pool.clone());
+        let policy = service
+            .create_policy(CreateLifecyclePolicyRequest {
+                applies_to_all: false,
+                repository_ids: None,
+                repository_id: Some(fx.repo_id),
+                name: format!("retention-{}", fx.repo_id.simple()),
+                description: None,
+                policy_type: "max_age_days".to_string(),
+                config: serde_json::json!({"days": 30}),
+                priority: None,
+                cron_schedule: None,
+                enabled: None,
+            })
+            .await
+            .expect("create policy");
+        let result = service
+            .execute_policy(policy.id, false)
+            .await
+            .expect("execute policy");
+        let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+            .bind(policy.id)
+            .execute(&fx.pool)
+            .await;
+        result.artifacts_removed
+    }
+
+    /// Age every artifact of `pkg@version` past the retention window.
+    async fn age(fx: &tdh::Fixture, pkg: &str, version: &str) {
+        sqlx::query(
+            "UPDATE artifacts SET created_at = NOW() - INTERVAL '60 days' \
+             WHERE repository_id = $1 AND name = $2 AND version = $3",
+        )
+        .bind(fx.repo_id)
+        .bind(pkg)
+        .bind(version)
+        .execute(&fx.pool)
+        .await
+        .expect("age artifact");
+    }
+
+    /// #5676: a retention (lifecycle) delete of the tagged newest version
+    /// drops the dist-tags naming it and moves the catalog's Latest, exactly
+    /// as the per-artifact deletes do (#5604, #5632). Before, the sweeps'
+    /// bulk soft-delete skipped `finish_delete`, so the stored `latest` kept
+    /// naming the removed version (ETARGET for npm) and the catalog row kept
+    /// it as Latest.
+    #[tokio::test]
+    async fn retention_delete_moves_dist_tags_and_catalog_latest_5676() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let pkg = "retention-tags";
+        publish(&fx, pkg, "1.0.0").await;
+        publish(&fx, pkg, "1.1.0").await;
+        publish(&fx, pkg, "2.0.0").await;
+        tag(&fx, pkg, "latest", "2.0.0").await;
+        tag(&fx, pkg, "beta", "2.0.0").await;
+        tag(&fx, pkg, "stable", "1.1.0").await;
+        age(&fx, pkg, "2.0.0").await;
+
+        let removed = run_retention(&fx).await;
+        let stored = stored_tags(&fx, pkg).await;
+        let tags = dist_tags(&fx, pkg).await;
+        let stored_latest = stored_catalog_latest(&fx, pkg).await;
+        let listed = catalog(&fx, pkg).await;
+        fx.teardown().await;
+
+        assert_eq!(removed, 1, "the policy removes 2.0.0 only");
+        assert_eq!(
+            stored,
+            serde_json::json!({ "stable": "1.1.0" }),
+            "every stored tag naming the swept version is dropped; others are kept"
+        );
+        assert_eq!(
+            tags["latest"], "1.1.0",
+            "latest is derived from what is left"
+        );
+        assert!(tags.get("beta").is_none());
+        assert_eq!(
+            stored_latest, "1.1.0",
+            "the stored catalog row is recomputed"
+        );
+        assert_eq!(listed.0, "1.1.0");
+        assert_eq!(listed.1, vec!["1.1.0", "1.0.0"]);
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod publish_race_5399_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use base64::Engine;
+    use sha2::Digest;
+    use tower::ServiceExt;
+
+    const PUBLISHERS: usize = 10;
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    }
+
+    /// The standard `npm publish` JSON document for one version, carrying
+    /// `tarball` as the base64 attachment and its SHA-512 as
+    /// `versions[version].dist.integrity`, as the npm CLI sends it.
+    fn publish_body(pkg: &str, version: &str, tarball: &[u8]) -> bytes::Bytes {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let integrity = format!("sha512-{}", b64.encode(sha2::Sha512::digest(tarball)));
+        bytes::Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "name": pkg,
+                "dist-tags": { "latest": version },
+                "versions": { version: {
+                    "name": pkg,
+                    "version": version,
+                    "dist": { "integrity": integrity },
+                } },
+                "_attachments": { format!("{pkg}-{version}.tgz"): {
+                    "content_type": "application/octet-stream",
+                    "data": b64.encode(tarball),
+                    "length": tarball.len(),
+                } },
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// #5399: ten concurrent `PUT /npm/<repo>/<pkg>` publishes of one version,
+    /// each with a different tarball. An `AFTER INSERT` trigger parks the first
+    /// publish right after its `artifacts` insert, inside its publishing
+    /// transaction, and the non-transactional sequence tells the test when to
+    /// release the other nine. Before the fix the other nine passed the
+    /// unlocked duplicate check, wrote their own bytes over the winner's
+    /// object at the shared path-derived key, then lost the unique insert
+    /// with a 500: the committed row named bytes that were not in storage
+    /// (`EINTEGRITY`). Now the parked publish holds the per-key lock, the
+    /// other nine wait, see its row and answer 409 without writing, and
+    /// storage holds the winner's tarball.
+    #[tokio::test]
+    async fn test_concurrent_publishes_of_one_version_keep_winner_tarball_5399() {
+        let Some(pool) = crate::testing::try_pool_with(24).await else {
+            return;
+        };
+        let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "npm").await;
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("set cloud backend");
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let router =
+            tdh::router_with_auth(super::router(), state, tdh::admin_auth(user_id, &username));
+
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let pkg = format!("race-5399-{}", &suffix[..12]);
+        let version = "1.0.0";
+        let tarballs: Vec<Vec<u8>> = (0..PUBLISHERS)
+            .map(|i| format!("tgz-{pkg}-{version}-publisher-{i}-{suffix}").into_bytes())
+            .collect();
+        let seq = format!("ak_test_race_seq_{suffix}");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SEQUENCE {seq}")))
+            .execute(&pool)
+            .await
+            .expect("create sequence");
+        let fault = tdh::install_artifact_row_fault(
+            &pool,
+            &suffix,
+            &sha_hex(&tarballs[0]),
+            "AFTER",
+            &format!("PERFORM nextval('{seq}'); PERFORM pg_sleep(4);"),
+        )
+        .await;
+
+        let put = |tarball: &[u8]| {
+            tokio::spawn(router.clone().oneshot(tdh::put_json(
+                format!("/{repo_key}/{pkg}"),
+                publish_body(&pkg, version, tarball),
+            )))
+        };
+        let mut handles = vec![put(&tarballs[0])];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let parked: bool =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT is_called FROM {seq}")))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read race sequence");
+            if parked {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first publish never reached its artifacts insert"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        handles.extend(tarballs[1..].iter().map(|t| put(t)));
+        let mut statuses = Vec::new();
+        for h in handles {
+            statuses.push(h.await.expect("join").expect("publish").status());
+        }
+
+        tdh::drop_test_trigger(&pool, "artifacts", &fault, &fault).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SEQUENCE IF EXISTS {seq}"
+        )))
+        .execute(&pool)
+        .await;
+
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT checksum_sha256, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND name = $2 AND is_deleted = false",
+        )
+        .bind(repo_id)
+        .bind(&pkg)
+        .fetch_all(&pool)
+        .await
+        .expect("read rows");
+        let stored = rows
+            .first()
+            .and_then(|(_, key)| mem.objects.lock().unwrap().get(key).cloned());
+        let (meta_status, meta_body) = tdh::send(
+            router.clone(),
+            tdh::get(format!("/{repo_key}/{pkg}/{version}")),
+        )
+        .await;
+        let (tgz_status, served) = tdh::send(
+            router.clone(),
+            tdh::get(format!("/{repo_key}/{pkg}/-/{pkg}-{version}.tgz")),
+        )
+        .await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        let row_sha = rows.first().map(|(sha, _)| sha.clone());
+        let stored_sha = stored.as_deref().map(sha_hex);
+        let winner_sha = sha_hex(&tarballs[0]);
+        // One assertion over the whole outcome, so a failure shows every
+        // status and both checksums at once.
+        assert!(
+            statuses[0].is_success()
+                && statuses[1..].iter().all(|s| *s == StatusCode::CONFLICT)
+                && rows.len() == 1
+                && row_sha.as_deref() == Some(winner_sha.as_str())
+                && stored_sha == row_sha,
+            "want the parked first publish to win and the other {} to get 409, with \
+             storage holding the committed row's bytes; got statuses {statuses:?}, \
+             {} live row(s), row sha256 {row_sha:?}, stored sha256 {stored_sha:?}, \
+             winner sha256 {winner_sha}",
+            PUBLISHERS - 1,
+            rows.len(),
+        );
+
+        assert_eq!(meta_status, StatusCode::OK);
+        let meta: serde_json::Value = serde_json::from_slice(&meta_body).unwrap();
+        let integrity = meta["dist"]["integrity"].as_str().expect("dist.integrity");
+        assert_eq!(tgz_status, StatusCode::OK);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        assert_eq!(
+            integrity,
+            format!("sha256-{}", b64.encode(sha2::Sha256::digest(&served))),
+            "served tarball matches the advertised dist.integrity"
+        );
+        assert_eq!(
+            &served[..],
+            &tarballs[0][..],
+            "served bytes are the winner's"
+        );
+        assert_eq!(
+            format!("sha512-{}", b64.encode(sha2::Sha512::digest(&served))),
+            format!("sha512-{}", b64.encode(sha2::Sha512::digest(&tarballs[0]))),
+            "served bytes match the winner's client-side dist.integrity"
+        );
+    }
+
+    /// A publish that fails after its write removes the object it wrote when no
+    /// committed row names it, and keeps an object a committed row names.
+    #[tokio::test]
+    async fn test_discard_unreferenced_publish_object_keeps_published_bytes_5399() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "npm").await;
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (_state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let storage: std::sync::Arc<dyn crate::storage::StorageBackend> = mem.clone();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let orphan = format!("npm/{repo_id}/orphan-{suffix}.tgz");
+        let live = format!("npm/{repo_id}/live-{suffix}.tgz");
+        for key in [&orphan, &live] {
+            storage
+                .put(key, bytes::Bytes::from_static(b"tgz"))
+                .await
+                .expect("seed object");
+        }
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'live', '1.0.0', 3, $3, 'application/gzip', $4, $5)",
+        )
+        .bind(repo_id)
+        .bind(format!("live/1.0.0/live-{suffix}.tgz"))
+        .bind(sha_hex(b"tgz"))
+        .bind(&live)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("seed live row");
+
+        for key in [&orphan, &live] {
+            crate::api::handlers::publish_lock::discard_unreferenced_publish_object(
+                &pool,
+                &storage,
+                super::NPM_PUBLISH_LOCK_NAMESPACE,
+                repo_id,
+                "s3",
+                key,
+            )
+            .await;
+        }
+        let objects = mem.objects.lock().unwrap().clone();
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        assert!(
+            !objects.contains_key(&orphan),
+            "the unreferenced object is removed"
+        );
+        assert!(
+            objects.contains_key(&live),
+            "a committed row's object is kept"
+        );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod hosted_serve_verification_4989_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    /// #4989 (#4323 remainder): the hosted npm tarball download verifies the stored bytes against the
+    /// row. A corrupt object is the 502 `STORED_OBJECT_INTEGRITY` with none of
+    /// its bytes, not a 200 under the checksum it was uploaded with.
+    #[tokio::test]
+    async fn hosted_download_refuses_a_corrupt_object_4989() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        tdh::seed_corrupt_artifact(
+            &fx,
+            "v4989/-/v4989-1.0.0.tgz",
+            "v4989",
+            "1.0.0",
+            "application/gzip",
+            b"stored bytes 4989",
+            b"stored bytes 498X",
+        )
+        .await;
+        let key = fx.repo_key.clone();
+        let send = |req| tdh::send(fx.router_with_auth(super::router()), req);
+        let (get_0, body_0) = send(tdh::get(format!("/{key}/v4989/-/v4989-1.0.0.tgz"))).await;
+        let (head_0, _) = send(tdh::head(format!("/{key}/v4989/-/v4989-1.0.0.tgz"))).await;
+        fx.teardown().await;
+        tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
+        assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
     }
 }

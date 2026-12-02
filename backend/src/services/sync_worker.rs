@@ -41,16 +41,97 @@ const PEER_HEARTBEAT_TIMEOUT_SECS: u64 = 10;
 /// `(stale_check_interval_ticks * 10s) + (stale_threshold_minutes * 60s)`.
 const STALE_CHECK_INTERVAL_TICKS: u64 = 6;
 
+/// Consecutive failed probes or transfers before an online or syncing peer
+/// is marked `degraded`. Override with `PEER_DEGRADED_FAILURE_THRESHOLD`
+const PEER_DEGRADED_FAILURE_THRESHOLD: i32 = 3;
+
+pub(crate) fn peer_degraded_failure_threshold() -> i32 {
+    env_i32_min(
+        "PEER_DEGRADED_FAILURE_THRESHOLD",
+        PEER_DEGRADED_FAILURE_THRESHOLD,
+        1,
+    )
+}
+
+/// Mark an online or syncing peer `degraded` once it has failed `threshold`
+/// consecutive probes or transfers; `offline` stays with the stale-heartbeat
+/// sweep, and a good probe brings any of them back. Returns whether the peer
+/// was demoted.
+///
+/// One conditional UPDATE, so the failure count and status it acts on are
+/// the ones current when the row is written: a probe on another replica that
+/// has just reset the peer to online with 0 failures leaves it online, where
+/// a read followed by a status-matched write would still demote it.
+async fn demote_failing_peer(
+    db: &PgPool,
+    peer_id: Uuid,
+    threshold: i32,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE peer_instances SET status = 'degraded', updated_at = NOW() \
+         WHERE id = $1 AND status IN ('online', 'syncing') \
+           AND consecutive_failures >= $2",
+    )
+    .bind(peer_id)
+    .bind(threshold)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Read the configured stale-peer threshold (minutes) from
 /// `PEER_STALE_THRESHOLD_MINUTES`, falling back to
 /// `STALE_PEER_THRESHOLD_MINUTES`.  Non-positive values are rejected so we
 /// never disable detection by accident.
+#[cfg(test)]
 pub(crate) fn stale_peer_threshold_minutes() -> i32 {
+    stale_threshold_from_env().unwrap_or(STALE_PEER_THRESHOLD_MINUTES)
+}
+
+/// The `system_settings` key of the admin-settable stale-peer threshold
+/// (`POST /api/v1/admin/settings`, `edge_stale_threshold_minutes`).
+pub(crate) const STALE_THRESHOLD_SETTING: &str = "edge_stale_threshold_minutes";
+
+/// A positive `PEER_STALE_THRESHOLD_MINUTES`, which pins the threshold.
+pub(crate) fn stale_threshold_from_env() -> Option<i32> {
     std::env::var("PEER_STALE_THRESHOLD_MINUTES")
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(STALE_PEER_THRESHOLD_MINUTES)
+}
+
+/// The stale-peer threshold in force (#5652): `PEER_STALE_THRESHOLD_MINUTES`
+/// when set, else a positive stored `edge_stale_threshold_minutes`, else the
+/// default. The background detector and `POST /api/v1/admin/cleanup` both use
+/// it, so the admin setting is the one value an operator sees and changes.
+pub(crate) fn resolve_stale_threshold(env: Option<i32>, stored: Option<&serde_json::Value>) -> i32 {
+    env.or_else(|| {
+        stored
+            .and_then(serde_json::Value::as_i64)
+            .filter(|n| *n > 0)
+            .map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+    })
+    .unwrap_or(STALE_PEER_THRESHOLD_MINUTES)
+}
+
+/// [`resolve_stale_threshold`] against the database. A read error keeps the
+/// env/default value rather than skipping detection.
+pub(crate) async fn effective_stale_threshold_minutes(db: &PgPool) -> i32 {
+    let env = stale_threshold_from_env();
+    if env.is_some() {
+        return resolve_stale_threshold(env, None);
+    }
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value FROM system_settings WHERE key = $1",
+    )
+    .bind(STALE_THRESHOLD_SETTING)
+    .fetch_optional(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "could not read {STALE_THRESHOLD_SETTING}; using the default");
+        None
+    });
+    resolve_stale_threshold(None, stored.as_ref())
 }
 
 /// Read the configured stale-check tick interval from
@@ -300,7 +381,7 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
 
         let mut tick_count: u64 = 0;
         let stale_interval_ticks = stale_check_interval_ticks();
-        let stale_threshold_min = stale_peer_threshold_minutes();
+        let stale_threshold_min = effective_stale_threshold_minutes(&db).await;
         let peer_heartbeat_enabled = env_bool("PEER_HEARTBEAT_ENABLED", true);
         let peer_heartbeat_interval_secs = env_u64_min(
             "PEER_HEARTBEAT_INTERVAL_SECS",
@@ -365,7 +446,22 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
 
             // Periodically check for stale peers and mark them offline.
             if plan.stale_check {
-                run_stale_peer_detection(&db, stale_threshold_min).await;
+                // Re-read each check, so an admin change applies without a
+                // restart (#5652).
+                let threshold = effective_stale_threshold_minutes(&db).await;
+                run_stale_peer_detection(&db, threshold).await;
+                match sweep_orphaned_sync_tasks(&db).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!("Swept {n} sync task(s) of removed artifacts"),
+                    Err(e) => tracing::warn!("{e}"),
+                }
+                match cancel_rejected_unlisted_pushes(&db).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!(
+                        "Cancelled {n} push(es) of conda packages rejected before they were listed"
+                    ),
+                    Err(e) => tracing::warn!("{e}"),
+                }
             }
 
             // Queue due `mirror` passes before dispatch so their tasks go
@@ -382,6 +478,77 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
             }
         }
     });
+}
+
+/// Rows one [`sweep_orphaned_sync_tasks`] pass removes at most.
+const ORPHAN_SWEEP_BATCH: i64 = 1000;
+
+/// Remove sync tasks whose artifact row is gone and that have nothing left to
+/// deliver (#5624). `artifact_id` is `ON DELETE SET NULL` so a delete task
+/// outlives a purged artifact; the cascade used to remove the push tasks with
+/// it, and this does now: a push of a removed artifact is never claimed, and a
+/// delete that finished, was cancelled or carries no peer address is done.
+/// Bounded per pass; the rest go on the next stale-check tick.
+async fn sweep_orphaned_sync_tasks(db: &PgPool) -> Result<u64, String> {
+    sqlx::query(
+        r#"
+        DELETE FROM sync_tasks
+        WHERE id IN (
+            SELECT id
+            FROM sync_tasks
+            WHERE artifact_id IS NULL
+              AND (
+                  task_type <> 'delete'
+                  OR status IN ('completed', 'cancelled')
+                  OR target_path IS NULL
+                  OR target_repository_key IS NULL
+              )
+            LIMIT $1
+        )
+        "#,
+    )
+    .bind(ORPHAN_SWEEP_BATCH)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| format!("Failed to sweep orphaned sync tasks: {e}"))
+}
+
+/// Cancel the pushes of hosted conda packages rejected before they were ever
+/// listed (#6561). The claim never picks such a push (the peer would serve
+/// a package the source refuses, #6527), and a rejection is final: no
+/// release applies to it. So the task stayed `pending` for good, a small
+/// backlog that only grew. A new upload to the path re-arms the push as for
+/// any cancelled task. Rejections are written from many places (an
+/// administrator, a scan policy, a scanner), so they are swept here rather
+/// than at each. Bounded per pass, as [`sweep_orphaned_sync_tasks`] is.
+async fn cancel_rejected_unlisted_pushes(db: &PgPool) -> Result<u64, String> {
+    sqlx::query(
+        r#"
+        UPDATE sync_tasks
+        SET status = 'cancelled',
+            completed_at = NOW(),
+            -- A failed task keeps the error of its last transfer attempt.
+            error_message = CASE WHEN status = 'failed' THEN error_message
+                                 ELSE 'artifact rejected before it was listed' END
+        WHERE id IN (
+            SELECT st.id
+            FROM sync_tasks st
+            JOIN artifacts a ON a.id = st.artifact_id
+            WHERE st.task_type <> 'delete'
+              AND st.status IN ('pending', 'failed')
+              AND a.index_pending
+              AND a.quarantine_status = 'rejected'
+              AND a.quarantine_until IS NULL
+            LIMIT $1
+        )
+        "#,
+    )
+    .bind(ORPHAN_SWEEP_BATCH)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| format!("Failed to cancel pushes of rejected conda packages: {e}"))
 }
 
 /// Detect peers that have not sent a heartbeat within the threshold and
@@ -503,6 +670,7 @@ async fn mark_peer_probe_failed(db: &PgPool, peer_id: Uuid) -> Result<(), sqlx::
     .execute(db)
     .await?;
 
+    demote_failing_peer(db, peer_id, peer_degraded_failure_threshold()).await?;
     Ok(())
 }
 
@@ -596,13 +764,78 @@ struct PeerHeartbeatRow {
     api_key: String,
 }
 
+/// How long a push of a conda package its scan policy still refuses waits
+/// before it is evaluated again (#6527).
+const PENDING_PUSH_RETRY_SECS: f64 = 300.0;
+
+/// Date a pending hosted conda package for its push (#6527): when it is
+/// listable now (no active hold, no scan-policy refusal, evaluated without a
+/// cache), stamp it as its first listing would and return the time. `None`
+/// when it is still refused, or the stamp failed; the push then waits.
+async fn date_pending_for_push(
+    db: &PgPool,
+    task: &Claimed<TaskRow>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let artifact_id = task.artifact_id?;
+    let repository_id = task.repository_id?;
+    let row: Option<(Option<String>, Option<chrono::DateTime<chrono::Utc>>)> =
+        sqlx::query_as("SELECT quarantine_status, quarantine_until FROM artifacts WHERE id = $1")
+            .bind(artifact_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let (status, until) = row?;
+    let candidate = crate::services::quarantine_service::ListingCandidate {
+        artifact_id,
+        quarantine_status: status.as_deref(),
+        quarantine_until: until,
+    };
+    let refused = crate::services::quarantine_service::listing_refusals_fresh(
+        db,
+        repository_id,
+        &[candidate],
+    )
+    .await
+    .ok()?;
+    if refused.contains(&artifact_id) {
+        return None;
+    }
+    match crate::services::index_time::stamp_first_listed(db, &[artifact_id], true).await {
+        Ok(stamped) => stamped.get(&artifact_id).copied(),
+        Err(e) => {
+            crate::services::index_time::record_stamp_failure("replication", &e);
+            None
+        }
+    }
+}
+
+/// Hand a claimed push back for [`PENDING_PUSH_RETRY_SECS`] without spending
+/// a retry: the package is not listable yet, which is not a transfer failure.
+async fn defer_pending_push(db: &PgPool, task: &Claimed<TaskRow>) {
+    let result = sqlx::query(
+        "UPDATE sync_tasks SET status = 'pending', started_at = NULL, claimed_by = NULL, \
+                claim_token = NULL, claim_expires_at = NOW() + make_interval(secs => $3) \
+          WHERE id = $1 AND claim_token = $2",
+    )
+    .bind(task.id)
+    .bind(task.claim_token())
+    .bind(PENDING_PUSH_RETRY_SECS)
+    .execute(db)
+    .await;
+    if let Err(e) = result {
+        tracing::warn!(task_id = %task.id, error = %e, "could not defer the push of an unlisted conda package");
+    }
+}
+
 /// Lightweight projection of a pending sync task joined with the artifact.
 #[derive(Debug, Clone, sqlx::FromRow)]
 #[allow(dead_code)]
 struct TaskRow {
     id: Uuid,
     peer_instance_id: Uuid,
-    artifact_id: Uuid,
+    /// `None` for a delete whose artifact row is gone (#5624).
+    artifact_id: Option<Uuid>,
     priority: i32,
     storage_key: String,
     artifact_size: i64,
@@ -615,11 +848,20 @@ struct TaskRow {
     package_description: Option<String>,
     package_metadata: Option<serde_json::Value>,
     repository_key: String,
-    repository_id: Uuid,
+    /// `None` only for a delete whose artifact row is gone and that carries no
+    /// repository id (#5624).
+    repository_id: Option<Uuid>,
     repository_storage_backend: String,
     repository_storage_path: String,
     content_type: String,
     checksum_sha256: String,
+    /// When the source row entered its index (CEP 47 `indexed_timestamp`,
+    /// #6527): `index_time::REPLICATED_INDEXED_AT_SQL`. `None` while the
+    /// source has not listed it yet, or for a delete.
+    artifact_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The source row was never listed yet (#6527): a hosted conda package
+    /// still held or refused. Its push waits until it is listable.
+    artifact_index_pending: bool,
     task_type: String,
     replication_filter: Option<serde_json::Value>,
     retry_count: i32,
@@ -760,16 +1002,41 @@ async fn claim_pending_sync_tasks(
         .await
         .map_err(|e| format!("Failed to take claim lock for peer {peer_id}: {e}"))?;
 
+    // #5624/#5699: a delete whose artifact row is gone (purged, or its
+    // repository deleted) is addressed by the repository key and path it
+    // carries, and it is never superseded by a push of a later artifact at
+    // that path: the peer still holds the removed bytes there and refuses a
+    // push onto a live path with `409` (immutable), so the push cannot replace
+    // them. The push waits for the delete instead (the candidate filter
+    // below), and the peer ends with the new artifact.
     let rows = sqlx::query(
         r#"
         WITH candidate AS (
             SELECT st.id
             FROM sync_tasks st
-            JOIN artifacts a ON a.id = st.artifact_id
+            LEFT JOIN artifacts a ON a.id = st.artifact_id
+            LEFT JOIN repositories ar ON ar.id = a.repository_id
             WHERE st.peer_instance_id = $1
               AND st.status = 'pending'
               AND (st.claim_expires_at IS NULL OR st.claim_expires_at <= NOW())
-              AND (st.task_type = 'delete' OR a.is_deleted = false)
+              AND (
+                  (st.task_type = 'delete' AND (
+                      a.id IS NOT NULL
+                      OR (st.target_repository_key IS NOT NULL AND st.target_path IS NOT NULL)
+                  ))
+                  OR (st.task_type <> 'delete' AND a.is_deleted = false)
+              )
+              -- #6527: a hosted conda package not yet listed and still held
+              -- (quarantine or rejection) is not pushed: the peer would serve
+              -- it with its own receipt time while the source still holds it.
+              -- It is claimed once the hold lapses or is released, and
+              -- execute_transfer dates it on the source first.
+              AND NOT (
+                  st.task_type <> 'delete'
+                  AND COALESCE(a.index_pending, false)
+                  AND COALESCE(a.quarantine_status IN ('quarantined', 'rejected'), false)
+                  AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW())
+              )
               AND (
                   st.task_type = 'delete'
                   OR NOT EXISTS (
@@ -778,6 +1045,26 @@ async fn claim_pending_sync_tasks(
                       WHERE d.peer_instance_id = st.peer_instance_id
                         AND d.artifact_id = st.artifact_id
                         AND d.task_type = 'delete'
+                        AND (
+                            d.status IN ('pending', 'in_progress')
+                            OR (d.status = 'failed' AND d.retry_count < GREATEST(d.max_retries, $4))
+                        )
+                  )
+              )
+              -- A push waits for an undelivered delete of another artifact
+              -- that held its path (trashed, or purged so its row is gone), so
+              -- the peer applies them in order: the delete frees the path, and
+              -- the push lands instead of meeting the old copy's 409 (#5699).
+              AND (
+                  st.task_type = 'delete'
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM sync_tasks d
+                      WHERE d.peer_instance_id = st.peer_instance_id
+                        AND d.artifact_id IS DISTINCT FROM st.artifact_id
+                        AND d.task_type = 'delete'
+                        AND d.target_repository_key = ar.key
+                        AND d.target_path = a.path
                         AND (
                             d.status IN ('pending', 'in_progress')
                             OR (d.status = 'failed' AND d.retry_count < GREATEST(d.max_retries, $4))
@@ -817,11 +1104,13 @@ async fn claim_pending_sync_tasks(
             c.peer_instance_id,
             c.artifact_id,
             c.priority,
-            a.storage_key,
-            a.size_bytes AS artifact_size,
-            a.name AS artifact_name,
+            -- #5624: a delete whose artifact row is gone is addressed by the
+            -- repository key and path it carries; nothing else is read.
+            COALESCE(a.storage_key, '') AS storage_key,
+            COALESCE(a.size_bytes, 0) AS artifact_size,
+            COALESCE(a.name, '') AS artifact_name,
             a.version AS artifact_version,
-            a.path AS artifact_path,
+            COALESCE(c.target_path, a.path) AS artifact_path,
             am.format AS artifact_metadata_format,
             -- #4424: a pacman file list lives in pacman_file_lists; the
             -- payload carries it inside the document, where a peer of any
@@ -840,12 +1129,17 @@ async fn claim_pending_sync_tasks(
                 WHEN p.version = a.version THEN p.metadata
                 ELSE NULL
             END AS package_metadata,
-            r.key AS repository_key,
-            r.id AS repository_id,
-            r.storage_backend AS repository_storage_backend,
-            r.storage_path AS repository_storage_path,
-            a.content_type,
-            a.checksum_sha256,
+            COALESCE(c.target_repository_key, r.key) AS repository_key,
+            COALESCE(r.id, c.target_repository_id) AS repository_id,
+            COALESCE(r.storage_backend, '') AS repository_storage_backend,
+            COALESCE(r.storage_path, '') AS repository_storage_path,
+            COALESCE(a.content_type, '') AS content_type,
+            COALESCE(a.checksum_sha256, '') AS checksum_sha256,
+            -- #6527: the source's indexing time, kept by the receiving peer
+            -- (index_time::REPLICATED_INDEXED_AT_SQL).
+            CASE WHEN a.index_pending THEN NULL
+                 ELSE COALESCE(a.indexed_at, a.created_at) END AS artifact_indexed_at,
+            COALESCE(a.index_pending, false) AS artifact_index_pending,
             c.task_type,
             prs.replication_filter,
             c.retry_count,
@@ -854,8 +1148,8 @@ async fn claim_pending_sync_tasks(
             c.claimed_by,
             c.claim_expires_at
         FROM claimed c
-        JOIN artifacts a ON a.id = c.artifact_id
-        JOIN repositories r ON r.id = a.repository_id
+        LEFT JOIN artifacts a ON a.id = c.artifact_id
+        LEFT JOIN repositories r ON r.id = a.repository_id
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         LEFT JOIN pacman_file_lists fl ON fl.artifact_id = a.id
         LEFT JOIN packages p
@@ -1021,36 +1315,11 @@ async fn process_pending_tasks(
 
     // Reset retriable failed tasks for peers that have recovered (backoff expired).
     // This runs once per tick for all recovered peers in a single query.
-    let retried = sqlx::query(
-        r#"
-        UPDATE sync_tasks
-        SET status = 'pending', error_message = NULL, started_at = NULL, completed_at = NULL,
-            claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
-        WHERE status = 'failed'
-          AND retry_count < GREATEST(max_retries, $1)
-          AND EXISTS (
-              SELECT 1
-              FROM artifacts a
-              WHERE a.id = sync_tasks.artifact_id
-                AND (sync_tasks.task_type = 'delete' OR a.is_deleted = false)
-          )
-          AND peer_instance_id = ANY(
-              SELECT id FROM peer_instances
-              WHERE is_local = false
-                AND status IN ('online', 'syncing')
-                AND (backoff_until IS NULL OR backoff_until <= NOW())
-          )
-        "#,
-    )
-    .bind(retry_policy.max_retries)
-    .execute(db)
-    .await
-    .map_err(|e| format!("Failed to reset retriable tasks: {e}"))?;
-
-    if retried.rows_affected() > 0 {
+    let retried = rearm_retriable_failed_tasks(db, retry_policy.max_retries, None).await?;
+    if retried > 0 {
         tracing::info!(
             "Reset {} failed sync task(s) for retry after peer recovery",
-            retried.rows_affected()
+            retried
         );
     }
 
@@ -1088,6 +1357,12 @@ async fn process_pending_tasks(
                 peer.concurrent_transfers_limit.unwrap_or(5)
             );
             continue;
+        }
+
+        // #5921: a draining process claims no new transfers.
+        if crate::services::shutdown_drain::is_draining() {
+            tracing::debug!("draining for shutdown; not claiming sync tasks");
+            break;
         }
 
         // ── Claim pending tasks (RowClaimedQueue) ───────────────────────
@@ -1145,10 +1420,14 @@ async fn process_pending_tasks(
 
             // Attempt scored peer selection: if a better-scoring peer is available
             // for this artifact, use its endpoint instead of the task's default.
+            let scored = match task.artifact_id {
+                Some(artifact_id) => {
+                    resolve_scored_peer(db, local_peer_id, artifact_id, &peer.name).await
+                }
+                None => None,
+            };
             let (peer_endpoint, peer_api_key) =
-                resolve_scored_peer(db, local_peer_id, task.artifact_id, &peer.name)
-                    .await
-                    .unwrap_or_else(|| (peer.endpoint_url.clone(), peer.api_key.clone()));
+                scored.unwrap_or_else(|| (peer.endpoint_url.clone(), peer.api_key.clone()));
 
             let db = db.clone();
             let client = client.clone();
@@ -1180,6 +1459,53 @@ async fn process_pending_tasks(
     Ok(())
 }
 
+/// Flip `failed` tasks that still have attempts left back to `pending` for
+/// every peer that is online or syncing and out of backoff, when their
+/// artifact is live (or, for an orphaned delete, its address is kept).
+/// `only_peer` limits it to one peer (tests on the shared database).
+async fn rearm_retriable_failed_tasks(
+    db: &PgPool,
+    max_retries: i32,
+    only_peer: Option<Uuid>,
+) -> Result<u64, String> {
+    sqlx::query(
+        r#"
+        UPDATE sync_tasks
+        SET status = 'pending', error_message = NULL, started_at = NULL, completed_at = NULL,
+            claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
+        WHERE status = 'failed'
+          AND retry_count < GREATEST(max_retries, $1)
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM artifacts a
+                  WHERE a.id = sync_tasks.artifact_id
+                    AND (sync_tasks.task_type = 'delete' OR a.is_deleted = false)
+              )
+              -- #5624: a delete that outlived its artifact row.
+              OR (
+                  sync_tasks.task_type = 'delete'
+                  AND sync_tasks.artifact_id IS NULL
+                  AND sync_tasks.target_path IS NOT NULL
+              )
+          )
+          AND ($2::UUID IS NULL OR peer_instance_id = $2)
+          AND peer_instance_id = ANY(
+              SELECT id FROM peer_instances
+              WHERE is_local = false
+                AND status IN ('online', 'syncing')
+                AND (backoff_until IS NULL OR backoff_until <= NOW())
+          )
+        "#,
+    )
+    .bind(max_retries)
+    .bind(only_peer)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected())
+    .map_err(|e| format!("Failed to reset retriable tasks: {e}"))
+}
+
 /// Execute a single claimed sync task (push or delete) to a remote peer.
 ///
 /// Takes [`Claimed<TaskRow>`], not a bare row: the caller must have won the
@@ -1194,6 +1520,34 @@ async fn execute_transfer(
     peer_api_key: &str,
     retry_policy: SyncRetryPolicy,
 ) -> Result<(), String> {
+    // #6527: a hosted conda package the source never listed is dated here,
+    // by the same rule an index build uses, before it is pushed, so the peer
+    // keeps the source's time. One still refused waits.
+    let dated;
+    let task: &Claimed<TaskRow> = if task.task_type != "delete" && task.artifact_index_pending {
+        match date_pending_for_push(db, task).await {
+            Some(at) => {
+                dated = Claimed::from_claim_row(
+                    TaskRow {
+                        artifact_indexed_at: Some(at),
+                        artifact_index_pending: false,
+                        ..(**task).clone()
+                    },
+                    task.claim_token(),
+                    task.claimed_by().to_string(),
+                    task.claim_expires_at(),
+                );
+                &dated
+            }
+            None => {
+                defer_pending_push(db, task).await;
+                return Ok(());
+            }
+        }
+    } else {
+        task
+    };
+
     // 1. Increment active_transfers (the claim already marked the task
     //    in_progress and stamped the claim columns).
     sqlx::query(
@@ -1324,6 +1678,19 @@ async fn execute_transfer(
                 .text()
                 .await
                 .unwrap_or_else(|_| unreadable_response_body());
+            if peer_already_holds_pushed_bytes(
+                client,
+                peer_endpoint,
+                peer_api_key,
+                task,
+                status.as_u16(),
+                &body,
+            )
+            .await
+            {
+                handle_transfer_success(db, task, 0).await;
+                return Ok(());
+            }
             let msg = format_peer_response_failure("Remote peer returned", status.as_u16(), &body);
             let scope = failure_scope_for_peer_response(status.as_u16(), &body);
             handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
@@ -1331,10 +1698,74 @@ async fn execute_transfer(
         }
         Err(e) => {
             let msg = format!("HTTP request failed: {e}");
-            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            let scope = failure_scope_for_send_error(&e);
+            handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
             Err(msg)
         }
     }
+}
+
+/// True when a 409 "already exists and is immutable" answer to a push means
+/// the push is already applied: the peer holds the artifact at this path
+/// with exactly the bytes being pushed (#5627).
+///
+/// That is what a re-armed push looks like when a restore cancelled a queued
+/// delete the peer never applied (#5505): the peer still has the artifact,
+/// refuses the overwrite of its immutable version, and the push would end a
+/// permanently failed task for content the peer already serves correctly.
+/// The 409 does not say what the peer stores, so this asks it for the
+/// artifact's metadata (`GET /api/v1/repositories/{key}/artifacts/{path}`,
+/// which every peer version serves) and compares its `checksum_sha256` with
+/// the pushed one. Anything else — another status or body, a lookup that
+/// fails, a different digest, a task with no checksum — is not applied, and
+/// the caller keeps the failure.
+async fn peer_already_holds_pushed_bytes(
+    client: &reqwest::Client,
+    peer_endpoint: &str,
+    peer_api_key: &str,
+    task: &TaskRow,
+    status: u16,
+    body: &str,
+) -> bool {
+    if status != 409
+        || !body
+            .to_ascii_lowercase()
+            .contains("already exists and is immutable")
+        || task.checksum_sha256.trim().is_empty()
+    {
+        return false;
+    }
+    let url = build_transfer_url(peer_endpoint, &task.repository_key, &task.artifact_path);
+    let response = match client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", peer_api_key))
+        .header(REPLICATION_REQUEST_HEADER, REPLICATION_REQUEST_VALUE)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => response,
+        _ => return false,
+    };
+    let held = match response.json::<serde_json::Value>().await {
+        Ok(metadata) => metadata
+            .get("checksum_sha256")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        Err(_) => None,
+    };
+    let applied = held.is_some_and(|held| {
+        held.trim()
+            .eq_ignore_ascii_case(task.checksum_sha256.trim())
+    });
+    if applied {
+        tracing::info!(
+            "Peer already holds artifact '{}' with the pushed sha256; sync task {} is \
+             already applied",
+            task.artifact_path,
+            task.id
+        );
+    }
+    applied
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,7 +1967,10 @@ async fn execute_oci_transfer(
         storage_key: task.storage_key.clone(),
         content_type: task.content_type.clone(),
     };
-    let plan = match build_oci_transfer_plan(db, task.repository_id, &top).await {
+    // A push is only claimed while its artifact row exists, so it always
+    // carries the repository id; only an orphaned delete may lack one.
+    let repository_id = task.repository_id.unwrap_or_default();
+    let plan = match build_oci_transfer_plan(db, repository_id, &top).await {
         Ok(plan) => plan,
         Err(e) => {
             handle_transfer_failure(db, task, &e, retry_policy).await;
@@ -1608,7 +2042,8 @@ async fn execute_oci_transfer(
             }
             Err(e) => {
                 let msg = format!("HTTP request failed: {e}");
-                handle_transfer_failure(db, task, &msg, retry_policy).await;
+                let scope = failure_scope_for_send_error(&e);
+                handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
                 return Err(msg);
             }
         }
@@ -1717,7 +2152,7 @@ async fn execute_chunked_transfer(
     let init_url = build_chunked_upload_session_url(peer_endpoint);
     let init_body = build_chunked_upload_session_body(task, chunk_size);
 
-    let init_response = client
+    let init_response = match client
         .post(&init_url)
         .header("Authorization", format!("Bearer {}", peer_api_key))
         .header(REPLICATION_REQUEST_HEADER, REPLICATION_REQUEST_VALUE)
@@ -1725,7 +2160,17 @@ async fn execute_chunked_transfer(
         .json(&init_body)
         .send()
         .await
-        .map_err(|e| format!("Failed to init chunked upload: {e}"))?;
+    {
+        Ok(response) => response,
+        Err(e) => {
+            // Charged like every other send error (#6134), instead of leaving
+            // the task claimed until its claim lapses.
+            let msg = format!("Failed to init chunked upload: {e}");
+            let scope = failure_scope_for_send_error(&e);
+            handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
+            return Err(msg);
+        }
+    };
 
     if !init_response.status().is_success() {
         let status = init_response.status();
@@ -1833,7 +2278,8 @@ async fn execute_chunked_transfer(
                 let msg = format!("Chunk {} upload failed: {e}", chunk_index);
                 cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id)
                     .await;
-                handle_transfer_failure(db, task, &msg, retry_policy).await;
+                let scope = failure_scope_for_send_error(&e);
+                handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
                 return Err(msg);
             }
         }
@@ -1869,16 +2315,30 @@ async fn execute_chunked_transfer(
                 .text()
                 .await
                 .unwrap_or_else(|_| unreadable_response_body());
+            cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id).await;
+            if peer_already_holds_pushed_bytes(
+                client,
+                peer_endpoint,
+                peer_api_key,
+                task,
+                status.as_u16(),
+                &body,
+            )
+            .await
+            {
+                handle_transfer_success(db, task, 0).await;
+                return Ok(());
+            }
             let msg = format!("Chunked upload session complete returned {status}: {body}");
             let scope = failure_scope_for_peer_response(status.as_u16(), &body);
-            cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id).await;
             handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
             Err(msg)
         }
         Err(e) => {
             let msg = format!("Chunked upload session complete failed: {e}");
             cancel_chunked_upload_session(client, peer_endpoint, peer_api_key, &session_id).await;
-            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            let scope = failure_scope_for_send_error(&e);
+            handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
             Err(msg)
         }
     }
@@ -1926,7 +2386,8 @@ async fn execute_delete(
         }
         Err(e) => {
             let msg = format!("HTTP delete request failed: {e}");
-            handle_transfer_failure(db, task, &msg, retry_policy).await;
+            let scope = failure_scope_for_send_error(&e);
+            handle_transfer_failure_scoped(db, task, &msg, retry_policy, scope).await;
             Err(msg)
         }
     }
@@ -2021,6 +2482,7 @@ async fn handle_transfer_success(db: &PgPool, task: &Claimed<TaskRow>, bytes_tra
         r#"
         UPDATE sync_tasks
         SET status = 'completed', completed_at = NOW(), bytes_transferred = $2,
+            unreachable_since = NULL,
             claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL
         WHERE id = $1
           AND status = 'in_progress'
@@ -2102,7 +2564,7 @@ async fn rearm_if_superseded(db: &PgPool, task: &Claimed<TaskRow>) {
         .await;
     if matches!(rearmed, Ok(true)) {
         tracing::info!(
-            "Artifact {} changed while sync task {} was in flight; queued it again",
+            "Artifact {:?} changed while sync task {} was in flight; queued it again",
             task.artifact_id,
             task.id
         );
@@ -2186,13 +2648,37 @@ pub(crate) enum FailureScope {
     /// retry of the same row cannot change (checksum mismatch, immutable path
     /// already occupied). Fail the task without spending the peer's backoff.
     Item,
+    /// The peer could not be reached at all: no connection was established
+    /// (refused, connect timeout, name resolution), as during a network
+    /// partition (#6134). Charged to the peer like [`FailureScope::Peer`]
+    /// (backoff, failure counters, demotion), but the attempt does not use
+    /// up the task's retry budget: a transfer that never reached the peer
+    /// says nothing about the item, and a write made as the peer dropped
+    /// off the network would otherwise spend all its attempts before the
+    /// peer is marked down and never be delivered once it is back. The task
+    /// waits like any retriable failure: it is re-armed when the peer is
+    /// online again and out of backoff.
+    Unreachable,
+}
+
+/// Classify a transfer request that got no response (#6134): a connection
+/// that was never established is [`FailureScope::Unreachable`]; anything
+/// else (a timeout or a reset after the request was sent, a body error)
+/// stays a [`FailureScope::Peer`] failure and counts as an attempt.
+pub(crate) fn failure_scope_for_send_error(e: &reqwest::Error) -> FailureScope {
+    if e.is_connect() {
+        FailureScope::Unreachable
+    } else {
+        FailureScope::Peer
+    }
 }
 
 /// Classify a non-success peer response (#4921).
 ///
 /// Only a 400 or 409 whose body names a checksum mismatch, an occupied
-/// immutable path or a refused delete of a released artifact, and a 413 or
-/// 507 whose body names a storage-quota refusal, are item rejections. Every
+/// immutable path or a refused delete of a released artifact, and a 403, 413
+/// or 507 whose body names a storage-quota refusal (a receiver answers 403
+/// since 1.12, older ones 413 or 507), are item rejections. Every
 /// other status, including a 409 for a chunk still in progress, stays a peer
 /// failure so it backs off and retries as before.
 ///
@@ -2200,6 +2686,10 @@ pub(crate) enum FailureScope {
 /// the peer key is not an administrator's token (#5455): it then replicates
 /// as an ordinary writer. Counting them against the peer would back off
 /// every other delivery to it.
+///
+/// A `403 DISK_THRESHOLD_EXCEEDED` (#5191) stays a peer failure: the
+/// receiver's volume refuses every write until disk is freed, so the peer is
+/// backed off and the task retried, never failed as an item.
 pub(crate) fn failure_scope_for_peer_response(status: u16, body: &str) -> FailureScope {
     let body = body.to_ascii_lowercase();
     let item = match status {
@@ -2208,7 +2698,11 @@ pub(crate) fn failure_scope_for_peer_response(status: u16, body: &str) -> Failur
                 || body.contains("already exists and is immutable")
                 || body.contains("cannot delete an immutable/released artifact")
         }
-        413 | 507 => body.contains("storage quota exceeded"),
+        403 | 413 | 507 => {
+            body.contains("storage quota exceeded")
+                || body.contains("\"code\":\"quota_exceeded\"")
+                || body.contains("\"code\":\"storage_quota_exceeded\"")
+        }
         _ => false,
     };
     if item {
@@ -2487,42 +2981,49 @@ async fn handle_transfer_failure_scoped(
     retry_policy: SyncRetryPolicy,
     scope: FailureScope,
 ) {
-    let decision = match scope {
-        FailureScope::Peer => evaluate_task_failure(task.retry_count, task.max_retries),
-        FailureScope::Item => RetryDecision::PermanentlyFailed {
-            total_attempts: (task.retry_count + 1).max(task.max_retries),
-        },
-    };
-
     // Mark task as failed with updated retry count (owner only). If the claim
     // was lost, the current owner drives the task's fate; skip the peer
     // backoff/counter updates too so this stale worker cannot double-penalize
     // the peer for one logical attempt.
-    let failed = sqlx::query(
-        r#"
-        UPDATE sync_tasks
-        SET status = 'failed',
-            completed_at = NOW(),
-            error_message = $2,
-            retry_count = $3,
-            claimed_by = NULL,
-            claim_token = NULL,
-            claim_expires_at = NULL
-        WHERE id = $1
-          AND status = 'in_progress'
-          AND claim_token = $4
-        "#,
-    )
-    .bind(task.id)
-    .bind(error_message)
-    .bind(decision.new_retry_count())
-    .bind(task.claim_token())
-    .execute(db)
-    .await;
+    let (decision, failed) = if scope == FailureScope::Unreachable {
+        mark_unreachable_failure(db, task, error_message).await
+    } else {
+        let decision = match scope {
+            FailureScope::Item => RetryDecision::PermanentlyFailed {
+                total_attempts: (task.retry_count + 1).max(task.max_retries),
+            },
+            _ => evaluate_task_failure(task.retry_count, task.max_retries),
+        };
+        // An answered attempt ends a run of unreachable ones (#6134).
+        let failed = sqlx::query(
+            r#"
+            UPDATE sync_tasks
+            SET status = 'failed',
+                completed_at = NOW(),
+                error_message = $2,
+                retry_count = $3,
+                unreachable_since = NULL,
+                claimed_by = NULL,
+                claim_token = NULL,
+                claim_expires_at = NULL
+            WHERE id = $1
+              AND status = 'in_progress'
+              AND claim_token = $4
+            "#,
+        )
+        .bind(task.id)
+        .bind(error_message)
+        .bind(decision.new_retry_count())
+        .bind(task.claim_token())
+        .execute(db)
+        .await
+        .map(|r| r.rows_affected() == 1);
+        (decision, failed)
+    };
 
     match failed {
-        Ok(result) if result.rows_affected() == 1 => {}
-        Ok(_) => {
+        Ok(true) => {}
+        Ok(false) => {
             tracing::warn!(
                 "Sync task {} failed here but its claim was lost (expired and recovered); \
                  skipping task/peer failure bookkeeping",
@@ -2561,7 +3062,23 @@ async fn handle_transfer_failure_scoped(
         return;
     }
 
-    let log_msg = format_retry_log(task.id, &decision, error_message);
+    let log_msg = if scope == FailureScope::Unreachable && decision.is_retriable() {
+        format!(
+            "Sync task {} could not reach the peer (attempt not counted, {}/{} used), \
+             will retry after peer recovery: {}",
+            task.id, task.retry_count, task.max_retries, error_message
+        )
+    } else if scope == FailureScope::Unreachable {
+        format!(
+            "Sync task {} permanently failed: the peer has been unreachable for more than \
+             {} s (SYNC_TASK_UNREACHABLE_MAX_SECS): {}",
+            task.id,
+            sync_task_unreachable_max_secs(),
+            error_message
+        )
+    } else {
+        format_retry_log(task.id, &decision, error_message)
+    };
     if decision.is_retriable() {
         tracing::info!("{}", log_msg);
     } else {
@@ -2596,7 +3113,112 @@ async fn handle_transfer_failure_scoped(
     .execute(db)
     .await;
 
+    // Without probes a demoted peer waits for its own heartbeat to come back
+    if env_bool("PEER_HEARTBEAT_ENABLED", true) {
+        if let Err(e) =
+            demote_failing_peer(db, task.peer_instance_id, peer_degraded_failure_threshold()).await
+        {
+            tracing::warn!("Failed to demote peer {}: {e}", task.peer_instance_id);
+        }
+    }
+
     rearm_if_superseded(db, task).await;
+}
+
+/// Default of `SYNC_TASK_UNREACHABLE_MAX_SECS`: how long a task may keep
+/// failing to reach its peer before it is failed for good (#6134).
+pub(crate) const DEFAULT_SYNC_TASK_UNREACHABLE_MAX_SECS: u64 = 86_400;
+
+/// `SYNC_TASK_UNREACHABLE_MAX_SECS` (at least 60): a task whose transfers
+/// have not reached the peer for this long, counted from the first such
+/// failure in an unbroken run of them, is failed for good on the next one.
+pub(crate) fn sync_task_unreachable_max_secs() -> u64 {
+    env_u64_min(
+        "SYNC_TASK_UNREACHABLE_MAX_SECS",
+        DEFAULT_SYNC_TASK_UNREACHABLE_MAX_SECS,
+        60,
+    )
+}
+
+/// Record a [`FailureScope::Unreachable`] failure (#6134). The attempt does
+/// not use up the task's retry budget, but the run of unreachable failures
+/// is bounded: `unreachable_since` stamps the first, and a failure after
+/// [`sync_task_unreachable_max_secs`] makes the task permanently failed
+/// (visible as `failed` with an error naming the limit), so a peer that
+/// stays online but never accepts a connection from here (a one-way
+/// firewall, a TLS certificate this side refuses, a dead scored endpoint)
+/// does not keep a task retrying forever. One statement, claim-guarded like
+/// the other failure write; `Ok(false)` when the claim was lost.
+async fn mark_unreachable_failure(
+    db: &PgPool,
+    task: &Claimed<TaskRow>,
+    error_message: &str,
+) -> (RetryDecision, Result<bool, sqlx::Error>) {
+    let limit = sync_task_unreachable_max_secs();
+    let row: Result<Option<(bool, i32)>, sqlx::Error> = sqlx::query_as(
+        r#"
+        UPDATE sync_tasks st
+        SET status = 'failed',
+            completed_at = NOW(),
+            error_message = CASE WHEN o.expired
+                THEN 'peer unreachable for more than ' || $3::BIGINT || ' s: ' || $2
+                ELSE $2 END,
+            retry_count = CASE WHEN o.expired
+                THEN GREATEST(st.retry_count + 1, st.max_retries)
+                ELSE st.retry_count END,
+            unreachable_since = COALESCE(st.unreachable_since, NOW()),
+            claimed_by = NULL,
+            claim_token = NULL,
+            claim_expires_at = NULL
+        FROM (
+            SELECT id,
+                   (unreachable_since IS NOT NULL
+                    AND unreachable_since <= NOW() - make_interval(secs => $3::BIGINT::FLOAT8))
+                       AS expired
+            FROM sync_tasks
+            WHERE id = $1
+        ) o
+        WHERE st.id = o.id
+          AND st.status = 'in_progress'
+          AND st.claim_token = $4
+        RETURNING o.expired, st.retry_count
+        "#,
+    )
+    .bind(task.id)
+    .bind(error_message)
+    .bind(limit as i64)
+    .bind(task.claim_token())
+    .fetch_optional(db)
+    .await;
+    match row {
+        Ok(Some((true, total_attempts))) => {
+            metrics::counter!("ak_sync_task_unreachable_failures_total", "outcome" => "exhausted")
+                .increment(1);
+            (
+                RetryDecision::PermanentlyFailed { total_attempts },
+                Ok(true),
+            )
+        }
+        Ok(Some((false, attempt))) => {
+            metrics::counter!("ak_sync_task_unreachable_failures_total", "outcome" => "retrying")
+                .increment(1);
+            (
+                RetryDecision::WillRetry {
+                    attempt,
+                    max_retries: task.max_retries,
+                },
+                Ok(true),
+            )
+        }
+        Ok(None) => (
+            RetryDecision::PermanentlyFailed { total_attempts: 0 },
+            Ok(false),
+        ),
+        Err(e) => (
+            RetryDecision::PermanentlyFailed { total_attempts: 0 },
+            Err(e),
+        ),
+    }
 }
 
 /// Build the full URL for uploading an artifact to a remote peer.
@@ -2686,6 +3308,10 @@ fn build_chunked_upload_session_body(task: &TaskRow, chunk_size: i32) -> serde_j
         "checksum_sha256": task.checksum_sha256,
         "chunk_size": chunk_size,
         "content_type": task.content_type,
+        // #6527: optional; a receiver that does not know it ignores it.
+        "indexed_at": task
+            .artifact_indexed_at
+            .map(crate::services::index_time::format_replicated),
     })
 }
 
@@ -2697,7 +3323,7 @@ fn build_chunked_upload_session_body(task: &TaskRow, chunk_size: i32) -> serde_j
 /// re-verifies against the streamed bytes. A missing artifact version is sent as
 /// an empty string, matching the direct-upload contract.
 fn replication_put_headers(task: &TaskRow, peer_api_key: &str) -> Vec<(&'static str, String)> {
-    vec![
+    let mut headers = vec![
         ("Authorization", format!("Bearer {}", peer_api_key)),
         (
             REPLICATION_REQUEST_HEADER,
@@ -2711,7 +3337,15 @@ fn replication_put_headers(task: &TaskRow, peer_api_key: &str) -> Vec<(&'static 
         ),
         ("X-Artifact-Path", task.artifact_path.clone()),
         (CHECKSUM_SHA256_HEADER, task.checksum_sha256.clone()),
-    ]
+    ];
+    // #6527: optional, so a receiver of any version accepts the PUT.
+    if let Some(at) = task.artifact_indexed_at {
+        headers.push((
+            crate::services::index_time::INDEXED_AT_HEADER,
+            crate::services::index_time::format_replicated(at),
+        ));
+    }
+    headers
 }
 
 /// Extract the resumable upload session id from a peer's init response body.
@@ -3143,7 +3777,7 @@ mod tests {
         TaskRow {
             id: Uuid::new_v4(),
             peer_instance_id: Uuid::new_v4(),
-            artifact_id: Uuid::new_v4(),
+            artifact_id: Some(Uuid::new_v4()),
             priority: 0,
             storage_key: "object-key".to_string(),
             artifact_size: 26,
@@ -3156,11 +3790,13 @@ mod tests {
             package_description: None,
             package_metadata: None,
             repository_key: "repo".to_string(),
-            repository_id: Uuid::new_v4(),
+            repository_id: Some(Uuid::new_v4()),
             repository_storage_backend: storage_backend.to_string(),
             repository_storage_path: String::new(),
             content_type: "application/octet-stream".to_string(),
             checksum_sha256: "source-sha256".to_string(),
+            artifact_indexed_at: None,
+            artifact_index_pending: false,
             task_type: "push".to_string(),
             replication_filter: None,
             retry_count: 0,
@@ -4461,6 +5097,29 @@ mod tests {
         assert_eq!(stale_peer_threshold_minutes(), STALE_PEER_THRESHOLD_MINUTES);
     }
 
+    /// #5652: the admin setting drives the detector unless the env pins it.
+    #[test]
+    fn test_resolve_stale_threshold_env_then_setting_then_default_5652() {
+        let stored = serde_json::json!(12);
+        assert_eq!(resolve_stale_threshold(Some(2), Some(&stored)), 2);
+        assert_eq!(resolve_stale_threshold(None, Some(&stored)), 12);
+        assert_eq!(
+            resolve_stale_threshold(None, None),
+            STALE_PEER_THRESHOLD_MINUTES
+        );
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-3),
+            serde_json::json!("x"),
+        ] {
+            assert_eq!(
+                resolve_stale_threshold(None, Some(&bad)),
+                STALE_PEER_THRESHOLD_MINUTES,
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn test_stale_peer_threshold_rejects_non_positive() {
         let _g = ENV_GUARD.lock().unwrap();
@@ -5095,6 +5754,233 @@ mod tests {
         std::env::remove_var("SYNC_PEER_CONNECT_TIMEOUT_SECS");
     }
 
+    #[test]
+    fn test_peer_degraded_failure_threshold_env_6030() {
+        std::env::remove_var("PEER_DEGRADED_FAILURE_THRESHOLD");
+        assert_eq!(
+            peer_degraded_failure_threshold(),
+            PEER_DEGRADED_FAILURE_THRESHOLD
+        );
+        std::env::set_var("PEER_DEGRADED_FAILURE_THRESHOLD", "5");
+        assert_eq!(peer_degraded_failure_threshold(), 5);
+        std::env::set_var("PEER_DEGRADED_FAILURE_THRESHOLD", "0");
+        assert_eq!(peer_degraded_failure_threshold(), 1);
+        std::env::remove_var("PEER_DEGRADED_FAILURE_THRESHOLD");
+    }
+
+    async fn demotion_peer(status: &str) -> Option<(sqlx::PgPool, Uuid)> {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let pool = tdh::try_pool().await?;
+        let peer_id = tdh::register_test_peer(&pool, "demote-6030", "t").await;
+        sqlx::query(
+            "UPDATE peer_instances SET status = $2::instance_status, \
+             last_heartbeat_at = NOW() WHERE id = $1",
+        )
+        .bind(peer_id)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .expect("set status");
+        Some((pool, peer_id))
+    }
+
+    async fn peer_state(pool: &sqlx::PgPool, peer_id: Uuid) -> (String, i32) {
+        sqlx::query_as(
+            "SELECT status::TEXT, consecutive_failures FROM peer_instances WHERE id = $1",
+        )
+        .bind(peer_id)
+        .fetch_one(pool)
+        .await
+        .expect("peer")
+    }
+
+    async fn drop_peer(pool: &sqlx::PgPool, peer_id: Uuid) {
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(pool)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stale_syncing_peer_goes_offline_6030() {
+        let Some((pool, peer_id)) = demotion_peer("syncing").await else {
+            return;
+        };
+        sqlx::query(
+            "UPDATE peer_instances SET last_heartbeat_at = NOW() - INTERVAL '10 minutes' \
+             WHERE id = $1",
+        )
+        .bind(peer_id)
+        .execute(&pool)
+        .await
+        .expect("age heartbeat");
+
+        run_stale_peer_detection(&pool, 5).await;
+        let (status, _) = peer_state(&pool, peer_id).await;
+        drop_peer(&pool, peer_id).await;
+
+        assert_eq!(status, "offline");
+    }
+
+    #[tokio::test]
+    async fn failed_probes_demote_a_syncing_peer_until_one_succeeds_6030() {
+        let Some((pool, peer_id)) = demotion_peer("syncing").await else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for _ in 0..PEER_DEGRADED_FAILURE_THRESHOLD {
+            mark_peer_probe_failed(&pool, peer_id)
+                .await
+                .expect("probe failed");
+            seen.push(peer_state(&pool, peer_id).await.0);
+        }
+        mark_peer_online(&pool, peer_id).await.expect("probe ok");
+        let after = peer_state(&pool, peer_id).await;
+        drop_peer(&pool, peer_id).await;
+
+        assert_eq!(seen, ["syncing", "syncing", "degraded"]);
+        assert_eq!(after, ("online".to_string(), 0));
+    }
+
+    #[tokio::test]
+    async fn demotion_only_needs_the_threshold_on_online_or_syncing_6030() {
+        let Some((pool, peer_id)) = demotion_peer("online").await else {
+            return;
+        };
+        let set = |status: &'static str, failures: i32| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE peer_instances SET status = $2::instance_status, \
+                     consecutive_failures = $3 WHERE id = $1",
+                )
+                .bind(peer_id)
+                .bind(status)
+                .bind(failures)
+                .execute(&pool)
+                .await
+                .expect("seed peer");
+            }
+        };
+        let mut got = Vec::new();
+        for (status, failures) in [
+            ("online", 3),
+            ("syncing", 4),
+            ("syncing", 2),
+            ("degraded", 9),
+            ("offline", 9),
+        ] {
+            set(status, failures).await;
+            let demoted = demote_failing_peer(&pool, peer_id, 3)
+                .await
+                .expect("demote");
+            got.push((demoted, peer_state(&pool, peer_id).await.0));
+        }
+        drop_peer(&pool, peer_id).await;
+
+        let want: Vec<(bool, String)> = [
+            (true, "degraded"),
+            (true, "degraded"),
+            (false, "syncing"),
+            (false, "degraded"),
+            (false, "offline"),
+        ]
+        .into_iter()
+        .map(|(d, s)| (d, s.to_string()))
+        .collect();
+        assert_eq!(got, want);
+    }
+
+    /// A probe on another replica resets the peer to online with 0 failures
+    /// while this replica is demoting it on the count it saw a moment ago.
+    /// The reset holds the row lock until it commits, so the demotion runs
+    /// against the reset row and must leave the recovered peer online. A
+    /// demotion that read `(online, 3)` first and then matched only on
+    /// `status = 'online'` wrote `degraded` over it.
+    #[tokio::test]
+    async fn demotion_skips_a_peer_reset_meanwhile_6030() {
+        let Some((pool, peer_id)) = demotion_peer("online").await else {
+            return;
+        };
+        sqlx::query("UPDATE peer_instances SET consecutive_failures = 3 WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await
+            .expect("seed failures");
+
+        let mut reset = pool.begin().await.expect("begin");
+        sqlx::query(
+            "UPDATE peer_instances SET status = 'online', consecutive_failures = 0 \
+             WHERE id = $1",
+        )
+        .bind(peer_id)
+        .execute(&mut *reset)
+        .await
+        .expect("reset");
+        let reset_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *reset)
+            .await
+            .expect("reset backend pid");
+
+        let demotion = tokio::spawn({
+            let pool = pool.clone();
+            async move { demote_failing_peer(&pool, peer_id, 3).await }
+        });
+        // Let the demotion reach the locked row before the reset commits.
+        // Only a session blocked by THIS reset counts, so a parallel test's
+        // peer update cannot stand in for it (#6252).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let blocked = loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(reset_pid)
+            .fetch_one(&pool)
+            .await
+            .expect("pg_stat_activity");
+            if waiting > 0 {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // #6252: without this the test passed after 5 s without exercising
+        // the race when the demotion never waited on the reset's row lock.
+        let finished_early = demotion.is_finished();
+        reset.commit().await.expect("commit reset");
+        assert!(
+            blocked && !finished_early,
+            "the demotion must wait on the reset's row lock (blocked={blocked}, \
+             finished before the commit={finished_early})"
+        );
+
+        let demoted = demotion.await.expect("join").expect("demote");
+        let after = peer_state(&pool, peer_id).await;
+        drop_peer(&pool, peer_id).await;
+
+        assert!(!demoted, "a peer reset to 0 failures must not be demoted");
+        assert_eq!(after, ("online".to_string(), 0));
+    }
+
+    #[tokio::test]
+    async fn failed_probes_leave_an_offline_peer_offline_6030() {
+        let Some((pool, peer_id)) = demotion_peer("offline").await else {
+            return;
+        };
+        for _ in 0..PEER_DEGRADED_FAILURE_THRESHOLD {
+            mark_peer_probe_failed(&pool, peer_id)
+                .await
+                .expect("probe failed");
+        }
+        let (status, _) = peer_state(&pool, peer_id).await;
+        drop_peer(&pool, peer_id).await;
+
+        assert_eq!(status, "offline");
+    }
+
     // -----------------------------------------------------------------------
     // Cluster-wide task claims (Tier-2: no-op without DATABASE_URL)
     // -----------------------------------------------------------------------
@@ -5268,7 +6154,7 @@ mod tests {
         let metadata_of = |id: Uuid| {
             claimed
                 .iter()
-                .find(|t| t.artifact_id == id)
+                .find(|t| t.artifact_id == Some(id))
                 .and_then(|t| t.artifact_metadata.clone())
                 .unwrap()
         };
@@ -5342,7 +6228,7 @@ mod tests {
             .await
             .expect("re-upload");
         crate::services::peer_instance_service::PeerInstanceService::new(f.pool.clone())
-            .queue_sync_task(f.peer_id, task.artifact_id, 0)
+            .queue_sync_task(f.peer_id, task.artifact_id.expect("push artifact"), 0)
             .await
             .expect("enqueue re-upload");
 
@@ -5467,7 +6353,7 @@ mod tests {
             ),
             FailureScope::Item
         );
-        for status in [413, 507] {
+        for status in [403, 413, 507] {
             assert_eq!(
                 failure_scope_for_peer_response(
                     status,
@@ -5482,6 +6368,25 @@ mod tests {
                 "{status}: a full disk is the peer's problem"
             );
         }
+        // An instance at its storage quota refuses with its own code.
+        assert_eq!(
+            failure_scope_for_peer_response(
+                403,
+                r#"{"code":"STORAGE_QUOTA_EXCEEDED","message":"Storage quota reached: 1.0 GiB of 1.0 GiB used.","scope":"instance"}"#
+            ),
+            FailureScope::Item
+        );
+        // #5191: a receiver whose storage volume is at its disk block
+        // threshold refuses every write until disk is freed. That is the
+        // peer's condition, not this item's, and it clears on its own: back
+        // the peer off and keep the task for a retry, never fail the item.
+        assert_eq!(
+            failure_scope_for_peer_response(
+                403,
+                r#"{"code":"DISK_THRESHOLD_EXCEEDED","message":"server storage nearly full: free disk or add storage (the storage volume is 98.4% full, 98.4 GiB of 100.0 GiB; writes are refused from 98%). Downloads are not affected.","limit_bytes":105226698752,"used_bytes":105656795136,"threshold_percent":98,"used_percent":98.4}"#
+            ),
+            FailureScope::Peer
+        );
         // A chunk still in progress is a transient 409.
         assert_eq!(
             failure_scope_for_peer_response(409, "Chunk 0 is already being uploaded"),
@@ -5627,6 +6532,512 @@ mod tests {
         (body["checksum_sha256"].as_str().unwrap().to_string(), sent)
     }
 
+    const IMMUTABLE_409: &str =
+        r#"{"code":"CONFLICT","message":"Artifact version already exists and is immutable"}"#;
+
+    /// Store fresh bytes as the fixture's single artifact and return its
+    /// `(path, repository key, sha256)`. `chunked` adds a metadata document,
+    /// which sends the push through the upload-session path.
+    async fn store_fixture_artifact_5627(
+        f: &ClaimFixture,
+        chunked: bool,
+    ) -> (String, String, String) {
+        use sha2::{Digest, Sha256};
+        let bytes = format!("restored bytes {}", Uuid::new_v4()).into_bytes();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let (artifact_id, storage_key): (Uuid, String) = sqlx::query_as(
+            "SELECT a.id, a.storage_key FROM sync_tasks st \
+             JOIN artifacts a ON a.id = st.artifact_id WHERE st.id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("fixture artifact");
+        let storage_path: String =
+            sqlx::query_scalar("SELECT storage_path FROM repositories WHERE id = $1")
+                .bind(f.repo_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("repo storage");
+        let fs = crate::storage::filesystem::FilesystemStorage::new(&storage_path);
+        crate::storage::StorageBackend::put(&fs, &storage_key, Bytes::from(bytes.clone()))
+            .await
+            .expect("store bytes");
+        sqlx::query("UPDATE artifacts SET size_bytes = $2, checksum_sha256 = $3 WHERE id = $1")
+            .bind(artifact_id)
+            .bind(bytes.len() as i64)
+            .bind(&sha)
+            .execute(&f.pool)
+            .await
+            .expect("artifact row");
+        if chunked {
+            sqlx::query(
+                "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+                 VALUES ($1, 'generic', $2)",
+            )
+            .bind(artifact_id)
+            .bind(serde_json::json!({ "note": "5627" }))
+            .execute(&f.pool)
+            .await
+            .expect("metadata");
+        }
+        let (path, _, key) = task_address(f, f.task_ids[0]).await;
+        (path, key, sha)
+    }
+
+    /// The peer's artifact metadata route answers `checksum_sha256 = held`.
+    async fn mount_peer_metadata_5627(
+        server: &wiremock::MockServer,
+        key: &str,
+        path: &str,
+        held: &str,
+    ) {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(url_path(format!(
+                "/api/v1/repositories/{key}/artifacts/{path}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "path": path,
+                "checksum_sha256": held,
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// `(status, retry_count, error_message, peer consecutive_failures,
+    /// peer transfer_failures_total)` after the transfer.
+    async fn push_outcome_5627(f: &ClaimFixture) -> (String, i32, Option<String>, i32, i64) {
+        let (status, retries, error): (String, i32, Option<String>) = sqlx::query_as(
+            "SELECT status::TEXT, retry_count, error_message FROM sync_tasks WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .fetch_one(&f.pool)
+        .await
+        .expect("task");
+        let (consecutive, failures): (i32, i64) = sqlx::query_as(
+            "SELECT consecutive_failures, transfer_failures_total::BIGINT \
+             FROM peer_instances WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("peer");
+        (status, retries, error, consecutive, failures)
+    }
+
+    /// A peer whose single-request PUT of the artifact answers the 409
+    /// immutable refusal, and whose metadata route reports `held`.
+    async fn immutable_put_peer_5627(key: &str, path: &str, held: &str) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(url_path(format!(
+                "/api/v1/repositories/{key}/artifacts/{path}"
+            )))
+            .respond_with(ResponseTemplate::new(409).set_body_string(IMMUTABLE_409))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_peer_metadata_5627(&server, key, path, held).await;
+        server
+    }
+
+    /// #5627: a restore re-arms the push to a peer that never applied the
+    /// delete, so the peer still holds the same bytes and refuses the
+    /// overwrite with 409 immutable. That push is already applied: the task
+    /// completes on the first attempt, with no failure charged to the task or
+    /// the peer.
+    #[tokio::test]
+    async fn push_refused_as_immutable_for_identical_bytes_is_applied_5627() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let (path, key, sha) = store_fixture_artifact_5627(&f, false).await;
+        let server = immutable_put_peer_5627(&key, &path, &sha.to_ascii_uppercase()).await;
+
+        let result = run_claimed_transfer(&f, &server).await;
+        let outcome = push_outcome_5627(&f).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            outcome,
+            ("completed".to_string(), 0, None, 0, 0),
+            "an identical-bytes 409 is an applied push, not a failed task"
+        );
+        server.verify().await;
+    }
+
+    /// An `http://` address on loopback that refuses connections: a port
+    /// bound and released.
+    fn refusing_endpoint_6134() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    /// #6134: a send that never connected is `Unreachable`; one that
+    /// connected and then timed out waiting for the answer is a `Peer`
+    /// failure that counts as an attempt.
+    #[tokio::test]
+    async fn send_error_scope_separates_unreachable_from_timeouts_6134() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let refused = client
+            .get(refusing_endpoint_6134())
+            .send()
+            .await
+            .expect_err("nothing listens");
+        assert_eq!(
+            failure_scope_for_send_error(&refused),
+            FailureScope::Unreachable,
+            "{refused:?}"
+        );
+        // Accepts the connection, never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = silent.accept().await {
+                held.push(sock);
+            }
+        });
+        let timed_out = client.get(&url).send().await.expect_err("no answer");
+        hold.abort();
+        assert!(timed_out.is_timeout(), "{timed_out:?}");
+        assert_eq!(failure_scope_for_send_error(&timed_out), FailureScope::Peer);
+    }
+
+    /// Mark the fixture peer as the worker would see it while its heartbeat
+    /// still looks fresh: online, out of backoff.
+    async fn peer_looks_up_6134(f: &ClaimFixture) {
+        sqlx::query(
+            "UPDATE peer_instances SET status = 'online', last_heartbeat_at = NOW(), \
+             backoff_until = NULL WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .execute(&f.pool)
+        .await
+        .expect("peer up");
+    }
+
+    /// One worker round for the fixture peer: re-arm its retriable failed
+    /// tasks, claim, and run the claimed push against `endpoint`. `None` when
+    /// nothing was claimable.
+    async fn worker_round_6134(
+        f: &ClaimFixture,
+        endpoint: &str,
+        policy: SyncRetryPolicy,
+    ) -> Option<Result<(), String>> {
+        rearm_retriable_failed_tasks(&f.pool, policy.max_retries, Some(f.peer_id))
+            .await
+            .expect("rearm");
+        let claimed = claim_all(f, 5, 5, "worker-6134", 60.0).await;
+        let task = claimed.first()?;
+        let registry = Arc::new(StorageRegistry::new(
+            HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        Some(
+            execute_transfer(
+                &f.pool,
+                &reqwest::Client::new(),
+                registry,
+                task,
+                endpoint,
+                "peer-key",
+                policy,
+            )
+            .await,
+        )
+    }
+
+    /// #6134: a push written as its peer drops off the network is retried
+    /// while the peer still looks online (its heartbeat is not stale yet).
+    /// Every attempt fails to connect. Those attempts must not use up the
+    /// task's 3 retries, or the push is terminal before the peer is marked
+    /// down and is never delivered after the partition heals. The worker is
+    /// driven round by round (re-arm, claim, transfer) so the window is
+    /// deterministic: four attempts inside it, then the heal.
+    #[tokio::test]
+    async fn push_during_a_partition_is_delivered_after_the_heal_6134() {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let (path, key, _sha) = store_fixture_artifact_5627(&f, false).await;
+        let policy = SyncRetryPolicy {
+            max_retries: 3,
+            backoff_base_secs: 1,
+            backoff_max_secs: 1,
+        };
+        let partitioned = refusing_endpoint_6134();
+        let mut attempts = 0;
+        for _ in 0..4 {
+            peer_looks_up_6134(&f).await;
+            match worker_round_6134(&f, &partitioned, policy).await {
+                Some(result) => {
+                    assert!(result.is_err(), "{result:?}");
+                    attempts += 1;
+                }
+                None => break,
+            }
+        }
+        let during = push_outcome_5627(&f).await;
+        let since_during = unreachable_since_6134(&f).await;
+
+        // The heal: the peer accepts the push again.
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(url_path(format!(
+                "/api/v1/repositories/{key}/artifacts/{path}"
+            )))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        peer_looks_up_6134(&f).await;
+        let healed = worker_round_6134(&f, &server.uri(), policy).await;
+        let after = push_outcome_5627(&f).await;
+        let since_after = unreachable_since_6134(&f).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(since_during.is_some(), "the unreachable run is stamped");
+        assert!(
+            since_after.is_none(),
+            "a delivery clears the unreachable run"
+        );
+
+        assert_eq!(
+            attempts, 4,
+            "the push stopped being retried during the partition: {during:?}"
+        );
+        assert_eq!(during.0, "failed", "{during:?}");
+        assert_eq!(
+            during.1, 0,
+            "attempts that never reached the peer used up the task's retries: {during:?}"
+        );
+        assert!(
+            during
+                .2
+                .as_deref()
+                .is_some_and(|e| e.contains("HTTP request failed")),
+            "{during:?}"
+        );
+        assert_eq!(
+            (during.3, during.4),
+            (4, 4),
+            "each attempt is still charged to the peer: {during:?}"
+        );
+        assert!(
+            matches!(healed, Some(Ok(()))),
+            "the push was not delivered after the heal: {healed:?}, {after:?}"
+        );
+        assert_eq!(after.0, "completed", "{after:?}");
+        server.verify().await;
+    }
+
+    async fn unreachable_since_6134(f: &ClaimFixture) -> Option<chrono::DateTime<Utc>> {
+        sqlx::query_scalar("SELECT unreachable_since FROM sync_tasks WHERE id = $1")
+            .bind(f.task_ids[0])
+            .fetch_one(&f.pool)
+            .await
+            .expect("task")
+    }
+
+    /// #6134 review: unreachable attempts are bounded. Once the run of them
+    /// is older than `SYNC_TASK_UNREACHABLE_MAX_SECS` (default 24 h), the
+    /// next one fails the task for good, with an error naming the limit, and
+    /// it is not claimed again. An answered failure ends the run.
+    #[tokio::test]
+    async fn unreachable_run_past_the_limit_fails_the_task_6134() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, false).await;
+        let policy = SyncRetryPolicy {
+            max_retries: 3,
+            backoff_base_secs: 1,
+            backoff_max_secs: 1,
+        };
+        let partitioned = refusing_endpoint_6134();
+
+        // An answered failure clears a run in progress.
+        peer_looks_up_6134(&f).await;
+        let first = worker_round_6134(&f, &partitioned, policy).await;
+        let stamped = unreachable_since_6134(&f).await;
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        peer_looks_up_6134(&f).await;
+        let answered = worker_round_6134(&f, &server.uri(), policy).await;
+        let cleared = unreachable_since_6134(&f).await;
+
+        // A run that began two days ago: the next unreachable attempt is
+        // terminal.
+        peer_looks_up_6134(&f).await;
+        let _ = worker_round_6134(&f, &partitioned, policy).await;
+        sqlx::query(
+            "UPDATE sync_tasks SET unreachable_since = NOW() - INTERVAL '2 days' WHERE id = $1",
+        )
+        .bind(f.task_ids[0])
+        .execute(&f.pool)
+        .await
+        .expect("age the run");
+        peer_looks_up_6134(&f).await;
+        let last = worker_round_6134(&f, &partitioned, policy).await;
+        let outcome = push_outcome_5627(&f).await;
+        peer_looks_up_6134(&f).await;
+        let again = worker_round_6134(&f, &partitioned, policy).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(matches!(first, Some(Err(_))), "{first:?}");
+        assert!(stamped.is_some());
+        assert!(matches!(answered, Some(Err(_))), "{answered:?}");
+        assert!(
+            cleared.is_none(),
+            "an answered failure ends the unreachable run"
+        );
+        assert!(matches!(last, Some(Err(_))), "{last:?}");
+        assert_eq!(outcome.0, "failed", "{outcome:?}");
+        assert_eq!(
+            outcome.1, 3,
+            "terminal: the retry budget is spent: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .2
+                .as_deref()
+                .is_some_and(|e| e.starts_with("peer unreachable for more than 86400 s: ")),
+            "{outcome:?}"
+        );
+        assert!(
+            again.is_none(),
+            "a task past the limit is not retried: {again:?}"
+        );
+    }
+
+    /// #6134 control: a peer that answers (here 503) still spends one of the
+    /// task's attempts per failure, so a push it keeps refusing is terminal
+    /// after 3, as before.
+    #[tokio::test]
+    async fn peer_that_answers_5xx_still_uses_up_the_retries_6134() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let _ = store_fixture_artifact_5627(&f, false).await;
+        let policy = SyncRetryPolicy {
+            max_retries: 3,
+            backoff_base_secs: 1,
+            backoff_max_secs: 1,
+        };
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+            .mount(&server)
+            .await;
+        let mut attempts = 0;
+        for _ in 0..4 {
+            peer_looks_up_6134(&f).await;
+            match worker_round_6134(&f, &server.uri(), policy).await {
+                Some(_) => attempts += 1,
+                None => break,
+            }
+        }
+        let outcome = push_outcome_5627(&f).await;
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(attempts, 3, "{outcome:?}");
+        assert_eq!(
+            (outcome.0.as_str(), outcome.1),
+            ("failed", 3),
+            "{outcome:?}"
+        );
+    }
+
+    /// #5627 control: a 409 immutable for DIFFERENT bytes is still a failed
+    /// push (an item rejection, #4921), and so is one the peer's metadata
+    /// cannot confirm.
+    #[tokio::test]
+    async fn push_refused_as_immutable_for_other_bytes_still_fails_5627() {
+        for held in [Some("0".repeat(64)), None] {
+            let Some(f) = setup_claim_fixture(1).await else {
+                return;
+            };
+            let (path, key, _sha) = store_fixture_artifact_5627(&f, false).await;
+            let server = match &held {
+                Some(held) => immutable_put_peer_5627(&key, &path, held).await,
+                // No metadata route: the lookup 404s.
+                None => {
+                    use wiremock::matchers::method;
+                    use wiremock::{Mock, ResponseTemplate};
+                    let server = wiremock::MockServer::start().await;
+                    Mock::given(method("PUT"))
+                        .respond_with(ResponseTemplate::new(409).set_body_string(IMMUTABLE_409))
+                        .mount(&server)
+                        .await;
+                    server
+                }
+            };
+
+            let result = run_claimed_transfer(&f, &server).await;
+            let (status, _, error, consecutive, failures) = push_outcome_5627(&f).await;
+            teardown_claim_fixture(&f).await;
+
+            assert!(result.is_err(), "{held:?}: {result:?}");
+            assert_eq!(status, "failed", "{held:?}");
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains("immutable")),
+                "{held:?}: {error:?}"
+            );
+            assert_eq!(
+                (consecutive, failures),
+                (0, 1),
+                "{held:?}: an item rejection"
+            );
+        }
+    }
+
+    /// #5627 on the upload-session path: the session complete answers the
+    /// 409 immutable refusal for bytes the peer already holds.
+    #[tokio::test]
+    async fn chunked_push_refused_as_immutable_for_identical_bytes_is_applied_5627() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let (path, key, sha) = store_fixture_artifact_5627(&f, true).await;
+        let server = mock_upload_peer(409, IMMUTABLE_409).await;
+        mount_peer_metadata_5627(&server, &key, &path, &sha).await;
+
+        let result = run_claimed_transfer(&f, &server).await;
+        let outcome = push_outcome_5627(&f).await;
+        let sessions = server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .count();
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sessions, 1, "the push took the upload-session path once");
+        assert_eq!(outcome, ("completed".to_string(), 0, None, 0, 0));
+    }
+
     /// #4921: a protobuf commit row written before the fix still pushes. The
     /// worker sends the sha256 of the stored bundle (what the peer verifies),
     /// not the commit digest held in the row, and repairs the row.
@@ -5740,6 +7151,31 @@ mod tests {
         assert_eq!(metadata["revision"], 1);
     }
 
+    #[tokio::test]
+    async fn failed_transfers_demote_the_peer_6030() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        make_protobuf_commit_row(&f, false).await;
+        sqlx::query(
+            "UPDATE peer_instances SET status = 'syncing', consecutive_failures = $2 \
+             WHERE id = $1",
+        )
+        .bind(f.peer_id)
+        .bind(PEER_DEGRADED_FAILURE_THRESHOLD - 1)
+        .execute(&f.pool)
+        .await
+        .expect("seed failures");
+        let flaky = mock_upload_peer(503, "unavailable").await;
+
+        let result = run_claimed_transfer(&f, &flaky).await;
+        let (status, _) = peer_state(&f.pool, f.peer_id).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(result.is_err());
+        assert_eq!(status, "degraded");
+    }
+
     /// #4921: a permanent rejection of one artifact (409 checksum mismatch)
     /// fails that task for good but must not back off the whole peer; a
     /// transient 5xx still does.
@@ -5805,6 +7241,423 @@ mod tests {
         );
         assert!(transient.is_err());
         assert!(transient_backoff, "a 503 still backs the peer off");
+    }
+
+    /// `(artifact path, repository id, repository key)` of the fixture's task.
+    async fn task_address(f: &ClaimFixture, task_id: Uuid) -> (String, Uuid, String) {
+        sqlx::query_as(
+            "SELECT a.path, r.id, r.key FROM sync_tasks st \
+             JOIN artifacts a ON a.id = st.artifact_id \
+             JOIN repositories r ON r.id = a.repository_id WHERE st.id = $1",
+        )
+        .bind(task_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("task address")
+    }
+
+    /// #5624: a delete task outlives its artifact row (purge, `?permanent`,
+    /// repository delete): the row's removal nulls `artifact_id` instead of
+    /// cascading, and the worker still claims the task and sends the delete
+    /// to the peer by the repository key and path the task carries.
+    #[tokio::test]
+    async fn delete_of_a_removed_artifact_reaches_the_peer_by_path_5624() {
+        use wiremock::matchers::{method, path as url_path};
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let task_id = f.task_ids[0];
+        let (path, repo_id, repo_key) = task_address(&f, task_id).await;
+        sqlx::query(
+            "UPDATE sync_tasks SET task_type = 'delete', target_repository_id = $2, \
+                 target_repository_key = $3, target_path = $4 \
+             WHERE id = $1",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .bind(&repo_key)
+        .bind(&path)
+        .execute(&f.pool)
+        .await
+        .expect("address the delete");
+        sqlx::query(
+            "DELETE FROM artifacts WHERE id = (SELECT artifact_id FROM sync_tasks WHERE id = $1)",
+        )
+        .bind(task_id)
+        .execute(&f.pool)
+        .await
+        .expect("hard-delete the artifact");
+        let survived: Option<Option<Uuid>> =
+            sqlx::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&f.pool)
+                .await
+                .expect("read task");
+
+        let server = wiremock::MockServer::start().await;
+        let expected = format!("/api/v1/repositories/{repo_key}/artifacts/{path}");
+        Mock::given(method("DELETE"))
+            .and(url_path(expected.as_str()))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = run_claimed_transfer(&f, &server).await;
+        // `None` once finished: the sweep (run concurrently by another test)
+        // removes a completed delete whose artifact row is gone.
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
+                .bind(task_id)
+                .fetch_optional(&f.pool)
+                .await
+                .expect("task");
+        teardown_claim_fixture(&f).await;
+
+        assert_eq!(
+            survived,
+            Some(None),
+            "removing the artifact must keep its delete task, with artifact_id NULL"
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            matches!(status.as_deref(), Some("completed") | None),
+            "the delete must finish: {status:?}"
+        );
+        server.verify().await;
+    }
+
+    /// #5624/#5699: after a purge, a re-upload to the same path is pushed
+    /// only once the removed artifact's delete has been delivered. The delete
+    /// is never superseded by the push: the peer still holds the removed
+    /// bytes at that path and refuses the push with `409` (immutable) until
+    /// they are gone. The delete is matched by repository KEY and path: here
+    /// it names a different repository id, as it does when the repository was
+    /// deleted and re-created under the same key.
+    #[tokio::test]
+    async fn push_after_a_purge_waits_for_the_old_delete_5624() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let push_id = f.task_ids[0];
+        let (path, _repo_id, repo_key) = task_address(&f, push_id).await;
+        let recreated_from = Uuid::new_v4();
+        // In flight under a live claim of another worker, so crash recovery
+        // (`recover_expired_sync_task_claims`, run by other tests) leaves it.
+        let delete_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
+                 started_at, claimed_by, claim_token, claim_expires_at, \
+                 target_repository_id, target_repository_key, target_path) \
+             VALUES ($1, NULL, 'delete', 'in_progress', NOW(), 'worker-other', \
+                     gen_random_uuid(), NOW() + INTERVAL '10 minutes', $2, $3, $4) \
+             RETURNING id",
+        )
+        .bind(f.peer_id)
+        .bind(recreated_from)
+        .bind(&repo_key)
+        .bind(&path)
+        .fetch_one(&f.pool)
+        .await
+        .expect("insert removed artifact's delete");
+
+        let while_in_flight = claim_all(&f, 5, 5, "worker-a", 60.0).await;
+        sqlx::query(
+            "UPDATE sync_tasks SET status = 'pending', started_at = NULL, claimed_by = NULL, \
+                 claim_token = NULL, claim_expires_at = NULL WHERE id = $1",
+        )
+        .bind(delete_id)
+        .execute(&f.pool)
+        .await
+        .expect("delete back to pending");
+        let while_pending = claim_all(&f, 5, 5, "worker-a", 60.0).await;
+        sqlx::query(
+            "UPDATE sync_tasks SET status = 'completed', completed_at = NOW(), \
+                 claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL WHERE id = $1",
+        )
+        .bind(delete_id)
+        .execute(&f.pool)
+        .await
+        .expect("delete delivered");
+        let after = claim_all(&f, 5, 5, "worker-a", 60.0).await;
+        teardown_claim_fixture(&f).await;
+
+        assert!(
+            while_in_flight.is_empty(),
+            "a push must not race an in-flight delete of the same key and path"
+        );
+        assert_eq!(
+            while_pending.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [delete_id],
+            "#5699: a pending delete at the same key and path goes out first; \
+             the push must neither cancel it nor run beside it"
+        );
+        assert_eq!(after.iter().map(|t| t.id).collect::<Vec<_>>(), [push_id]);
+    }
+
+    /// #5624/#5699: a delete of a removed artifact runs for every peer it was
+    /// queued for, whether or not the re-uploaded artifact at its path is
+    /// pushed there. The peer the re-upload goes to gets the delete first
+    /// (its push waits); a peer whose subscription is disabled, or whose sync
+    /// policy excludes the new artifact, gets no push and loses the removed
+    /// bytes.
+    #[tokio::test]
+    async fn delete_of_a_removed_artifact_runs_for_every_peer_5624() {
+        use crate::services::peer_instance_service::{PeerInstanceService, PublishedArtifact};
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let (path, repo_id, repo_key) = task_address(&f, f.task_ids[0]).await;
+        let artifact_id: Uuid =
+            sqlx::query_scalar("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+                .bind(f.task_ids[0])
+                .fetch_one(&f.pool)
+                .await
+                .expect("artifact");
+        sqlx::query("DELETE FROM sync_tasks WHERE id = $1")
+            .bind(f.task_ids[0])
+            .execute(&f.pool)
+            .await
+            .expect("drop the fixture push");
+        let tag = Uuid::new_v4().simple().to_string();
+        let policy_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO sync_policies \
+                 (name, repo_selector, peer_selector, artifact_filter, precedence) \
+             VALUES ($1, $2, '{}'::jsonb, $3, 0) RETURNING id",
+        )
+        .bind(format!("purge-reupload-exclude-{tag}"))
+        .bind(serde_json::json!({ "match_repos": [repo_id] }))
+        .bind(serde_json::json!({ "exclude_paths": [path.clone()] }))
+        .fetch_one(&f.pool)
+        .await
+        .expect("policy");
+        let mut peers = Vec::new();
+        for (label, enabled, policy) in [
+            ("pushed", true, None),
+            ("disabled", false, None),
+            ("excluded", true, Some(policy_id)),
+        ] {
+            let peer = if label == "pushed" {
+                f.peer_id
+            } else {
+                crate::api::handlers::test_db_helpers::register_test_peer(&f.pool, label, &tag)
+                    .await
+            };
+            sqlx::query(
+                "INSERT INTO peer_repo_subscriptions \
+                     (peer_instance_id, repository_id, sync_enabled, replication_mode, policy_id) \
+                 VALUES ($1, $2, $3, 'push', $4)",
+            )
+            .bind(peer)
+            .bind(repo_id)
+            .bind(enabled)
+            .bind(policy)
+            .execute(&f.pool)
+            .await
+            .expect("subscribe");
+            let delete_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
+                     target_repository_id, target_repository_key, target_path) \
+                 VALUES ($1, NULL, 'delete', 'pending', $2, $3, $4) RETURNING id",
+            )
+            .bind(peer)
+            .bind(repo_id)
+            .bind(&repo_key)
+            .bind(&path)
+            .fetch_one(&f.pool)
+            .await
+            .expect("removed artifact's delete");
+            peers.push((label, peer, delete_id));
+        }
+        // The re-upload's push fan-out, as upload does it.
+        let queued = PeerInstanceService::new(f.pool.clone())
+            .queue_push_sync_tasks(&PublishedArtifact {
+                id: artifact_id,
+                repository_id: repo_id,
+                path: &path,
+                size_bytes: 3,
+                created_at: Utc::now(),
+            })
+            .await;
+
+        let mut outcomes = Vec::new();
+        for (label, peer, delete_id) in &peers {
+            let claimed = claim_pending_sync_tasks(&f.pool, *peer, 5, 5, 3, "worker-a", 60.0)
+                .await
+                .expect("claim");
+            let status: String =
+                sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
+                    .bind(delete_id)
+                    .fetch_one(&f.pool)
+                    .await
+                    .expect("delete status");
+            let kinds: Vec<String> = claimed.iter().map(|t| t.task_type.clone()).collect();
+            outcomes.push((*label, status, kinds));
+        }
+        for (label, peer, _) in &peers {
+            if *label != "pushed" {
+                let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+                    .bind(peer)
+                    .execute(&f.pool)
+                    .await;
+            }
+        }
+        teardown_claim_fixture(&f).await;
+        let _ = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
+            .bind(policy_id)
+            .execute(&f.pool)
+            .await;
+
+        assert_eq!(queued, 1, "only the enabled, unfiltered peer gets the push");
+        assert_eq!(
+            outcomes,
+            vec![
+                (
+                    "pushed",
+                    "in_progress".to_string(),
+                    vec!["delete".to_string()]
+                ),
+                (
+                    "disabled",
+                    "in_progress".to_string(),
+                    vec!["delete".to_string()]
+                ),
+                (
+                    "excluded",
+                    "in_progress".to_string(),
+                    vec!["delete".to_string()]
+                ),
+            ],
+            "the delete runs everywhere; the pushed peer's push waits for it"
+        );
+    }
+
+    /// #6561: a push of a package rejected before it was ever listed is never
+    /// claimed, so the sweep cancels it; a push of a held (not rejected) row,
+    /// and of a rejected row that was listed before, is left alone.
+    #[tokio::test]
+    async fn pushes_of_rejected_unlisted_rows_are_cancelled_6561() {
+        let Some(f) = setup_claim_fixture(3).await else {
+            return;
+        };
+        let artifact_of = |task: Uuid| {
+            sqlx::query_scalar::<_, Uuid>("SELECT artifact_id FROM sync_tasks WHERE id = $1")
+                .bind(task)
+                .fetch_one(&f.pool)
+        };
+        let (rejected, held, listed) = (
+            artifact_of(f.task_ids[0]).await.unwrap(),
+            artifact_of(f.task_ids[1]).await.unwrap(),
+            artifact_of(f.task_ids[2]).await.unwrap(),
+        );
+        // A failed push of the rejected row keeps its transfer error.
+        let failed: Uuid = sqlx::query_scalar(
+            "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, priority, task_type, \
+                                     error_message) \
+             VALUES ($1, $2, 'failed', 0, 'replicate', 'peer answered 500') RETURNING id",
+        )
+        .bind(f.peer_id)
+        .bind(rejected)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        for (id, status, pending) in [
+            (rejected, "rejected", true),
+            (held, "quarantined", true),
+            (listed, "rejected", false),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
+                        index_pending = $3 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(pending)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        while cancel_rejected_unlisted_pushes(&f.pool)
+            .await
+            .expect("sweep")
+            > 0
+        {}
+        let mut statuses = Vec::new();
+        for task in &f.task_ids {
+            let status: String =
+                sqlx::query_scalar("SELECT status::text FROM sync_tasks WHERE id = $1")
+                    .bind(task)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            statuses.push(status);
+        }
+        let failed_row: (String, Option<String>) =
+            sqlx::query_as("SELECT status::text, error_message FROM sync_tasks WHERE id = $1")
+                .bind(failed)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        teardown_claim_fixture(&f).await;
+        assert_eq!(statuses, ["cancelled", "pending", "pending"]);
+        assert_eq!(
+            failed_row,
+            (
+                "cancelled".to_string(),
+                Some("peer answered 500".to_string())
+            )
+        );
+    }
+
+    /// #5624: with `ON DELETE SET NULL` the rows the cascade used to remove
+    /// stay behind; the sweep removes the ones with nothing to deliver and
+    /// keeps a delete still on its way to the peer.
+    #[tokio::test]
+    async fn sweep_removes_finished_tasks_of_removed_artifacts_5624() {
+        let Some(f) = setup_claim_fixture(1).await else {
+            return;
+        };
+        let insert = |task_type: &'static str, status: &'static str, addressed: bool| {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO sync_tasks (peer_instance_id, artifact_id, task_type, status, \
+                     target_repository_key, target_path) \
+                 VALUES ($1, NULL, $2, $3::text::sync_status, \
+                         CASE WHEN $4 THEN 'repo' END, CASE WHEN $4 THEN 'gone.bin' END) \
+                 RETURNING id",
+            )
+            .bind(f.peer_id)
+            .bind(task_type)
+            .bind(status)
+            .bind(addressed)
+            .fetch_one(&f.pool)
+        };
+        let push = insert("push", "completed", false).await.unwrap();
+        let done = insert("delete", "completed", true).await.unwrap();
+        let unaddressed = insert("delete", "pending", false).await.unwrap();
+        let pending = insert("delete", "pending", true).await.unwrap();
+        let failed = insert("delete", "failed", true).await.unwrap();
+
+        // Other tests' rows may be swept too; loop until this fixture's are.
+        while sweep_orphaned_sync_tasks(&f.pool).await.expect("sweep") > 0 {}
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM sync_tasks WHERE peer_instance_id = $1 AND artifact_id IS NULL \
+             ORDER BY id",
+        )
+        .bind(f.peer_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("left");
+        let live_push_kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sync_tasks WHERE id = $1)")
+                .bind(f.task_ids[0])
+                .fetch_one(&f.pool)
+                .await
+                .expect("live push");
+        teardown_claim_fixture(&f).await;
+
+        let mut kept = vec![pending, failed];
+        kept.sort();
+        assert_eq!(left, kept, "swept {push}, {done} and {unaddressed}");
+        assert!(live_push_kept, "a task of a live artifact is never swept");
     }
 
     /// #5455: a receiver that refuses a mirrored delete of a released
@@ -5887,6 +7740,8 @@ mod tests {
     /// owner's token can no longer finalize the row afterwards.
     #[tokio::test]
     async fn expired_sync_task_claims_recover_and_fence_stale_owner() {
+        let _serial =
+            crate::api::handlers::test_db_helpers::sync_claim_recovery_serial_lock().await;
         let Some(f) = setup_claim_fixture(1).await else {
             return;
         };
@@ -5895,10 +7750,13 @@ mod tests {
         let stale = claim_all(&f, 5, 5, "worker-dead", -1.0).await;
         assert_eq!(stale.len(), 1);
 
-        let recovered = recover_expired_sync_task_claims(&f.pool)
+        // The recovery is instance-wide: its count includes expired claims
+        // other tests leave on the shared database, and a concurrent test's
+        // recovery may take this row first. Assert on this task's row only
+        // (#5818).
+        recover_expired_sync_task_claims(&f.pool)
             .await
             .expect("recovery query ok");
-        assert_eq!(recovered, 1, "expired claim must be recovered");
 
         let (status, token): (String, Option<Uuid>) =
             sqlx::query_as("SELECT status::TEXT, claim_token FROM sync_tasks WHERE id = $1")
@@ -5934,10 +7792,16 @@ mod tests {
     /// They must not occupy peer capacity forever after the claim columns land.
     #[tokio::test]
     async fn legacy_in_progress_sync_task_without_claim_metadata_recovers() {
+        let _serial =
+            crate::api::handlers::test_db_helpers::sync_claim_recovery_serial_lock().await;
         let Some(f) = setup_claim_fixture(1).await else {
             return;
         };
 
+        // The row and its peer's counter change together, as a transfer's
+        // claim changes them: a sweep between two separate statements would
+        // reset the row before the counter it compensates was set (#5671).
+        let mut seed = f.pool.begin().await.expect("begin seed");
         sqlx::query(
             r#"
             UPDATE sync_tasks
@@ -5950,19 +7814,21 @@ mod tests {
             "#,
         )
         .bind(f.task_ids[0])
-        .execute(&f.pool)
+        .execute(&mut *seed)
         .await
         .expect("seed legacy in_progress task");
         sqlx::query("UPDATE peer_instances SET active_transfers = 1 WHERE id = $1")
             .bind(f.peer_id)
-            .execute(&f.pool)
+            .execute(&mut *seed)
             .await
             .expect("seed active transfer counter");
+        seed.commit().await.expect("commit seed");
 
-        let recovered = recover_expired_sync_task_claims(&f.pool)
+        // Instance-wide, like the test above: the row and its peer's counter
+        // are what this test owns, not the returned count (#5818).
+        recover_expired_sync_task_claims(&f.pool)
             .await
             .expect("recovery query ok");
-        assert_eq!(recovered, 1, "legacy in_progress task must recover");
 
         let (status, token, claim_expires_at, active_transfers): (
             String,
@@ -6038,7 +7904,7 @@ mod tests {
             .await
             .expect("seed active transfer counter");
 
-        svc.evaluate_for_artifact(task.artifact_id)
+        svc.evaluate_for_artifact(task.artifact_id.expect("push artifact"))
             .await
             .expect("re-evaluate artifact policy");
 
@@ -6374,5 +8240,196 @@ mod tests {
             .filter(|t| should_run_mirror_schedule(*t))
             .collect();
         assert_eq!(fired, vec![1, 6, 12]);
+    }
+
+    /// A push peer modelled on the receive side's immutability: a `PUT` onto
+    /// a path that holds a live artifact is refused with the `409` a real
+    /// peer answers; a `DELETE` frees the path. Holds the sha256 the peer
+    /// serves at its one path.
+    #[derive(Clone, Default)]
+    struct ImmutablePeer {
+        served: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl wiremock::Respond for ImmutablePeer {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            use sha2::Digest;
+            let mut served = self.served.lock().expect("peer state");
+            match request.method.as_str() {
+                "PUT" if served.is_some() => wiremock::ResponseTemplate::new(409).set_body_string(
+                    r#"{"code":"CONFLICT","message":"Artifact version already exists and is immutable"}"#,
+                ),
+                "PUT" => {
+                    *served = Some(hex::encode(sha2::Sha256::digest(&request.body)));
+                    wiremock::ResponseTemplate::new(201)
+                }
+                "DELETE" => match served.take() {
+                    Some(_) => wiremock::ResponseTemplate::new(200),
+                    None => wiremock::ResponseTemplate::new(404),
+                },
+                _ => wiremock::ResponseTemplate::new(405),
+            }
+        }
+    }
+
+    /// One worker tick for one peer, as `process_pending_tasks` runs it: claim
+    /// what is claimable and run those transfers concurrently. Returns the
+    /// task types it ran.
+    async fn run_peer_tick(
+        pool: &PgPool,
+        registry: Arc<StorageRegistry>,
+        peer_id: Uuid,
+        endpoint: &str,
+    ) -> Vec<String> {
+        let claimed = claim_pending_sync_tasks(pool, peer_id, 5, 5, 3, "worker-5699", 60.0)
+            .await
+            .expect("claim");
+        let client = reqwest::Client::new();
+        let runs = claimed.iter().map(|task| {
+            execute_transfer(
+                pool,
+                &client,
+                registry.clone(),
+                task,
+                endpoint,
+                "peer-key",
+                fast_retry_policy(),
+            )
+        });
+        let _ = futures::future::join_all(runs).await;
+        claimed.iter().map(|t| t.task_type.clone()).collect()
+    }
+
+    /// #5699 regression, the recut-verify R1 sequence end to end: X1 at path
+    /// P is replicated, deleted and purged (its peer delete is queued,
+    /// addressed by path); a different X2 is uploaded at P, deleted and
+    /// restored before the worker ticks. The restore cancelled the purged
+    /// X1's delete as well as X2's own, then X2's push met the peer's live
+    /// X1 and failed with `409` immutable: the hub served X2 while the peer
+    /// served the purged X1 for good. Now the X1 delete survives the
+    /// restore, the next tick sends it, and the tick after that pushes X2.
+    #[tokio::test]
+    async fn restore_after_purge_leaves_the_peer_with_the_restored_bytes_5699() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::artifact_service::ArtifactService;
+        use crate::services::peer_instance_service::{PeerInstanceService, PublishedArtifact};
+        use crate::services::trash_service::TrashService;
+        use sha2::Digest;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let peer = ImmutablePeer::default();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(peer.clone())
+            .mount(&server)
+            .await;
+        let tag = Uuid::new_v4().simple().to_string();
+        let peer_id = tdh::register_test_peer(&fx.pool, "purge-restore-5699", &tag).await;
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions \
+                 (peer_instance_id, repository_id, sync_enabled, replication_mode) \
+             VALUES ($1, $2, true, 'push')",
+        )
+        .bind(peer_id)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("subscribe");
+        let repo = fx.repo_info("local", None);
+        let storage = fx
+            .state
+            .storage_for_repo(&repo.storage_location())
+            .expect("storage");
+        let artifacts = ArtifactService::new(fx.pool.clone(), storage);
+        let trash = TrashService::new(fx.pool.clone(), fx.state.storage_registry.clone(), 30);
+        let registry = fx.state.storage_registry.clone();
+        let path = format!("files/{tag}/P");
+        let upload = |key: &'static str, bytes: &'static [u8]| {
+            let (fx, repo, path) = (&fx, &repo, &path);
+            async move {
+                let id = tdh::seed_artifact_with_checksum(
+                    &fx.state,
+                    &fx.pool,
+                    repo,
+                    &format!("{path}-{key}"),
+                    path,
+                    "P",
+                    "1.0.0",
+                    "application/octet-stream",
+                    Bytes::from_static(bytes),
+                    fx.user_id,
+                    &hex::encode(sha2::Sha256::digest(bytes)),
+                )
+                .await;
+                let queued = PeerInstanceService::new(fx.pool.clone())
+                    .queue_push_sync_tasks(&PublishedArtifact {
+                        id,
+                        repository_id: fx.repo_id,
+                        path,
+                        size_bytes: bytes.len() as i64,
+                        created_at: Utc::now(),
+                    })
+                    .await;
+                (id, queued)
+            }
+        };
+
+        // 1. X1 is replicated.
+        let (x1, x1_queued) = upload("x1", b"purged secret bytes").await;
+        let first_tick = run_peer_tick(&fx.pool, registry.clone(), peer_id, &server.uri()).await;
+        let replicated = peer.served.lock().unwrap().clone();
+        // 2-5 inside one worker tick: delete + purge X1, upload X2, delete +
+        // restore X2.
+        artifacts.delete(x1).await.expect("delete X1");
+        let purged = trash.purge(x1).await;
+        let (x2, _) = upload("x2", b"the restored artifact").await;
+        artifacts.delete(x2).await.expect("delete X2");
+        let restored = trash.restore(x2).await;
+        let mut ticks = Vec::new();
+        for _ in 0..4 {
+            ticks.push(run_peer_tick(&fx.pool, registry.clone(), peer_id, &server.uri()).await);
+        }
+        let served = peer.served.lock().unwrap().clone();
+        let push_state: (String, Option<String>) = sqlx::query_as(
+            "SELECT status::TEXT, error_message FROM sync_tasks \
+             WHERE peer_instance_id = $1 AND artifact_id = $2 AND task_type = 'push'",
+        )
+        .bind(peer_id)
+        .bind(x2)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("X2 push");
+        let _ = sqlx::query("DELETE FROM sync_tasks WHERE peer_instance_id = $1")
+            .bind(peer_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        let sha = |bytes: &[u8]| Some(hex::encode(sha2::Sha256::digest(bytes)));
+        assert_eq!((x1_queued, first_tick), (1, vec!["push".to_string()]));
+        assert_eq!(
+            replicated,
+            sha(b"purged secret bytes"),
+            "X1 reached the peer"
+        );
+        assert!(purged.is_ok(), "{purged:?}");
+        assert!(restored.is_ok(), "{restored:?}");
+        assert_eq!(
+            served,
+            sha(b"the restored artifact"),
+            "#5699: after the purge the peer must serve the restored X2, never the \
+             purged X1 (ticks: {ticks:?}, X2 push: {push_state:?})"
+        );
+        assert_eq!(
+            ticks[..2],
+            [vec!["delete".to_string()], vec!["push".to_string()]],
+            "the purged X1's delete goes out first, then X2's push"
+        );
+        assert_eq!(push_state.0, "completed");
     }
 }

@@ -224,29 +224,45 @@ macro_rules! stronger_hold_column_sql {
 ///
 /// One statement with the upsert, so the carry commits or rolls back with it.
 /// The upsert must read `carried` before it writes (`WHERE (SELECT COUNT(*)
-/// FROM carried) >= 0`): that runs the carry first, so `moved` locks the row
-/// (`FOR UPDATE`, which also makes a hold committed concurrently part of what
-/// is carried) before the upsert rewrites it. Left to run after the upsert,
-/// `moved` would skip the row the same statement had already modified.
+/// FROM carried) >= 0`): that runs the carry first, so `locked` locks the row
+/// before the upsert rewrites it. Left to run after the upsert, it would skip
+/// the row the same statement had already modified.
+///
+/// `locked` selects the row by its key alone and `moved` filters on the hold
+/// afterwards (#5618). Under READ COMMITTED a `FOR UPDATE` that waits for a
+/// concurrent writer re-checks its `WHERE` and returns the row's newest
+/// version, but only for a row that matched in the statement's snapshot. With
+/// the hold test in the locking `WHERE`, a row an administrator was holding
+/// in a transaction still open when this statement started did not match, was
+/// never locked or re-read, and the upsert (which does see the committed hold
+/// once it gets the lock) cleared it: the hold was lost on every alias.
+/// Locking by key first makes the carry decide from the row the upsert then
+/// rewrites.
 /// Binds, shared with the upsert: `$1` repository, `$2` the upserted path,
 /// `$6` the new sha256 hex, `$11` the image name.
 macro_rules! carry_moved_hold_cte {
     () => {
         concat!(
-            "WITH moved AS ( \
+            "WITH locked AS ( \
+                 SELECT a.size_bytes, a.checksum_sha256, a.content_type, a.storage_key, \
+                        a.uploaded_by, a.quarantine_status, a.quarantine_until, \
+                        a.quarantine_reason, a.quarantine_source, a.is_deleted \
+                 FROM artifacts a \
+                 WHERE a.repository_id = $1 AND a.path = $2 \
+                 FOR UPDATE \
+             ), moved AS ( \
                  SELECT a.size_bytes, a.checksum_sha256, a.content_type, a.storage_key, \
                         a.uploaded_by, a.quarantine_status, a.quarantine_until, \
                         a.quarantine_reason, \
                         CASE WHEN a.quarantine_source = 'scan_policy' THEN 'admin' \
                              ELSE a.quarantine_source END AS quarantine_source, \
                         'sha256:' || a.checksum_sha256 AS digest \
-                 FROM artifacts a \
-                 WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false \
+                 FROM locked a \
+                 WHERE a.is_deleted = false \
                    AND a.checksum_sha256 <> $6::bpchar \
                    AND (a.quarantine_status = 'rejected' \
                         OR (a.quarantine_status = 'quarantined' \
                             AND (a.quarantine_until IS NULL OR a.quarantine_until > NOW()))) \
-                 FOR UPDATE \
              ), carried AS ( \
                  INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key, uploaded_by, \
@@ -361,6 +377,157 @@ pub(crate) async fn alias_rows(
     Ok(rows.into_iter().map(alias_row).collect())
 }
 
+// ---------------------------------------------------------------------------
+// Holds bind to the bytes they were decided on (#5646)
+// ---------------------------------------------------------------------------
+//
+// A tag-path row is rewritten in place when the tag moves, so an
+// administrator's or a scanner's hold that names the row by id, decided while
+// the row named D1, would land on D2 if the move committed first: D1 stays
+// servable and the new image is held instead. Every such hold therefore
+// compares the row's checksum with the one it was decided on, and when the
+// tag has moved it is applied to a row of the old digest instead (the same
+// target a tag move carries a hold to, #5457).
+
+/// Where a hold decided on the bytes `seen` lands, now that the row it named
+/// may have moved (#5646).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HoldTarget {
+    /// The row still holds `seen` (or is not a live manifest row): hold it.
+    Same,
+    /// The tag moved to `moved_to`; `artifact_id` is a live row of the old
+    /// digest `held_digest`.
+    Moved {
+        artifact_id: Uuid,
+        held_digest: String,
+        moved_to: String,
+    },
+    /// The tag moved to `moved_to` and the old digest has no row to hold (it
+    /// was deleted by digest, or the registry no longer records it).
+    Gone {
+        held_digest: String,
+        moved_to: String,
+    },
+}
+
+/// The sha256 hex of `artifact_id` when it is a live OCI manifest row: the
+/// checksum a hold on it binds to. `None` for any other row.
+pub(crate) async fn manifest_checksum(
+    db: impl sqlx::PgExecutor<'_>,
+    artifact_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT TRIM(a.checksum_sha256) FROM artifacts a \
+         WHERE a.id = $1 AND a.is_deleted = false AND ",
+        crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!()
+    ))
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// The image name of a tag- or digest-path manifest row
+/// (`v2/<name>/manifests/<ref>`), or `None` for another layout.
+fn manifest_row_image(path: &str) -> Option<&str> {
+    path.strip_prefix("v2/")?
+        .rsplit_once("/manifests/")
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+}
+
+/// Where a hold decided on the bytes `seen` (sha256 hex) for the row
+/// `artifact_id` must land (#5646). When the row is a live manifest row that
+/// now names other bytes, the hold goes to a live row of `seen` in the same
+/// repository: its digest-path row under the same image name when there is
+/// one, else any live alias. When the old digest has no live row, its
+/// digest-path row is created from the registry's record of the manifest, as
+/// a tag move creates it for a held tag; a digest deleted by digest (its
+/// soft-deleted digest row remains) or no longer recorded is [`HoldTarget::Gone`].
+pub(crate) async fn hold_target(
+    db: &PgPool,
+    artifact_id: Uuid,
+    seen: &str,
+) -> Result<HoldTarget, sqlx::Error> {
+    hold_target_with(db, artifact_id, seen, true).await
+}
+
+/// [`hold_target`], creating the old digest's row only when `create`. A
+/// release (#5766) passes `false`: a digest with no live row carries no hold
+/// to release, and creating one would leave a new row behind a refused
+/// request.
+pub(crate) async fn hold_target_with(
+    db: &PgPool,
+    artifact_id: Uuid,
+    seen: &str,
+    create: bool,
+) -> Result<HoldTarget, sqlx::Error> {
+    let current: Option<(Uuid, String, String)> = sqlx::query_as(concat!(
+        "SELECT a.repository_id, a.path, TRIM(a.checksum_sha256) FROM artifacts a \
+         WHERE a.id = $1 AND a.is_deleted = false AND ",
+        crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!()
+    ))
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((repo_id, path, checksum)) = current else {
+        return Ok(HoldTarget::Same);
+    };
+    if checksum.eq_ignore_ascii_case(seen) {
+        return Ok(HoldTarget::Same);
+    }
+    let held_digest = format!("sha256:{seen}");
+    let moved_to = format!("sha256:{checksum}");
+    let image = manifest_row_image(&path);
+    let digest_path = image.map(|name| format!("v2/{name}/manifests/{held_digest}"));
+    let alias: Option<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT a.id FROM artifacts a \
+         WHERE a.repository_id = $1 AND a.checksum_sha256 = $2::bpchar \
+           AND a.is_deleted = false AND ",
+        crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+        " ORDER BY (a.path = $3) DESC, a.path LIMIT 1"
+    ))
+    .bind(repo_id)
+    .bind(seen)
+    .bind(digest_path.as_deref())
+    .fetch_optional(db)
+    .await?;
+    let created = match (alias, image, digest_path.as_deref()) {
+        (Some(id), _, _) => Some(id),
+        (None, Some(name), Some(digest_path)) if create => {
+            sqlx::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                                        checksum_sha256, content_type, storage_key) \
+                 SELECT $1, $2, $3, om.digest, om.size_bytes, $4, om.content_type, $5 \
+                 FROM oci_manifests om WHERE om.repository_id = $1 AND om.digest = $6 \
+                 ON CONFLICT (repository_id, path) DO NOTHING \
+                 RETURNING id",
+            )
+            .bind(repo_id)
+            .bind(digest_path)
+            .bind(format!("{name}:{held_digest}"))
+            .bind(seen)
+            .bind(crate::api::handlers::oci_v2::manifest_storage_key(
+                &held_digest,
+            ))
+            .bind(&held_digest)
+            .fetch_optional(db)
+            .await?
+        }
+        _ => None,
+    };
+    Ok(match created {
+        Some(artifact_id) => HoldTarget::Moved {
+            artifact_id,
+            held_digest,
+            moved_to,
+        },
+        None => HoldTarget::Gone {
+            held_digest,
+            moved_to,
+        },
+    })
+}
+
 /// Whether `path` has the shape of an OCI manifest row (the same shape
 /// [`alias_rows`] selects), so a path-addressed download gates the digest.
 pub(crate) fn is_manifest_path(path: &str) -> bool {
@@ -465,6 +632,40 @@ pub(crate) async fn live_manifest_row_remains_in_tx(
         .bind(deleted_path)
         .fetch_one(conn)
         .await
+}
+
+/// Advisory-lock class of the per-(repository, digest) manifest lock
+/// ([`lock_digests_in_tx`]), in the two-int key space (`cluster_lock`).
+pub(crate) const MANIFEST_DIGEST_LOCK_CLASS: i32 = 0x6581;
+
+/// Take the per-(repository, digest) manifest lock on every digest in
+/// `digests` for the rest of the caller's transaction (#6581), in sorted
+/// order so two holders of overlapping sets cannot deadlock. A push takes it
+/// on its manifest (and an index's children) before its first index write,
+/// and a delete or a lifecycle unwind before it reads whether anything still
+/// holds the manifest. Unlike the `oci_manifests` row lock
+/// ([`lock_in_tx`]), it also serializes when the row does not exist yet: a
+/// re-push's uncommitted tag, edges and record are then either all visible
+/// to the unwind's check (it waited for the commit) or all written after the
+/// unwind committed. Must be taken before any other index row lock.
+pub(crate) async fn lock_digests_in_tx(
+    conn: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    digests: &[String],
+) -> Result<(), sqlx::Error> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, hashtext($2::text || ':' || s.d)) \
+         FROM (SELECT DISTINCT d FROM UNNEST($3::text[]) AS t(d) ORDER BY d OFFSET 0) s",
+    )
+    .bind(MANIFEST_DIGEST_LOCK_CLASS)
+    .bind(repo_id)
+    .bind(digests)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Lock a manifest's row (if any) for the rest of the caller's transaction,
@@ -1211,6 +1412,9 @@ pub struct ReconcileStats {
     pub rows_removed: usize,
     /// Removals that failed (logged at WARN, retried next pass).
     pub remove_failed: usize,
+    /// The per-image link backfill that runs after the add and remove
+    /// halves (#5793, [`crate::services::oci_image_scope::run_backfill`]).
+    pub image_scope: crate::services::oci_image_scope::ScopeBackfillStats,
 }
 
 /// One keyset page (`(repository_id, digest) > ($1, $2)`, `LIMIT $3`) of stale
@@ -1393,6 +1597,12 @@ async fn reconcile_unlocked(
         ..ReconcileStats::default()
     };
     remove_stale_rows(db, repository_id, page_size, &mut stats).await;
+    // #5793: attribute manifests to the images that hold them once the
+    // repository's rows are reconciled (a removed row takes its links with
+    // it). Recurring, so a push a 1.11 replica served (which writes no link)
+    // is linked on the next pass; a repository's first pass also writes its
+    // legacy markers and switches its reads to the per-image rule.
+    stats.image_scope = crate::services::oci_image_scope::run_backfill(db, repository_id).await;
     metrics::counter!("ak_oci_manifests_reconcile_rows_added_total")
         .increment(stats.added.rows_inserted as u64);
     metrics::counter!("ak_oci_manifests_reconcile_rows_removed_total")

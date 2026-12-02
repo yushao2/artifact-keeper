@@ -24,6 +24,7 @@ The settings live in the repository's scan configuration
 | `proxy_scan_action` | `fail_open` (default), `fail_closed` or `record_only`. See [Actions](#actions). |
 | `block_on_policy_violation` | Off (default): any finding blocks. On: only findings at or above `severity_threshold` block. |
 | `severity_threshold` | `critical`, `high`, `medium`, `low` or `info`. Used only with `block_on_policy_violation`. |
+| `cvss_threshold` | A number from `0.0` to `10.0`, or `null` (default). Used only with `block_on_policy_violation`. See [Blocking by CVSS score](#blocking-by-cvss-score). |
 
 A Virtual repository has its own scan configuration too. See
 [Virtual repositories](#virtual-repositories).
@@ -45,7 +46,11 @@ weakens it:
   `fail_open`, or either to `record_only`);
 - loosening the severity gate: turning `block_on_policy_violation` on (from
   "any finding blocks") or raising `severity_threshold` (for example `high`
-  to `critical`).
+  to `critical`);
+- loosening the CVSS gate: raising or clearing `cvss_threshold`, or setting
+  one where there was none. A severity threshold and a numeric threshold each
+  block findings the other serves, so moving from one to the other counts as
+  weakening in both directions. Lowering the number is tightening.
 
 A repository administrator who sends `instance_locked` at all gets `403`.
 `scan_enabled` and `scan_on_upload` are not governed by the lock. Existing
@@ -66,7 +71,8 @@ For each proxied package file of an enforced format:
    verdict blocks at once and a reusable `clean` verdict serves at once, both
    without scanning again.
 4. Otherwise the bytes are scanned, inline or in the background depending on
-   the action, and the verdict is stored.
+   the action, and the verdict is stored. With the durable scan queue on, a
+   worker scans them: see [The durable scan queue](#the-durable-scan-queue).
 5. The download is recorded and the bytes are served with an `X-AK-Scan`
    header, or the pull is refused.
 
@@ -79,6 +85,7 @@ Responses:
 | Vulnerable, record-only | `200` | `X-AK-Scan: recorded` |
 | Vulnerable and blocked by the policy | `403` | `{"error": "scan_blocked", "file": ...}` |
 | No conclusive verdict under fail-closed | `423` | `{"error": "scan_pending", "file": ...}`; retry later |
+| Scan still queued or running under fail-closed, npm tarball routes | `503` | The same `scan_pending` body with `Retry-After: 5`; see [Clients that do not retry a `423`](#clients-that-do-not-retry-a-423) |
 | Scan configuration unreadable (database fault) | `503` | Retry later; never served unscanned |
 | Requested through the generic download route instead of the format route | `403` | `{"error": "scan_on_proxy_route_required", "file": ..., "handler": ...}`; see [The generic download route](#the-generic-download-route) |
 
@@ -97,6 +104,27 @@ for a conda `.conda`, across its payload tars, is inconclusive before any of
 the checks above run. The metadata check reads one copy of a manifest and the
 scan workspace unpacks the other, so neither can be vouched for. Published
 packages do not carry repeated paths.
+
+**Embedded build POMs (Maven).** A Maven-built JAR embeds the POM it was
+built from at `META-INF/maven/<groupId>/<artifactId>/pom.xml`. That POM
+declares what the JAR was built against (`provided` and `test` scope
+included), not only what it ships. Grype has not graded those declarations
+since #5340. By default the Trivy filesystem scan still does, so the default
+is unchanged. Set `TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS=true` (opt-in,
+default `false`) to stop the Trivy filesystem scan grading dependencies that
+are only *declared* in a JAR's embedded build POM, which removes false
+positives such as #6233's. What the archive ships is then graded from the
+`pom.properties` of the archive and of each component bundled in it. Even
+when enabled, the Trivy scan keeps a build POM in two cases, because Trivy
+does not open nested JARs and the POM may be the only thing that names a
+bundled library:
+- a POM with no `pom.properties` beside it;
+- any archive that bundles JVM archives: a `.war` or `.ear`, a `WEB-INF/lib`
+  or `BOOT-INF/lib` directory, or a nested `.jar`, `.war`, `.ear`, `.aar`,
+  `.hpi` or `.jpi` anywhere in it.
+
+The setting applies to every Trivy filesystem scan, on uploads as well as
+proxy pulls. See [Known gaps](#known-gaps) for what it misses when enabled.
 
 **Archive formats graded on their contents (Go, Composer, Conan, CocoaPods, Swift).** The gate
 takes the coordinate from the request and checks it against the archive
@@ -278,9 +306,13 @@ as "scanning off" (#4365).
   digest and principal per minute; see
   [audit events](../audit-events.md#proxy-scan-refusals).
 
-Refusals answered outside the shared gate are not audited yet: a conda
-attestation sidecar of a blocked package, the NuGet digest-pinned row repair
-path, and OCI image pulls.
+The refusals answered outside the shared gate from a stored verdict write the
+same entry and count in `ak_proxy_scan_verdicts_total` the same way: a conda
+`.sigs` attestation sidecar of a blocked package (the entry names the sidecar
+and the package's digest), the NuGet digest-pinned row repair, and an OCI blob
+pull of a blocked image (the entry names `<image>@<blob digest>`). OCI
+manifest pulls go through the shared gate. A Docker schema1 manifest refused
+under scan-on-proxy has no verdict and writes no entry.
 
 ## Previewing enforcement
 
@@ -358,8 +390,11 @@ streams unscanned with `X-AK-Scan: pending`.
 
 A first install asks for many never-seen files at once, and only
 `MAX_CONCURRENT_SCAN_EXTRACTIONS` scans (default 4, shared with upload scans)
-run at a time, so most of them queue. A file scan runs in a task of its own and
-requests wait on it:
+run at a time, so most of them queue. A repository whose scans are the only
+ones waiting uses all of them. While other repositories' scans wait too, each
+repository queues at most `MAX_CONCURRENT_SCAN_EXTRACTIONS_PER_TENANT` (default
+half, rounded up) for the shared slots, so one busy repository cannot starve
+the others. A file scan runs in a task of its own and requests wait on it:
 
 | Limit | Value | What happens at the limit |
 | --- | --- | --- |
@@ -397,6 +432,29 @@ its verdict: the file is served, or `403` if the verdict blocks it. A
 is recorded for the same bytes while a scan runs, that one stands, and requests
 waiting on the scan get `423`, then that verdict on their retry.
 
+#### Clients that do not retry a `423`
+
+npm retries a `503` but not a `423`. The npm tarball routes
+(`/npm/{key}/{package}/-/{file}`, scoped or not, Remote and Virtual) answer `503` with `Retry-After: 5` and the same `scan_pending` body
+when the refusal is one a retry resolves:
+
+| Why the request was refused | npm tarball routes | Every other route |
+| --- | --- | --- |
+| The scan was still queued or running at one of the limits above, or there was no room to start it | `503`, `Retry-After: 5` | `423` |
+| No scanner, a scan that failed, a file over the 200 MiB cap | `423` | `423` |
+| What the bytes are served as cannot be established | `423` (`scan_identity_unestablished`) | `423` |
+
+The gate is the same either way: no byte is served without a verdict, and a
+verdict that blocks is `403` on the retry. npm asks three times in all with its
+default settings (`fetch-retries` 2), 10 seconds after the first refusal and 60
+seconds after the second, and each attempt waits on the scan as above. The
+first retry arrives while a queued scan still has its place. An install that is
+refused three times fails with `503`, not `423`.
+
+These responses are `5xx`, so they count in whatever watches the server error
+rate; the gate's own metrics still label them `inconclusive` / `locked`. Other
+formats' routes are unchanged.
+
 The table of scans belongs to one backend process:
 
 - A retry that reaches another replica starts a second scan there. Both record a
@@ -430,7 +488,7 @@ what sits in front of the backend needs to allow for it:
 | In front of the backend | Default | What happens past it |
 | --- | --- | --- |
 | nginx, ingress-nginx `proxy_read_timeout` | 60 s | The client gets `504`. The scan carries on for the retry. |
-| npm `fetch-timeout` | 300 s | No effect at these limits. npm retries a `504` but not a `423`. |
+| npm `fetch-timeout` | 300 s | No effect at these limits. npm retries a `504`, and the `503` its tarball routes answer for a scan still in flight, but not a `423`. |
 | pip `--timeout` | 15 s | pip retries, joining the scan. |
 | cargo `http.timeout` | 30 s | cargo retries, joining the scan. |
 | apt `Acquire::http::Timeout` | 120 s | No effect at these limits. |
@@ -440,6 +498,247 @@ routes, or lower `AK_PROXY_SCAN_QUEUE_WAIT_SECS` so that the wait plus the 30-se
 budget fits inside it. A lower wait refuses more of a first install on a small host;
 see [the OCI timeouts page](../operations/oci-reverse-proxy-timeouts.md) for how to
 set the timeout on each proxy.
+
+## Blocking by CVSS score
+
+A severity threshold compares the scanner's severity label. Two `high`
+findings scored 7.5 and 8.1 get the same decision, so a policy such as "block
+CVSS 8.0 and above" cannot be written as a severity threshold, and `critical`
+is a different policy. `cvss_threshold` adds the number (#5263, migration
+448).
+
+With `block_on_policy_violation` on and `cvss_threshold` set to, say, `8.0`:
+
+- A finding **with a CVSS base score** blocks when the score is `8.0` or
+  higher, whatever its severity label. The label and the score are two
+  assessments and need not agree: a distribution can label `low` what NVD
+  scores 9.8. The score decides.
+- A finding **with no score** is graded by `severity_threshold`, exactly as
+  it would be with no `cvss_threshold`. A number cannot grade it, so the
+  label still does. To block every unscored finding, set
+  `severity_threshold` to `low`.
+- Scored `info` findings (including Grype's `Negligible`) are graded by the
+  number too. Unscored `info` findings remain exempt. Without a numeric
+  threshold, the existing `info` exemption is unchanged.
+
+With `block_on_policy_violation` off the number is stored but inert, like
+`severity_threshold`: any finding above `info` blocks. `record_only`
+overrides it too.
+A scored `info` finding is stored as a vulnerable verdict so numeric policies
+can evaluate it on later pulls; categorical policies still serve it.
+
+`PUT .../security` treats the field three ways: omit it to leave the stored
+value unchanged, send `null` to clear it, send a number to set it. The number
+is rounded to one decimal. Anything outside `0.0` to `10.0` is a `400`.
+
+**Which score.** An advisory often carries several assessments. For a Grype
+finding the gate uses one, chosen in this order:
+
+1. The assessments on the advisory record Grype matched the package
+   against. If that record has none (a distribution advisory usually has
+   none), the assessments on its related records, taken together: for a
+   distribution advisory, the NVD entry of the same CVE.
+2. Among those, a `Primary` assessment (the advisory database's own
+   analysis) before a `Secondary` one (the vendor's or CNA's). An assessment
+   marked neither ranks between them.
+3. Then the newest CVSS version: 4.0, then 3.1, 3.0, 2.0.
+4. Then the highest score.
+
+The chosen score, its CVSS version, vector and source are stored with each
+finding and returned as `cvss` wherever a proxy scan finding is listed, so
+you can see why a pull was or was not blocked. Advisory matches from the
+dependency scanner and findings from the optional Trivy adapter carry no
+score today and are graded by `severity_threshold`.
+
+**Cached verdicts.** A verdict is shared across repositories while the
+threshold is per repository, so the verdict row stores a summary instead of a
+decision: the highest score among its scored findings (`max_cvss_score`) and
+the highest severity above `info` among its unscored ones
+(`max_unscored_severity`). The summary preserves every scanner assessment
+before duplicate findings are collapsed: a scored copy cannot erase an
+unscored copy's severity fallback. A cached verdict is compared with each
+repository's own threshold on every pull, by the same rule as a fresh scan. `GET
+/api/v1/admin/proxy-scan-verdicts/{digest}` shows both values.
+
+**Vulnerable verdicts recorded before the upgrade** have no summary. A
+repository with a `cvss_threshold` blocks them (`403`): nothing on such a
+verdict is known to be below the number. Legacy clean verdicts retain their
+existing freshness rules. Verdicts are rescanned as they age out or the scanner version changes (see
+[Verdicts and freshness](#verdicts-and-freshness)); to clear one sooner,
+rescan the artifact or delete the verdict through the admin endpoint.
+An unpinned rescan cannot establish a missing summary for a request-pinned
+verdict: it retains the unknown summary and numeric policies keep blocking.
+Re-scan through a request that supplies the original coordinate, or delete
+the verdict and pull again with that coordinate.
+Repositories without a `cvss_threshold` retain their enforcement behavior.
+
+## The durable scan queue
+
+The in-flight table above belongs to one backend process: a restart loses what
+it holds, a retry on another replica scans again, and the CVE engine runs on the
+pods that serve requests. `SCAN_QUEUE_ENABLED=true` (default `false`) moves
+proxy file scans, `POST /api/v1/security/scan` and `scan_on_upload` to a
+`scan_queue` table in Postgres instead. A worker claims a job, scans it and records the verdict, and a
+job outlives the pod that queued it. Left off, nothing on this page changes.
+
+A job carries a reference to the proxy-cached object (repository, cache path,
+digest, and the identity the request asserted), never the bytes, so a backlog
+costs rows rather than memory.
+
+- **`fail_open` and `record_only`** serve at once with `X-AK-Scan: pending` and
+  queue the scan. The fresh fill is written to the proxy cache before the gate,
+  so the worker can read it back.
+- **`fail_closed`**, for bytes already in the proxy cache whose verdict is
+  missing, expired or graded by an older scanner, queues the scan at a higher
+  priority and waits for its verdict as long as it would wait on the in-flight
+  table: `AK_PROXY_SCAN_QUEUE_WAIT_SECS` plus the 30-second budget, and never
+  past three quarters of `GLOBAL_REQUEST_TIMEOUT_SECS`. The wait holds a task,
+  not a scan permit. Past it the pull is `423`, and the job goes on for the
+  retry. It only takes a verdict recorded after the one the gate refused, for
+  this request's coordinate, with the freshness rule applied again.
+- A `fail_closed` fresh fill is not in the proxy cache until the gate serves
+  it, so it goes through the in-flight table as above, as does a pull whose
+  cached object is missing or holds other bytes.
+- OCI image scans, rescans that must catalog a component, OS packages (whose
+  release context a job does not carry) and a Remote's own stored rows are not
+  queued either: none is one cached object a job can reference with everything
+  the scan needs.
+- Nor is an empty body (the proxy cache never stores one) or one over the scan
+  cap (a worker refuses it unread). Both take the in-flight table, as with the
+  queue off
+- **`scan_on_upload`** queues a job at the hosted priority instead of scanning
+  in the process that took the upload. A pushed OCI manifest is one
+  `hosted_image` job per repository and manifest digest: pushing the same
+  manifest again, or under another tag, while the job is pending adds no second
+  job, and the worker scans every manifest row in the repository with that
+  digest, with the scanner adapter's image scan and grype as before. Every other
+  format is one `hosted_upload` job per artifact. An upload or push that arrives
+  while its job is running marks the job to run once more when it finishes. If
+  the job cannot be queued, the scan runs in-process.
+- A job is tried three times with backoff. A worker that dies mid-scan loses its
+  claim when the lease lapses, and the attempt counts. A completed job is
+  deleted, since the verdict row is the record. A job that failed for good is
+  kept for seven days so its error can be read.
+
+`GET /api/v1/admin/security/scan-queue` (admin only, and refused to a
+repository-scoped token, since it lists every repository's jobs) lists the outstanding jobs
+and the depth per kind and state.
+
+**Claim order.** A worker claims a `fail_closed` pull's job first, since a
+client is parked on it. Hosted scans (`scan_on_upload`, pushed images and
+`POST /api/v1/security/scan`) come next, ahead of the `fail_open` and
+`record_only` backfill, so a burst of cold proxy fetches does not hold back
+upload verdicts. Backfill ages: a backfill job is claimed as though it were a
+hosted job queued `SCAN_QUEUE_BACKFILL_AGING_SECS` (default `600`) after it, so
+it still goes ahead of any hosted scan queued more than that later, and a steady
+stream of uploads cannot starve it either. `0` claims hosted and backfill jobs
+in plain age order. The window bounds the head start, not an upload's wait:
+once a backlog is older than the window, uploads queue behind the part of it
+queued more than the window before them, so a backlog that keeps growing still
+needs more worker slots. Rescans come after everything else. Each kind's
+`ak_scan_queue_oldest_pending_seconds` shows how long its oldest due job has
+waited.
+`POST /api/v1/security/scan` with a `repository_id` and
+`POST /api/v1/admin/rescan-for-inventory` queue one job per artifact, so
+with the queue on no hosted scan runs in the process that took the request.
+
+**Running the worker separately.** With the queue on, `SCAN_WORKER_ENABLED`
+(default `true`) has each instance drain it. In a multi-replica deployment set
+it `false` on the API pods and run the same image with it on as a scan worker.
+The worker has to read what an API pod wrote: object storage, or a filesystem
+volume both can mount. `SCAN_WORKER_CONCURRENCY` sets how many jobs one worker
+runs at once and defaults to 4, or `MAX_CONCURRENT_SCAN_EXTRACTIONS` if that is
+lower. Each job takes
+an extraction permit, so raise the two together. `SCAN_WORKER_TRIVY_ADAPTER_URL`
+gives the scans a worker runs their own scanner-adapter URL in place of
+`TRIVY_ADAPTER_URL`, so a worker pod can use an adapter running next to it while
+the API pods keep the Service URL. It is read only with the queue and the worker
+on. Only the URL changes: the worker's adapter client sends the same credentials
+as the API pods' (for example a `TRIVY_ADAPTER_TOKEN`, where set), so the
+adapter next to the worker must accept them.
+
+**Scanners that never return.** A queued job has a 600 s budget. Each scanner
+in it stops when the budget runs out: its `scan_results` row is recorded
+`failed` with "scanner <name> was stopped at the end of the queued scan job's
+600s budget", and the job goes back to the queue for another attempt, like a
+job whose scanner engine was unavailable. The scanners of one job share that
+budget, so two that hang cannot run longer than one. `SCANNER_PROCESS_TIMEOUT_SECS`
+(unset by default, no limit of its own) also limits each local `grype` or
+`trivy` process, in queued and in-process scans alike: past it the process is
+killed and its row recorded `failed`, and a queued job is retried. Set it
+above the longest scan you expect to finish. Scans through the scanner adapter
+are not affected by it; the adapter client keeps its own budgets.
+
+Without the queue, the stuck-scan janitor (`STUCK_SCAN_THRESHOLD_SECS`, default
+1800) marks a hung scan's rows `failed` but never stops the hung `grype`. On
+such pods, set `SCANNER_PROCESS_TIMEOUT_SECS` to match `STUCK_SCAN_THRESHOLD_SECS`
+(1800 by default), or lower, such as `900`, if your slowest scans finish well
+inside that. A retried on-demand scan reuses its rows: between
+attempts they read `failed`, and during the retry `running` with the error
+"retrying after a failed attempt: ...". Either way they still count as that
+failure, so a `block_on_fail` policy holds the artifact until a retry that
+succeeds completes the rows and releases the hold.
+
+**Rescans after a vulnerability-database update.** `SCAN_RESCAN_MAX_PER_DAY`
+(default `0`, off) has the worker look every 15 minutes for stored artifacts
+whose latest completed scan used an older database build than the one the
+scanner reports now: Grype's from `grype db status`, or for a scanner that
+reports its database only with a scan (the scanner adapter's Trivy), the newest
+build a scan recorded. Each scan type's last-known build is kept in
+`scan_vuln_db_builds`, so a quiet spell with no scans does not hide it. A build
+never moves backwards there; to forget one (for example after rolling a
+scanner's database back on purpose), delete its row,
+`DELETE FROM scan_vuln_db_builds WHERE scan_type = 'grype';`, and the next pass
+records the build the scanner reports now. Proxy scan verdicts keep their own
+record of builds (`proxy_scan_db_versions`, see
+[After a vulnerability-database update](#after-a-vulnerability-database-update));
+the rollback procedure for those is described there. A latest scan with no recorded build
+counts as older. Each such content digest, in a repository with scanning on,
+becomes one `rescan` job at the lowest priority, below hosted scans, so every
+other job is claimed first. The worker scans the digest once, with the scanners
+that have a vulnerability database, and gives every artifact row in this
+instance that holds it the fresh result (at most 1000 rows a job, newest first;
+in practice only the empty file's digest is that common); the earlier results
+stay. The copy follows the usual reuse rules, so a fresh result that cataloged
+nothing (`not_cataloged`, for example a package the CVE engine found no
+components in) is not copied: every row holding that digest is scanned on its
+own, as two uploads of those bytes would be. Rescans hold at most half a worker's `SCAN_WORKER_CONCURRENCY` slots (one
+on a single-slot worker), and the selection runs beside the claim loop, never in
+it. Most recently downloaded digests go first, at most
+`SCAN_RESCAN_MAX_PER_DAY` a day across all workers, and each digest once per
+database build, whether or not its rescan succeeded. Pending rescans and the
+oldest one's age are `ak_scan_queue_depth{kind="rescan",state="pending"}` and
+`ak_scan_queue_oldest_pending_seconds{kind="rescan"}`. A rescan asks the scanner
+adapter for its background band: `"priority": "background"` in an image scan
+request and `X-Scan-Priority: background` on a filesystem upload. Other scans
+send neither, and an adapter without that band ignores both and scans as usual.
+
+**API pods without grype.** A backend without `grype` on its `PATH` never
+starts it: a scan that needs grype fails (never clean). Stored verdicts are
+compared against the CVE scanner versions of the live scan workers: each
+worker records its own on every sweep (`scan_worker_scanner_versions`), a
+verdict graded by any live worker is reused, and a version no worker reported
+for two minutes stops counting (with every worker down, the TTL alone decides,
+as for an unknown version). Run the API pods without grype and
+`SCAN_WORKER_ENABLED=false`, and the workers with it. The proxy scans the queue
+cannot carry (listed above) still run in the API process and fail closed there,
+and a `fail_open` OCI pull is served `pending` and never scanned, so keep grype
+on the API pods while repositories need those. At startup the backend logs an
+error when grype is missing and the queue is off, or when it is missing on a
+worker.
+
+The worker publishes `ak_scan_queue_depth`,
+`ak_scan_queue_oldest_pending_seconds`, `ak_scan_queue_wait_seconds`,
+`ak_scan_queue_consumers`, `ak_scan_worker_slots_in_flight`,
+`ak_scan_worker_slots_capacity`, `ak_scan_jobs_total` and
+`ak_scan_job_duration_seconds`. Depth with no consumers means nothing drains the
+queue, depth with the slots at capacity means add workers. Every worker reads
+the same table, so take `max()` of the depth, oldest-pending and consumers
+gauges across pods, never `sum()`. The slots are per pod and do add up, and the
+wait and duration histograms export buckets, so `histogram_quantile()` works
+across workers. The in-flight
+table's `ak_proxy_scan_queue_refused_total` and `ak_proxy_scan_abandoned_total`
+still count the pulls that take that path.
 
 ## Verdicts and freshness
 
@@ -451,12 +750,159 @@ hold:
 - it is less than 30 days old, and
 - the scanner version it was recorded with matches the live scanner version
   (a vulnerability-database update changes the version, so the bytes are
-  scanned again against the new data).
+  scanned again against the new data), apart from the database-update grace
+  below.
 
 If either version string is unknown, a `fail_open` or `record_only`
 repository falls back to the 30-day window alone. A `fail_closed` repository
-reuses a `clean` verdict only when both versions are known and equal;
-otherwise it scans again, and an inconclusive result is `423`.
+reuses a `clean` verdict only when both versions are known and equal (or
+covered by its opted-in grace); otherwise it scans again, and an inconclusive result is
+`423`.
+
+### After a vulnerability-database update
+
+The version string carries the database build (`grype-0.120.1+db-2026-11-10`),
+so a database update used to make every stored verdict stale at once. The next
+pull of every cached package was scanned again, all together: on the request
+path under `fail_closed` (the client waited for it or got a `423`), or as a
+queued scan under `fail_open`.
+
+Since 1.13.0 the instance applies a **database-update grace**. For a window
+after it first sees a new database build, a verdict that the same scanner
+binary graded against the previous build still decides the pull. A `clean`
+verdict serves (`X-AK-Scan: clean`) and a `vulnerable` one blocks. The window
+depends on the repository's action:
+
+| Action | Setting | Default | Ceiling |
+|---|---|---|---|
+| `fail_open`, `record_only` | `PROXY_SCAN_DB_GRACE_HOURS` | `6` | `72` |
+| `fail_closed` | `PROXY_SCAN_DB_GRACE_HOURS_FAIL_CLOSED` | `0` (off) | `24` |
+
+`0` turns the grace off for those actions. A larger value is clamped to the
+ceiling, with a warning in the log. Under `fail_open` and `record_only` a pull
+decided by a `clean` verdict is served either way, so for it the grace only
+changes how the pull is labelled and when the scan runs. A pull decided by a
+`vulnerable` verdict from the previous build is **refused** (`403` under
+`fail_open`) for the window, where before the update made it `pending` and it
+was served while the new scan ran: an availability change in the safe
+direction. Under `fail_closed` it is an **opt-in trade**: within the
+window, a pull can be served clean from a verdict made before the new database
+added an advisory. Opt in only if that exposure (at most the window, on top of
+the time a database build already takes to reach you) is acceptable.
+
+A `vulnerable` verdict also keeps blocking for the whole window, even when the
+new database would grade the bytes clean (a withdrawn advisory). This
+paragraph and the performance note below come from nicola-preda's #6307.
+
+Performance note: with the `fail_closed` default of `0`, each database update
+still re-scans every cached package of a `fail_closed` repository on its next
+pull, as before 1.13.0. That is the thundering herd this grace exists to
+avoid, so plan scan capacity for it, or opt in.
+
+A pull that the grace decides also re-grades the bytes in the background,
+against the new build:
+
+- With the [durable scan queue](#the-durable-scan-queue) on, the re-grade is a
+  `proxy_file` job at priority 5. It is claimed after every other job, within
+  the worker's rescan slots (half of `SCAN_WORKER_CONCURRENCY`), and it asks
+  the scanner adapter for its background band. A pull that does wait for the
+  same bytes raises the job as usual.
+- Otherwise the re-grade runs in the serving process, at most two at a time
+  (fixed), from the bytes the pull holds when a slot is free. With both slots
+  busy, a cached file waits its turn in a backlog of up to 10,000 (fixed).
+  Each waiting entry holds a reference to the cached object, not its bytes,
+  which are read when it runs. An image or an OS package cannot wait that
+  way, so with no slot free its re-grade is `deferred` and a later pull asks
+  again.
+
+Each process asks for a digest's re-grade at most once every ten minutes
+(fixed). The re-grade reads the cached object, or the bytes already in hand,
+and never the upstream. It records its verdict against the live build, so the
+next pull is decided by that verdict. Only what is pulled is re-graded, so the
+most-pulled packages go first in practice, and the work uses spare scan
+capacity.
+
+**The re-grade is best effort; the window is the bound.** A re-grade can be
+deferred, dropped by a full backlog, lost on a restart, or fail (for example
+when the cached object is gone). Then the verdict keeps deciding pulls until
+the window ends, and a later pull asks again. Two rules decide what happens
+when the window ends:
+
+- A digest whose re-grade is still queued, in the scan queue or in the
+  process's backlog, keeps the grace for at most one more window. A backlog
+  then drains instead of falling back to scans on the request path all at
+  once.
+- Everything else behaves exactly as before the grace existed.
+
+Watch the backlog against the window with
+`ak_proxy_scan_regrade_backlog_oldest_seconds{where="queue"|"in_process"}` and
+`ak_proxy_scan_db_grace_window_seconds{action_class="serving"|"fail_closed"}`.
+For example, alert on
+
+```promql
+max(ak_proxy_scan_regrade_backlog_oldest_seconds)
+  > 0.5 * max(ak_proxy_scan_db_grace_window_seconds)
+```
+
+The worker, or the serving process, also logs a warning once the oldest
+re-grade has waited half the window. `ak_proxy_scan_regrades_total{outcome}`
+counts re-grades by outcome: `queued` (a queue job), `started` (in process,
+running or waiting its turn) and `deferred` (no slot free for an image or OS
+package).
+
+The grace never covers:
+
+- a scanner binary upgrade (`grype-0.119.0` to `grype-0.120.1`), which is
+  scanned again on the next pull, as before;
+- a verdict older than the newest build of the same binary that this fleet
+  recorded below the live one. "Newest" is by build date, not by when the
+  build was recorded, so a replica pinned to an old database cannot widen the
+  grace;
+- a build string that is not a `YYYY-MM-DD` date, or an unknown version on
+  either side.
+
+The window starts when the fleet first saw the build, recorded in
+`proxy_scan_db_versions` (migration 401) and measured on the database's clock,
+so a restart or a new replica does not reopen it. As a result, a replica that
+installs the new database more than the window after the first sighting gets
+no grace for it.
+
+A verdict graded against a **newer** build than the live one is reused while
+the fleet first saw that build within the pull's own action window: up to
+`PROXY_SCAN_DB_GRACE_HOURS` for `fail_open` and `record_only`, and up to
+`PROXY_SCAN_DB_GRACE_HOURS_FAIL_CLOSED` for `fail_closed`. At the defaults, a
+`fail_closed` pull therefore re-scans such a verdict exactly as before 1.13.0. This happens when one replica
+updates before another, or during a rolling upgrade. Before, the replica with
+the older build re-scanned it, and the next replica re-scanned it back. The
+trust is bounded so that a build that was rolled back stops counting.
+
+**Rolling back a database build.** If a build grades wrongly (for example it
+misses an advisory and grades a vulnerable package clean) and you roll back
+to the previous build, the replicas on the older build keep trusting the bad
+build's verdicts until its trust window ends: the pull's action window after
+the fleet first saw the build (`fail_closed` at its default of `0` never
+trusts it). To stop that at once, and to re-scan everything the bad build
+graded on its next pull, purge its verdicts and its record, **once every
+replica has left the bad build**. A replica still on it re-records the build
+with a new first sighting, which would start a fresh trust window, and keeps
+writing verdicts graded by it:
+
+```sql
+DELETE FROM proxy_scan_results WHERE scanner_version = 'grype-0.120.1+db-2026-11-20';
+DELETE FROM proxy_scan_db_versions WHERE scanner_version = 'grype-0.120.1+db-2026-11-20';
+```
+
+Each process reloads its record within a minute, and the fast paths' verdict
+memo within 30 seconds. Deleting a verdict makes the next pull of those bytes
+scan them again (under `fail_closed` inline, as for a first pull). It is not a
+waiver: a vulnerable package graded vulnerable again is blocked again.
+
+With the `fail_closed` grace on, the presigned-redirect fast paths
+([below](#proxy-cache-fast-paths)) do not redirect a `clean` verdict that only
+the grace vouches for. That pull reads the body through the buffered gate
+instead, which queues the re-grade. The cost is one buffered read per such
+pull, of a body at most the scan cap, until the digest is re-graded. After
+that, the redirect is used again. `fail_open` fast paths are unaffected.
 
 A verdict also records the coordinate it was graded as (`pin_identity`,
 migration 301). For most formats the bytes name that coordinate themselves (an
@@ -555,7 +1001,11 @@ over the members the caller may read.
 - A Remote member is scanned under the **stricter of two** policies: the
   Virtual's own scan configuration and the member's. Scanning is on if either
   side enables it. `fail_closed` beats `fail_open`, which beats `record_only`,
-  and the severity gate is the stricter of the two.
+  and the severity gate is the stricter of the two. A numeric gate is also
+  retained alongside block-on-any, which exempts `info` findings. When one
+  side has a severity threshold and the other a `cvss_threshold`, a finding is blocked
+  if either would block it; two numeric thresholds combine to the lower
+  number and the lower severity for unscored findings.
 - A hosted member, or a Remote member that does not scan, is served as before.
   A lower-priority Remote member never shadows a hosted copy.
 - A scanning member's `403`, `409` (quarantine hold) or `423` is its verdict
@@ -612,7 +1062,7 @@ repository that scans on proxy:
 | --- | --- | --- |
 | `GET /api/v1/repositories/{key}/artifacts` | The files the proxy cache holds, rebuilt from the proxy-cache catalog: path, size, when it was cached, download count. Each item has a synthetic id and `analyzable: false`. | None. It serves no bytes and does not read verdicts, so a cached file is listed whatever its verdict. |
 | `GET /api/v1/repositories/{key}/artifacts/*path` | The metadata (JSON) of an `artifacts` row at that path; `404` when there is none. It never reads the proxy cache or the upstream. | None. It serves no bytes. |
-| `GET /api/v1/repositories/{key}/download/*path` | A file the cache or the upstream would supply: `403` `scan_on_proxy_route_required` (see [The generic download route](#the-generic-download-route)). An `artifacts` row: its bytes from storage. | Refuses proxied files; serves rows without a scan. |
+| `GET /api/v1/repositories/{key}/download/*path` | `403` `scan_on_proxy_route_required` (see [The generic download route](#the-generic-download-route)), for a file the cache or the upstream would supply and for an `artifacts` row alike (#5076). | Refuses proxied files and rows. |
 | The format route (`/go/{key}/...`, `/gems/{key}/...`, ...) | An `artifacts` row: its bytes from storage, through the gate. Otherwise the file through the gate. | Gates proxied files and rows. |
 
 The reasoning:
@@ -636,8 +1086,11 @@ The reasoning:
   proxied file of that format is, so a row whose archive declares another
   package or version, cannot be read, or holds two entries at one path is
   withheld under `fail_closed` exactly as the proxied file would be. The
-  generic download route still serves a row without a scan. See
-  [Known gaps](#known-gaps).
+  package routes of Go, RubyGems, Composer, Pub, Conan, CocoaPods and Swift
+  (#4514) and of NuGet, Debian `pool/`, RPM and Alpine (#5076) do this; see
+  [Known gaps](#known-gaps) for the rest. The generic download route cannot
+  grade a row, so it refuses it with the same `403`
+  `scan_on_proxy_route_required` as a proxied file (#5076).
 
 For a Virtual repository, `GET .../artifacts/*path` serves a member's bytes
 through the member walk, so it takes the same refusal as the generic download
@@ -715,24 +1168,35 @@ have no core proxy path to gate.
   [The proxy cache and the gate](#the-proxy-cache-and-the-gate)). To enforce
   the Virtual's policy for every client, enable scan-on-proxy on the member
   too, or do not grant clients read access to the member.
+- **With `TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS=true`, any shaded library
+  whose own `META-INF/maven/**` wasn't carried into the jar is flagged by
+  neither engine.** maven-shade embeds the original build POM, so the
+  shaded dependency is named only by that POM's declaration. For example,
+  jackson-core's shaded fastdoubleparser has no `pom.properties` in the
+  jar. Grype has ignored embedded POM declarations since #5340, and the
+  opt-in makes Trivy ignore them too. The default (`false`) keeps grading
+  them. #6261 tracks a shading heuristic for both engines.
 - **Maven-layout archives other than `.jar`/`.war`/`.ear`** (`.aar`,
   `.hpi`/`.jpi`, `.nbm`, `.jmod`, `.rar`, `.zip`) are scanned as raw files,
   not unpacked, and carry no identity pin.
 - **Package rows in a Remote repository.** A Remote can hold `artifacts`
   rows of its own (from replication, from a publish into the remote, or
   recorded before proxied content stopped being stored as rows).
-  - Go, RubyGems, Composer, Pub, Conan, CocoaPods and Swift: the format
-    route serves such a row through the gate (see
-    [The artifacts routes](#the-artifacts-routes)).
-  - NuGet, Debian, RPM and Alpine, and the rows of the other enforced
-    formats: the format route still serves a row whose blob is present from
-    storage without the gate. For NuGet, if the blob has gone missing and
-    the row records a SHA-256, the re-fetched bytes are held to that digest
-    instead of being scanned, and a stored `vulnerable` verdict for that
-    digest refuses the pull (`403`); a row with no digest is re-fetched
-    through the gate.
-  - Every enforced format: the generic download route serves a row from
-    storage without the gate.
+  - Go, RubyGems, Composer, Pub, Conan, CocoaPods, Swift (#4514), NuGet,
+    Debian `pool/`, RPM and Alpine (#5076): the format route serves such a
+    row through the gate (see [The artifacts routes](#the-artifacts-routes)).
+    For NuGet, if the blob has gone missing and the row records a SHA-256,
+    the re-fetched bytes are held to that digest instead of being scanned,
+    and a stored `vulnerable` verdict for that digest refuses the pull
+    (`403`); a row with no digest is re-fetched through the gate.
+  - The other enforced formats: the format route still serves a row whose
+    blob is present from storage without the gate.
+  - Every enforced format: the generic download route refuses the row
+    (`403` `scan_on_proxy_route_required`, #5076).
+  - Through a Virtual, a Remote member's rows are never read like a hosted
+    member's: a Remote member is resolved through its proxy cache, and a
+    Remote with no `upstream_url` cannot exist (the `check_upstream_url`
+    constraint) and would be skipped by the member walk anyway (#5076).
 - **Conda packages graded on file contents.** A conda package the scanner
   catalogs nothing for is graded on its findings alone and recorded with
   `components_cataloged: 0` (#4594). A clean result there means the scanner
@@ -759,6 +1223,26 @@ have no core proxy path to gate.
   there, not through the `pods/` route; the same holds for a Composer
   package installed from `source` (a VCS checkout) instead of its `dist`,
   and for a Go client whose `GOPROXY` falls back to `direct`.
+- **Go: only `GOPROXY` without a fallback fully enforces the gate.** With
+  `GOPROXY=https://<ak>/go/<repo>,direct`, `go` moves on to `direct` when
+  the repository answers 404 or 410. With `GOPROXY=https://<ak>/go/<repo>|direct`
+  it moves on after *any* error, including the `403` `scan_blocked`, the
+  `423` and the 5xx a failing upstream gets. In both cases the client then
+  fetches from the VCS without going through the gate. `@v/list`,
+  `@latest`, `.info`, `.mod` and `.zip` answer with a 5xx, never a 404, when
+  the upstream cannot answer (5xx, 429, no connection, timeout) or refuses
+  the Remote's own credentials, whether they are configured as upstream auth
+  or embedded in the upstream URL as `user:pass@` (#6214). On a Remote that
+  is a 502 or 503 (a scanning Remote's `.zip` can answer 500). Through a
+  Virtual it is a 503 with `Retry-After` when no member served. A 401/403 to
+  a Remote with no credentials stays a 404 on `@v/list`, `@latest` and
+  `.info`, and on every route through a Virtual, because an S3-style
+  upstream answers 403 for a key it does not hold. So `,direct` falls through
+  only for a module the upstream really does not have (or refuses
+  anonymously), or an `@latest` the age gate withholds on purpose. To
+  enforce the gate for every module, set `GOPROXY=https://<ak>/go/<repo>`
+  with no fallback. Modules that match `GOPRIVATE` or `GONOPROXY` also skip
+  the proxy, so keep those patterns limited to modules you trust.
 - **One stored verdict per digest.** A digest holds one verdict row, so
   byte-identical files pulled alternately as two coordinates (see
   [Verdicts and freshness](#verdicts-and-freshness)) are scanned again on

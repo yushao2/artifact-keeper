@@ -252,6 +252,16 @@ pub fn validate_promotion_target_and_format(
     Ok(())
 }
 
+/// The per-item error of a bulk promotion whose copy failed. A disk-threshold
+/// refusal (#5191) names its code, so the item reads as refused for disk
+/// rather than as an internal error, and the rest of the batch goes on.
+fn bulk_copy_failure_message(e: &AppError) -> String {
+    match e {
+        AppError::QuotaRefused(refusal) => format!("{} ({})", refusal.message, refusal.code()),
+        e => crate::api::handlers::internal_err_message("Failed to copy artifact", e).to_string(),
+    }
+}
+
 /// Copy an artifact body from `source` storage to `target` storage by streaming
 /// rather than buffering the whole object in memory (#1608, Core Invariant ①).
 ///
@@ -272,6 +282,11 @@ pub async fn stream_copy_artifact(
     target: &dyn crate::storage::StorageBackend,
     storage_key: &str,
 ) -> Result<crate::storage::PutStreamResult> {
+    // A promotion writes the bytes again: refused at the disk block
+    // threshold (#5191), as an OCI promotion's copy is.
+    if let Some(refusal) = crate::services::quota::disk::refusal(None) {
+        return Err(AppError::QuotaRefused(Box::new(refusal)));
+    }
     let stream = source.get_stream(storage_key).await?;
     target.put_stream(storage_key, stream).await
 }
@@ -440,8 +455,9 @@ pub fn gate_block_message(eval: &QualityGateEvaluation) -> String {
     format!(
         "Promotion blocked by quality gate '{}' (health score: {}, grade: {}, violations: {})",
         eval.gate_name,
-        eval.health_score,
-        eval.health_grade,
+        eval.health_score
+            .map_or_else(|| "unrated".to_string(), |s| s.to_string()),
+        eval.health_grade.as_deref().unwrap_or("unrated"),
         eval.violations.len(),
     )
 }
@@ -1029,6 +1045,37 @@ pub(super) async fn carry_scan_state_to_promoted(
 /// `origin` is the SOURCE artifact's recorded origin (#4152), looked up by
 /// each caller so it can apply its own error shape; passing it explicitly
 /// stops the `artifacts_origin_fill` trigger relabelling the copy `hosted`.
+/// Why [`insert_promoted_artifact_row`] stored nothing.
+#[derive(Debug)]
+enum PromotedInsertError {
+    Db(sqlx::Error),
+    /// The copy is an MCP server version whose name is a case-only twin of
+    /// one the target registry recorded (#5435): the stored spelling.
+    NameCaseConflict(String),
+}
+
+impl From<sqlx::Error> for PromotedInsertError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl PromotedInsertError {
+    /// The `409 mcp_name_case_conflict` a promotion answers, with the
+    /// publish route's wording.
+    fn name_case_conflict(name: &str, existing: String) -> AppError {
+        let e = crate::formats::mcp::McpError::NameCaseConflict {
+            name: name.to_string(),
+            existing,
+        };
+        AppError::CodedConflict {
+            code: e.code(),
+            message: e.detail(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn insert_promoted_artifact_row(
     db: &sqlx::PgPool,
     new_artifact_id: Uuid,
@@ -1037,10 +1084,23 @@ async fn insert_promoted_artifact_row(
     uploaded_by: Uuid,
     origin: Option<serde_json::Value>,
     oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
-) -> std::result::Result<(), sqlx::Error> {
+    mcp_server_name: Option<&str>,
+) -> std::result::Result<(), PromotedInsertError> {
     // The row, its metadata and (for a Docker/OCI manifest) the rows that make
     // the image pullable commit together (#4578).
     let mut tx = db.begin().await?;
+    // #5435: an MCP server version copied into a hosted registry obeys the
+    // publish rule against case-only name twins (#5434), under the same
+    // lowercased-name lock, so a look-alike cannot reach a Local registry
+    // by way of a Staging one. A name the target already recorded never
+    // conflicts with itself.
+    if let Some(name) = mcp_server_name {
+        if let Some(existing) =
+            super::mcp::locked_case_twin_of(&mut tx, target_repo_id, name).await?
+        {
+            return Err(PromotedInsertError::NameCaseConflict(existing));
+        }
+    }
     // NO-SCAN-ON-UPLOAD: promotion copies an existing artifact whose own scans
     // gated the promotion; it is not an upload (#4166 scope). Those scans and the
     // acknowledgements on them travel with the copy (#5153,
@@ -1094,7 +1154,31 @@ async fn insert_promoted_artifact_row(
             .register_in_tx(&mut tx, target_repo_id, uploaded_by)
             .await?;
     }
-    tx.commit().await
+    // #6525: a conda package promoted into a hosted channel is indexed there
+    // when it is visible there: now, or (under the target's scan policy) at
+    // its first listing. A promotion is not an upload, so no upload hold.
+    crate::services::index_time::settle_written_row(&mut tx, new_artifact_id, None).await?;
+    Ok(tx.commit().await?)
+}
+
+/// A promotion copy is a new artifact in the target repository, written with
+/// raw SQL rather than through `finalize_upload`, so each promote path
+/// announces it like an upload: the target's `artifact.uploaded` (#3939) and a
+/// push to the target's subscribed push/mirror peers (#6549). For a Docker/OCI
+/// manifest the sync worker sends the blob closure with it (#4790).
+pub(crate) async fn announce_promoted_copy(
+    state: &SharedState,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+    path: &str,
+    size_bytes: i64,
+    promoted_by: Uuid,
+) {
+    state
+        .event_bus
+        .emit_artifact_uploaded(new_artifact_id, target_repo_id, Some(promoted_by));
+    super::queue_push_sync_tasks_now(&state.db, target_repo_id, new_artifact_id, path, size_bytes)
+        .await;
 }
 
 /// One row of the promotion audit trail. A struct rather than a parameter list
@@ -1423,6 +1507,7 @@ pub async fn promote_artifact(
         source_repo.id,
         &target_repo.storage_backend,
         &artifact.storage_key,
+        &artifact.checksum_sha256,
     )
     .await?;
 
@@ -1434,7 +1519,11 @@ pub async fn promote_artifact(
     // same tee helper as the bulk path.
     stream_copy_artifact(&*source_storage, &*target_storage, &artifact.storage_key)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to copy artifact: {}", e)))?;
+        .map_err(|e| match e {
+            // The disk threshold's 403 (#5191) keeps its code.
+            e @ AppError::QuotaRefused(_) => e,
+            e => AppError::Internal(format!("Failed to copy artifact: {}", e)),
+        })?;
 
     // A Docker/OCI manifest needs its child manifests and blobs in the target
     // too, and the rows a pull resolves through (#4578). `None` for every
@@ -1476,6 +1565,9 @@ pub async fn promote_artifact(
         .await
         .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
 
+    let mcp_server_name =
+        crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
+            .then_some(artifact.name.as_str());
     insert_promoted_artifact_row(
         &state.db,
         new_artifact_id,
@@ -1484,17 +1576,20 @@ pub async fn promote_artifact(
         auth.user_id,
         source_origin,
         oci_image.as_ref(),
+        mcp_server_name,
     )
     .await
-    .map_err(|e: sqlx::Error| {
-        if e.to_string().contains("duplicate key") {
+    .map_err(|e| match e {
+        PromotedInsertError::NameCaseConflict(existing) => {
+            PromotedInsertError::name_case_conflict(&artifact.name, existing)
+        }
+        PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
             AppError::Conflict(format!(
                 "Artifact already exists in target repository: {}",
                 artifact.path
             ))
-        } else {
-            AppError::Database(e.to_string())
         }
+        PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
     })?;
 
     let promotion_id = Uuid::new_v4();
@@ -1522,12 +1617,15 @@ pub async fn promote_artifact(
     )
     .await;
 
-    // #3939: the copy is a new artifact in the target repository, written
-    // with raw SQL rather than through `finalize_upload`, so the promotion
-    // emits the target repository's `artifact.uploaded` itself.
-    state
-        .event_bus
-        .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+    announce_promoted_copy(
+        &state,
+        new_artifact_id,
+        target_repo.id,
+        &artifact.path,
+        artifact.size_bytes,
+        auth.user_id,
+    )
+    .await;
 
     tracing::info!(
         source_repo = %repo_key,
@@ -1865,6 +1963,7 @@ pub async fn promote_artifacts_bulk(
             source_repo.id,
             &target_repo.storage_backend,
             &artifact.storage_key,
+            &artifact.checksum_sha256,
         )
         .await
         {
@@ -1891,8 +1990,7 @@ pub async fn promote_artifacts_bulk(
             results.push(failed_response(
                 source_display,
                 target_display,
-                crate::api::handlers::internal_err_message("Failed to copy artifact", &e)
-                    .to_string(),
+                bulk_copy_failure_message(&e),
             ));
             continue;
         }
@@ -1959,6 +2057,11 @@ pub async fn promote_artifacts_bulk(
                 }
             };
 
+        let mcp_server_name = crate::services::mcp_write::copy_is_mcp_server_json(
+            &target_repo.format,
+            &artifact.path,
+        )
+        .then_some(artifact.name.as_str());
         let insert_result = insert_promoted_artifact_row(
             &state.db,
             new_artifact_id,
@@ -1967,15 +2070,20 @@ pub async fn promote_artifacts_bulk(
             auth.user_id,
             source_origin,
             oci_image.as_ref(),
+            mcp_server_name,
         )
         .await;
 
         if let Err(e) = insert_result {
             failed += 1;
-            let msg = if e.to_string().contains("duplicate key") {
-                "Artifact already exists in target".to_string()
-            } else {
-                crate::api::handlers::db_err_message(&e).to_string()
+            let msg = match e {
+                PromotedInsertError::NameCaseConflict(existing) => {
+                    PromotedInsertError::name_case_conflict(&artifact.name, existing).to_string()
+                }
+                PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
+                    "Artifact already exists in target".to_string()
+                }
+                PromotedInsertError::Db(e) => crate::api::handlers::db_err_message(&e).to_string(),
             };
             results.push(failed_response(source_display, target_display, msg));
             continue;
@@ -2006,10 +2114,15 @@ pub async fn promote_artifacts_bulk(
         )
         .await;
 
-        // #3939: same per-copy event as the single-promote path.
-        state
-            .event_bus
-            .emit_artifact_uploaded(new_artifact_id, target_repo.id, Some(auth.user_id));
+        announce_promoted_copy(
+            &state,
+            new_artifact_id,
+            target_repo.id,
+            &artifact.path,
+            artifact.size_bytes,
+            auth.user_id,
+        )
+        .await;
 
         promoted += 1;
         let resp = PromotionResponse {
@@ -2703,10 +2816,166 @@ fn build_rejection_response(
     }
 }
 
-#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5435: a promotion into an MCP registry refuses a case-only twin of
+    /// a recorded server name (`409 mcp_name_case_conflict`, nothing
+    /// stored), as publish does; the recorded spelling itself still
+    /// promotes. A peer replication stores the twin and reports it.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // a bounded read of a small test body
+    async fn mcp_case_only_twins_promotion_refused_replication_reported_5435() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (target, target_key, dir) = tdh::create_repo(&pool, "local", "mcp").await;
+        let (user, _) = tdh::create_user(&pool).await;
+        sqlx::query(
+            "INSERT INTO mcp_version_tombstones (repository_id, name, version) \
+             VALUES ($1, 'io.acme/tool', '1.0.0')",
+        )
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let copy = |name: &str, version: &str| crate::models::artifact::Artifact {
+            id: Uuid::new_v4(),
+            repository_id: Uuid::new_v4(),
+            path: crate::formats::mcp::storage_path(name, version),
+            name: name.to_string(),
+            version: Some(version.to_string()),
+            size_bytes: 2,
+            checksum_sha256: "a".repeat(64),
+            checksum_md5: None,
+            checksum_sha1: None,
+            content_type: "application/json".into(),
+            storage_key: format!("mcp/{name}/{version}/x.json"),
+            is_deleted: false,
+            uploaded_by: None,
+            quarantine_status: None,
+            quarantine_until: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let stored = |name: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND name = $2",
+                )
+                .bind(target)
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let twin = copy("io.Acme/tool", "2.0.0");
+        let err = insert_promoted_artifact_row(
+            &pool,
+            Uuid::new_v4(),
+            target,
+            &twin,
+            user,
+            None,
+            None,
+            Some(twin.name.as_str()),
+        )
+        .await
+        .expect_err("a case-only twin is refused");
+        let PromotedInsertError::NameCaseConflict(existing) = err else {
+            panic!("expected the case conflict, got {err:?}");
+        };
+        assert_eq!(existing, "io.acme/tool");
+        assert_eq!(stored("io.Acme/tool").await, 0, "nothing stored");
+        let resp = PromotedInsertError::name_case_conflict(&twin.name, existing).into_response();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "mcp_name_case_conflict", "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("io.acme/tool"),
+            "{body}"
+        );
+
+        // The recorded spelling promotes a new version.
+        let same = copy("io.acme/tool", "2.0.0");
+        insert_promoted_artifact_row(
+            &pool,
+            Uuid::new_v4(),
+            target,
+            &same,
+            user,
+            None,
+            None,
+            Some(same.name.as_str()),
+        )
+        .await
+        .expect("the recorded spelling is not a twin of itself");
+        assert_eq!(stored("io.acme/tool").await, 1);
+
+        // Replication: the twin is stored as sent, then reported.
+        let replicated = copy("IO.ACME/tool", "3.0.0");
+        insert_promoted_artifact_row(
+            &pool,
+            replicated.id,
+            target,
+            &replicated,
+            user,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a replication path stores the twin");
+        let twins = crate::api::handlers::repositories::audit_replicated_case_twin(
+            &pool,
+            target,
+            &target_key,
+            user,
+            replicated.id,
+            &replicated.name,
+            "3.0.0",
+        )
+        .await;
+        assert_eq!(twins, ["io.acme/tool"]);
+        assert!(
+            crate::api::handlers::repositories::audit_replicated_case_twin(
+                &pool,
+                target,
+                &target_key,
+                user,
+                same.id,
+                "io.other/tool",
+                "1.0.0",
+            )
+            .await
+            .is_empty()
+        );
+
+        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::cleanup_user(&pool, user).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     // -----------------------------------------------------------------------
     // ensure_promotion_authorized (admin-only gate on /promote routes)
@@ -3226,8 +3495,8 @@ mod tests {
             passed,
             action: action.to_string(),
             gate_name: "test-gate".to_string(),
-            health_score: 42,
-            health_grade: "D".to_string(),
+            health_score: Some(42),
+            health_grade: Some("D".to_string()),
             violations,
             component_scores: ComponentScores {
                 security: Some(50),
@@ -4484,6 +4753,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stream_copy_artifact_is_refused_at_the_disk_block_threshold_5191() {
+        let source = ChunkedSource {
+            payload: Bytes::from_static(b"bytes"),
+            missing: false,
+        };
+        let target = CapturingTarget::default();
+        crate::services::quota::disk::block_for_tests(true);
+        let err = stream_copy_artifact(&source, &target, "rpm/repo/pkg.rpm")
+            .await
+            .expect_err("blocked: no copy");
+        crate::services::quota::disk::block_for_tests(false);
+        let AppError::QuotaRefused(ref refusal) = err else {
+            panic!("want the disk refusal, got {err:?}");
+        };
+        assert_eq!(refusal.code(), "DISK_THRESHOLD_EXCEEDED");
+        assert!(
+            target.received.lock().unwrap().is_empty(),
+            "nothing written"
+        );
+        // The bulk path reports the item as refused for disk, by code.
+        let msg = bulk_copy_failure_message(&err);
+        assert!(msg.starts_with("server storage nearly full"), "{msg}");
+        assert!(msg.ends_with("(DISK_THRESHOLD_EXCEEDED)"), "{msg}");
+        // Any other copy error keeps the generic message.
+        assert!(
+            !bulk_copy_failure_message(&AppError::Internal("x".into())).contains("DISK_THRESHOLD")
+        );
+        // Unblocked, the copy goes through.
+        stream_copy_artifact(&source, &target, "rpm/repo/pkg.rpm")
+            .await
+            .expect("copies once freed");
+    }
+
+    #[tokio::test]
     async fn test_stream_copy_artifact_propagates_source_not_found() {
         // A missing source object must surface as AppError::NotFound from
         // get_stream (the storage NotFound contract, #1016) and never reach
@@ -5055,6 +5358,88 @@ mod tests {
             }
 
             cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #6549: a copy arriving by promotion is pushed to the target's
+        /// subscribed peers right away, on both promote routes, like an upload.
+        #[tokio::test]
+        async fn test_promote_queues_push_to_subscribed_peers_6549() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr6549-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr6549-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "c6549-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "c6549-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "c6549").await;
+            let peer = tdh::subscribe_push_peer(&pool, tgt, "promote-6549").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+
+            let single = make_artifact(&pool, src, &storage, "c6549a").await;
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), single)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("single promote");
+            assert!(res.0.promoted, "{:?}", res.0.message);
+
+            let bulk = make_artifact(&pool, src, &storage, "c6549b").await;
+            let res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote");
+            assert_eq!(res.0.promoted, 1, "{:?}", res.0.results);
+
+            let mut expected: Vec<String> =
+                sqlx::query_scalar("SELECT path FROM artifacts WHERE id = ANY($1)")
+                    .bind(vec![single, bulk])
+                    .fetch_all(&pool)
+                    .await
+                    .expect("source paths");
+            expected.sort();
+            let queued = tdh::queued_push_paths(&pool, peer, tgt).await;
+            tdh::delete_push_peer(&pool, peer).await;
+            cleanup(&pool, &[src, tgt], user).await;
+            assert_eq!(
+                queued, expected,
+                "both promoted copies must be queued for the peer"
+            );
+        }
+
+        /// #6549: the approval execute path is the third promote route and
+        /// announces its copy through the same helper.
+        #[test]
+        fn every_promote_route_announces_its_copy_6549() {
+            let promotion = include_str!("promotion.rs");
+            for handler in [
+                "pub async fn promote_artifact(",
+                "pub async fn promote_artifacts_bulk(",
+            ] {
+                let body = handler_source_body(promotion, handler);
+                assert!(body.contains("announce_promoted_copy("), "{handler}");
+            }
+            let approval = include_str!("approval.rs");
+            let body = handler_source_body(approval, "pub async fn approve_promotion(");
+            assert!(body.contains("announce_promoted_copy("));
         }
 
         /// #5153 finding 5: `promote:artifacts` does not include deciding for the

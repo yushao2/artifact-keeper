@@ -168,6 +168,11 @@ impl AuditAction {
             | AuditAction::DebianBackfillRun
             | AuditAction::CacheSeeded
             | AuditAction::ConfigImported
+            | AuditAction::GroupCreated
+            | AuditAction::GroupUpdated
+            | AuditAction::GroupDeleted
+            | AuditAction::GroupMembersAdded
+            | AuditAction::GroupMembersRemoved
             | AuditAction::RepositoryAllowlistChanged
             | AuditAction::QuarantineReleased
             | AuditAction::FindingAcknowledged
@@ -211,6 +216,7 @@ impl AuditAction {
             | AuditAction::McpServerApproved
             | AuditAction::McpServerReopened
             | AuditAction::McpServerContentDrift
+            | AuditAction::McpNameCaseTwinReplicated
             | AuditAction::McpCapabilitiesIngested
             | AuditAction::McpToolsDrift
             | AuditAction::McpNamespaceGranted
@@ -523,6 +529,19 @@ pub mod details {
         /// mode before and after (`online` / `cache_only`).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub upstream_mode_change: Option<UpstreamModeChangeAudit>,
+        /// An upstream-limits change on `PUT .../upstream-limits` (#6400):
+        /// both limits before and after (`null` is no limit).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub upstream_limits_change: Option<UpstreamLimitsChangeAudit>,
+    }
+
+    /// Before/after of a Remote's upstream limits (#6400).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct UpstreamLimitsChangeAudit {
+        pub previous_max_object_bytes: Option<u64>,
+        pub max_object_bytes: Option<u64>,
+        pub previous_bytes_per_day: Option<u64>,
+        pub bytes_per_day: Option<u64>,
     }
 
     /// Before/after of a Remote's upstream mode (#5282).
@@ -577,6 +596,9 @@ pub mod details {
         pub severity_threshold: String,
         /// `fail_open` / `fail_closed` / `record_only`.
         pub proxy_scan_action: String,
+        /// Numeric CVSS threshold of the proxy scan gate (#5263); `null`
+        /// when the repository has none.
+        pub cvss_threshold: Option<crate::models::security::CvssScore>,
     }
 
     /// The prior policy and the actor's tier for one age-gate policy change.
@@ -1371,6 +1393,7 @@ mod tests {
             upstream_auth_change: None,
             age_gate_change: None,
             upstream_mode_change: None,
+            upstream_limits_change: None,
         };
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["key"], "maven-releases");

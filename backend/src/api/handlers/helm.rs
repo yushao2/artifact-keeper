@@ -552,8 +552,9 @@ async fn index_yaml(
             }
         }
 
-        // A member that failed is a 502 above (#4192), unless the virtual
-        // allows partial merges: then the index is marked as such.
+        // An unavailable member is left out and the index marked partial
+        // (#5621); a member whose index does not parse is a 502 above unless
+        // the virtual allows partial merges (#4192).
         return remote_indexes
             .partial
             .apply(build_index_response(all_charts, None));
@@ -797,6 +798,13 @@ async fn download_chart_via_index(
         // A denied member is simply skipped, indistinguishable from a miss.
         let members =
             proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members).await?;
+        // #5810: the virtual's member-fallback policy.
+        let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
+        // #6417: whether a member could not answer (an upstream 5xx, a
+        // transport failure or timeout, an open circuit, a storage fault), as
+        // opposed to not having the chart. When no member serves, "not found"
+        // is unknowable and the walk answers the retryable 503 (#5504).
+        let mut unavailable = false;
         for member in &members {
             if member.repo_type != RepositoryType::Remote {
                 // Hosted / staging member: check local storage.
@@ -827,7 +835,9 @@ async fn download_chart_via_index(
                         return Err(resp);
                     }
                     // Ordinary miss (404) or infrastructure failure: next member.
-                    Err(_) => {}
+                    Err(resp) => {
+                        unavailable |= proxy_helpers::is_transient_local_failure(&resp);
+                    }
                 }
                 continue;
             }
@@ -854,7 +864,17 @@ async fn download_chart_via_index(
                 Ok(response) => {
                     return Ok(Some(response));
                 }
-                Err(_) => {
+                // #5810: in strict mode a member that could not answer (its
+                // index or the chart) ends the walk with the retryable 503
+                // instead of letting a lower member serve.
+                Err(resp)
+                    if fallback.is_strict()
+                        && proxy_helpers::is_member_unavailable_response(&resp) =>
+                {
+                    return Err(proxy_helpers::member_unavailable_response());
+                }
+                Err(resp) => {
+                    unavailable |= proxy_helpers::is_member_unavailable_response(&resp);
                     tracing::debug!(
                         "helm index lookup miss for member '{}' chart '{}-{}'",
                         member.key,
@@ -864,10 +884,22 @@ async fn download_chart_via_index(
                 }
             }
         }
-        return Ok(None);
+        return chart_walk_miss(unavailable);
     }
 
     Ok(None)
+}
+
+/// The answer of a virtual chart walk no member served (#6417): the
+/// retryable 503 when a member could not answer, else `Ok(None)`, which the
+/// caller answers 404 "Chart not found".
+#[allow(clippy::result_large_err)]
+fn chart_walk_miss(unavailable: bool) -> Result<Option<Response>, Response> {
+    if unavailable {
+        Err(proxy_helpers::member_unavailable_response())
+    } else {
+        Ok(None)
+    }
 }
 
 async fn download_chart(
@@ -885,7 +917,9 @@ async fn download_chart(
 
     // Find artifact by filename pattern; helper escapes wildcards in `filename`.
     let artifact =
-        match proxy_helpers::find_local_by_filename_suffix(&state.db, repo.id, &filename).await? {
+        match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, &filename)
+            .await?
+        {
             Some(a) => a,
             None => {
                 // Not in local storage. On a remote/proxy (or virtual) repo, resolve
@@ -1089,12 +1123,21 @@ async fn upload_chart(
     // retry cannot collide with a half-finished predecessor in
     // `ensure_unique_artifact_path` and get a 409 it can never clear. An
     // orphaned object left in storage by an interrupted upload is overwritten
-    // by that retry -- the storage key is fully determined by chart name and
-    // version.
+    // by that retry -- the storage key is fully determined by the repository,
+    // chart name and version.
 
     // Stream the staged archive into the repo's StorageBackend, from local
     // scratch or by copying the object the backend already staged (#4990).
-    let storage_key = format!("helm/{}/{}/{}", chart_name, chart_version, filename);
+    // Repo-scoped on a shared cloud namespace (#5662), so two repositories
+    // holding the same chart version do not collide on one key; reads go
+    // through the row's storage_key, so legacy flat-key rows keep serving.
+    let key_scheme = crate::storage::StorageKeyScheme::from_env();
+    let storage_key = key_scheme.write_key(
+        &repo.storage_backend,
+        "helm",
+        repo.id,
+        &format!("{}/{}/{}", chart_name, chart_version, filename),
+    );
     let put = proxy_helpers::put_staged_body(
         &state,
         &repo,
@@ -1113,7 +1156,13 @@ async fn upload_chart(
     // through to a `{"saved":true}` reply while the prov is on the floor, and
     // must never leave behind a chart that advertises provenance it cannot
     // serve.
-    let prov_storage_key = format!("helm/{}/{}/{}", chart_name, chart_version, prov_filename);
+    // Repo-scoped beside its chart (#5662).
+    let prov_storage_key = key_scheme.write_key(
+        &repo.storage_backend,
+        "helm",
+        repo.id,
+        &format!("{}/{}/{}", chart_name, chart_version, prov_filename),
+    );
     let prov_put = match staged_prov {
         Some((prov, prov_digests)) => Some(
             proxy_helpers::put_staged_body(
@@ -1206,13 +1255,6 @@ async fn upload_chart(
     // through the pool, so it can only run once the rows are visible; metadata
     // recording is best-effort by contract.
     quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id).await;
-    crate::services::scanner_service::trigger_scan_on_upload(
-        &state.db,
-        state.scanner_service.clone(),
-        repo.id,
-        artifact_id,
-    )
-    .await;
 
     // Build metadata JSON including the full Chart.yaml data
     let helm_metadata = serde_json::json!({
@@ -1230,6 +1272,16 @@ async fn upload_chart(
     )
     .await;
 
+    // #5692: the scan reads the chart metadata above for declared dependencies,
+    // so enqueue it only once that write has landed.
+    crate::services::scanner_service::trigger_scan_on_upload(
+        &state.db,
+        state.scanner_service.clone(),
+        repo.id,
+        artifact_id,
+    )
+    .await;
+
     // Populate the package catalog so the chart appears on the Packages page.
     // The catalog is a derived index over artifacts; Helm previously never wrote
     // it, so charts were visible on Artifacts but absent from Packages. Matches
@@ -1237,6 +1289,7 @@ async fn upload_chart(
     crate::services::package_service::register_published_package_with_metadata(
         &state.db,
         &state.event_bus,
+        crate::services::package_service::PublishedArtifact::new(artifact_id, user_id),
         repo.id,
         chart_name,
         chart_version,
@@ -1403,11 +1456,32 @@ async fn delete_chart(
     // Soft-delete the chart together with its provenance: leaving an orphaned
     // .prov behind would let a later re-upload serve provenance for a chart it
     // does not describe.
-    sqlx::query("UPDATE artifacts SET is_deleted = true, updated_at = NOW() WHERE id = ANY($1)")
-        .bind(&artifact_ids)
-        .execute(&state.db)
+    let mut tx = state
+        .db
+        .begin()
         .await
         .map_err(crate::api::handlers::db_err)?;
+    // `is_deleted = false`: the ids were read outside this transaction, and a
+    // concurrent delete of the same chart must not fan out a second time
+    let deleted = sqlx::query(
+        "UPDATE artifacts SET is_deleted = true, updated_at = NOW() \
+         WHERE id = ANY($1) AND is_deleted = false",
+    )
+    .bind(&artifact_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(crate::api::handlers::db_err)?
+    .rows_affected();
+    if deleted > 0 {
+        // #6489: the peer, audit, event and search steps a per-artifact delete runs
+        let deleted_at = crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repo.id)
+            .await
+            .map_err(crate::api::handlers::db_err)?;
+        tx.commit().await.map_err(crate::api::handlers::db_err)?;
+        crate::services::lifecycle_service::finish_bulk_delete(&state, repo.id, deleted_at).await;
+    } else {
+        tx.commit().await.map_err(crate::api::handlers::db_err)?;
+    }
 
     // Update repository timestamp
     let _ = sqlx::query!(
@@ -1444,6 +1518,19 @@ async fn delete_chart(
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    /// #6417: a virtual chart walk no member served answers the retryable
+    /// 503 when a member could not answer, and leaves the 404 to the caller
+    /// otherwise.
+    #[test]
+    fn test_chart_walk_miss_6417() {
+        let down = chart_walk_miss(true).expect_err("an outage is an error");
+        assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(down.headers().contains_key(axum::http::header::RETRY_AFTER));
+        assert!(chart_walk_miss(false)
+            .expect("a miss is not an error")
+            .is_none());
+    }
 
     /// Build a gzip-compressed tar (`.tgz`) holding a single `path`/`body`
     /// entry, matching the on-disk layout the upload staging path reads.
@@ -2485,6 +2572,35 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         tdh::send(app, req).await
     }
 
+    /// #5662: the same signed chart version (chart and `.prov`) uploads into
+    /// two Helm repositories on a shared cloud namespace (on main the second
+    /// answered 409).
+    #[tokio::test]
+    async fn same_chart_version_uploads_to_two_cloud_repositories_5662() {
+        let tgz = signed_chart_tgz();
+        tdh::assert_cloud_publish_is_repo_scoped(tdh::CloudPublishCase {
+            format: "helm",
+            key_prefix: "helm",
+            router: super::router,
+            publish: &|key| {
+                vec![tdh::post(
+                    format!("/{key}/api/charts"),
+                    "multipart/form-data; boundary=BOUNDARY",
+                    multipart_body(
+                        "BOUNDARY",
+                        &[
+                            ("chart", "provchart-0.1.0.tgz", &tgz),
+                            ("prov", "provchart-0.1.0.tgz.prov", REAL_PROV),
+                        ],
+                    ),
+                )]
+            },
+            download: &|key| tdh::get(format!("/{key}/charts/provchart-0.1.0.tgz")),
+            expected: &tgz,
+        })
+        .await;
+    }
+
     // -----------------------------------------------------------------------
     // cm-push default URL shape (#2941)
     // -----------------------------------------------------------------------
@@ -2571,7 +2687,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         let (status, body) = upload_parts(&f, parts).await;
         assert_eq!(
             status,
-            StatusCode::INSUFFICIENT_STORAGE,
+            StatusCode::FORBIDDEN,
             "{}",
             String::from_utf8_lossy(&body)
         );
@@ -3042,6 +3158,62 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         }
 
         f.teardown().await;
+    }
+
+    /// #6489: the native delete runs the per-artifact delete's remaining
+    /// steps, one `ARTIFACT_DELETED` audit row per removed row here, and
+    /// leaves no pending fan-out behind
+    #[tokio::test]
+    async fn test_helm_delete_chart_audits_each_removed_row_6489() {
+        let Some(f) = tdh::Fixture::setup("local", "helm").await else {
+            return;
+        };
+        let tgz = signed_chart_tgz();
+        let (status, _) = upload_parts(
+            &f,
+            &[
+                ("chart", "provchart-0.1.0.tgz", &tgz),
+                ("prov", "provchart-0.1.0.tgz.prov", REAL_PROV),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("chart rows");
+
+        let app = f.router_with_auth(super::router());
+        let req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/{}/api/charts/provchart/0.1.0", f.repo_key))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = tdh::send(app, req).await;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE action = 'ARTIFACT_DELETED' AND resource_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_one(&f.pool)
+        .await
+        .expect("audit rows");
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("pending fan-outs");
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids.len(), 2, "the chart and its provenance");
+        assert_eq!(audited, 2, "one ARTIFACT_DELETED row per removed row");
+        assert_eq!(pending, 0, "the fan-out finished");
     }
 
     #[tokio::test]
@@ -4635,12 +4807,13 @@ mod virtual_member_authz_tests {
     }
 }
 
-/// #4192 / #4508: a Remote member of a virtual Helm repository whose
-/// `index.yaml` cannot be fetched or parsed, or that does not answer within
-/// the member deadline, fails the merged index loudly (502 naming the member)
-/// instead of serving an index that silently lacks the member. A member that
-/// answers 404 publishes nothing and is not a failure; a virtual that opted
-/// into partial merges serves the rest, marked partial and uncacheable.
+/// #4192 / #4508 / #5621: a Remote member of a virtual Helm repository whose
+/// `index.yaml` does not parse fails the merged index loudly (502 naming the
+/// member) unless the virtual opted into partial merges. A member that is
+/// unavailable (5xx, the member deadline) is left out and the index served
+/// marked partial and uncacheable, or a 503 with `Retry-After` when no member
+/// answered. A member that answers 404 or another permanent 4xx publishes
+/// nothing and is not a failure.
 #[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod virtual_member_failure_tests {
@@ -4745,42 +4918,125 @@ mod virtual_member_failure_tests {
         upstream(ResponseTemplate::new(200).set_body_string(GOOD_INDEX)).await
     }
 
-    /// #4192: a member answering 500 or a document that does not parse fails
-    /// the merged index with 502 naming that member, by default.
-    #[tokio::test]
-    async fn failed_member_fails_the_merged_index_by_default_4192() {
-        let Some(pool) = tdh::try_pool().await else {
-            return;
-        };
-        for bad in [
-            ResponseTemplate::new(500),
-            ResponseTemplate::new(200).set_body_string("entries: [this is: not an index"),
-        ] {
-            let good = good_upstream().await;
-            let bad = upstream(bad).await;
-            let rig = Rig::new(pool.clone(), &[good.uri(), bad.uri()]).await;
-            let (status, body, _) = rig.index().await;
-            let bad_key = rig.member_keys[1].clone();
-            rig.cleanup().await;
-
-            let body = String::from_utf8_lossy(&body);
-            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-            assert!(
-                body.contains(&bad_key),
-                "the 502 must name the member: {body}"
-            );
-        }
+    fn unparseable() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_string("entries: [this is: not an index")
     }
 
-    /// #4192: with `virtual_metadata_partial` the healthy members are served,
-    /// the missing member is named, and the response is not cacheable.
+    fn assert_partial(headers: &HeaderMap, missing: &str) {
+        assert_eq!(
+            headers
+                .get("x-ak-partial-members")
+                .and_then(|v| v.to_str().ok()),
+            Some(missing)
+        );
+        assert_eq!(
+            headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(headers.get(axum::http::header::WARNING).is_some());
+        assert!(headers.get(axum::http::header::ETAG).is_none());
+    }
+
+    /// #4192: a member whose document does not parse fails the merged index
+    /// with 502 naming that member, by default. (Before #5621 a member
+    /// answering 500 did too; it is now left out, see below.)
     #[tokio::test]
-    async fn failed_member_is_served_partial_when_the_virtual_allows_it_4192() {
+    async fn unparseable_member_fails_the_merged_index_by_default_4192() {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
         let good = good_upstream().await;
-        let bad = upstream(ResponseTemplate::new(500)).await;
+        let bad = upstream(unparseable()).await;
+        let rig = Rig::new(pool, &[good.uri(), bad.uri()]).await;
+        let (status, body, _) = rig.index().await;
+        let bad_key = rig.member_keys[1].clone();
+        rig.cleanup().await;
+
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(
+            body.contains(&bad_key),
+            "the 502 must name the member: {body}"
+        );
+    }
+
+    /// #5621: a member answering 503 in front of a healthy one is left out:
+    /// the healthy member's charts are served, marked partial and
+    /// uncacheable, without `virtual_metadata_partial`.
+    #[tokio::test]
+    async fn unavailable_member_is_left_out_and_marked_partial_5621() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let bad = upstream(ResponseTemplate::new(503)).await;
+        let good = good_upstream().await;
+        let rig = Rig::new(pool, &[bad.uri(), good.uri()]).await;
+        let (status, body, headers) = rig.index().await;
+        let bad_key = rig.member_keys[0].clone();
+        rig.cleanup().await;
+
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("alpha"), "{body}");
+        assert_partial(&headers, &bad_key);
+    }
+
+    /// #5621: a member answering a permanent 401/403/451 is a miss, as in the
+    /// artifact walk (#5504): the healthy member is served complete.
+    #[tokio::test]
+    async fn permanently_refusing_member_is_a_miss_5621() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        for code in [401, 403, 451] {
+            let refusing = upstream(ResponseTemplate::new(code)).await;
+            let good = good_upstream().await;
+            let rig = Rig::new(pool.clone(), &[refusing.uri(), good.uri()]).await;
+            let (status, body, headers) = rig.index().await;
+            rig.cleanup().await;
+
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::OK, "{code}: {body}");
+            assert!(body.contains("alpha"), "{code}: {body}");
+            assert!(
+                headers.get("x-ak-partial-members").is_none(),
+                "{code}: a permanent answer is not a partial merge"
+            );
+        }
+    }
+
+    /// #5621: with no member able to answer, the index is a retryable 503
+    /// with `Retry-After`, never a 502 or an empty index.
+    #[tokio::test]
+    async fn only_unavailable_members_answer_503_5621() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let bad = upstream(ResponseTemplate::new(503)).await;
+        let rig = Rig::new(pool, &[bad.uri()]).await;
+        let (status, body, headers) = rig.index().await;
+        rig.cleanup().await;
+
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            headers.get(axum::http::header::RETRY_AFTER).is_some(),
+            "the 503 must carry Retry-After"
+        );
+    }
+
+    /// #4192: with `virtual_metadata_partial` a member whose document does
+    /// not parse is left out: the healthy members are served, the missing
+    /// member is named, and the response is not cacheable.
+    #[tokio::test]
+    async fn unparseable_member_is_served_partial_when_the_virtual_allows_it_4192() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let good = good_upstream().await;
+        let bad = upstream(unparseable()).await;
         let rig = Rig::new(pool, &[good.uri(), bad.uri()]).await;
         rig.allow_partial().await;
         let (status, body, headers) = rig.index().await;
@@ -4790,19 +5046,7 @@ mod virtual_member_failure_tests {
         let body = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("alpha"), "{body}");
-        assert_eq!(
-            headers
-                .get("x-ak-partial-members")
-                .and_then(|v| v.to_str().ok()),
-            Some(bad_key.as_str())
-        );
-        assert_eq!(
-            headers
-                .get(axum::http::header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("no-store")
-        );
-        assert!(headers.get(axum::http::header::WARNING).is_some());
+        assert_partial(&headers, &bad_key);
     }
 
     /// #4192: a member that answers 404 publishes no index; that is not a
@@ -4824,39 +5068,69 @@ mod virtual_member_failure_tests {
         assert!(headers.get("x-ak-partial-members").is_none());
     }
 
-    /// #4508: a member that does not answer within the member deadline fails
-    /// the merged index with 502 naming it, promptly, instead of holding the
-    /// request for the upstream's full timeout (which outlasts a reverse
-    /// proxy's and turns into a 504).
+    /// #4508 / #5621: a member that does not answer within the member
+    /// deadline is left out promptly, instead of holding the request for the
+    /// upstream's full timeout (which outlasts a reverse proxy's and turns
+    /// into a 504); the healthy member is served, marked partial.
     #[tokio::test]
-    async fn stalled_member_fails_within_the_deadline_4508() {
+    async fn stalled_member_is_left_out_within_the_deadline_5621() {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
         let good = good_upstream().await;
-        let stalled = upstream(
-            ResponseTemplate::new(200)
-                .set_body_string(GOOD_INDEX)
-                .set_delay(std::time::Duration::from_secs(5)),
-        )
-        .await;
+        let stalled = tdh::SilentUpstream::start().await;
         let rig = Rig::new(pool, &[good.uri(), stalled.uri()]).await;
         let started = std::time::Instant::now();
-        let (status, body, _) = crate::api::handlers::proxy_helpers::with_virtual_member_deadline(
-            std::time::Duration::from_millis(300),
-            rig.index(),
-        )
-        .await;
+        let (status, body, headers) =
+            crate::api::handlers::proxy_helpers::with_virtual_member_deadline(
+                // #5823: generous, so the healthy member (an immediate local
+                // answer) is always inside it; the stalled member never answers.
+                std::time::Duration::from_secs(5),
+                rig.index(),
+            )
+            .await;
         let elapsed = started.elapsed();
         let stalled_key = rig.member_keys[1].clone();
         rig.cleanup().await;
 
         let body = String::from_utf8_lossy(&body);
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        assert!(body.contains(&stalled_key), "{body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("alpha"), "{body}");
+        assert_partial(&headers, &stalled_key);
         assert!(
-            elapsed < std::time::Duration::from_secs(3),
+            elapsed < std::time::Duration::from_secs(15),
             "the deadline must bound the wait: took {elapsed:?}"
         );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod hosted_serve_verification_4989_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    /// #4989 (#4323 remainder): the hosted Helm chart download
+    /// (`serve_local_artifact`) verifies the stored bytes against the row. A corrupt object is the 502 `STORED_OBJECT_INTEGRITY` with none of
+    /// its bytes, not a 200 under the checksum it was uploaded with.
+    #[tokio::test]
+    async fn hosted_download_refuses_a_corrupt_object_4989() {
+        let Some(fx) = tdh::Fixture::setup("local", "helm").await else {
+            return;
+        };
+        tdh::seed_corrupt_artifact(
+            &fx,
+            "v4989-0.1.0.tgz",
+            "v4989",
+            "0.1.0",
+            "application/gzip",
+            b"stored bytes 4989",
+            b"stored bytes 498X",
+        )
+        .await;
+        let key = fx.repo_key.clone();
+        let send = |req| tdh::send(fx.router_with_auth(super::router()), req);
+        let (get_0, body_0) = send(tdh::get(format!("/{key}/charts/v4989-0.1.0.tgz"))).await;
+        fx.teardown().await;
+        tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
     }
 }

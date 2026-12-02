@@ -112,10 +112,22 @@ use std::path::{Path, PathBuf};
 /// PyPI JSON index, ...), reads the answer once under `FILL_JSON_MAX` (8 MiB).
 /// Artifact bodies on the same path are drained frame by frame, never
 /// buffered. New file mcp_resolver.rs: 1, total 32 -> 33.
+///
+/// Reconciliation (#5820): #5778 (#5631) reads the upstream npm audit
+/// advisories through `post_json_uncached_capped` instead of a hand-rolled
+/// capped `axum::body::to_bytes`, so npm.rs drops one exempt site.
+/// Phase progress: npm.rs 6 -> 5, total 33 -> 32.
+///
+/// #5005 (#6586): synthesised Remote conda shards replay a failed synthesis's
+/// local error response (a one-line body, mostly from map_proxy_error, read
+/// once under a 64 KiB bound) to each waiting request; it never touches an
+/// upstream body, an artifact or a metadata document. New file conda/shard_synth.rs: 1,
+/// total 32 -> 33.
 const ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/handlers/conda/merge_gate.rs", 1),
+    ("src/api/handlers/conda/shard_synth.rs", 1),
     ("src/api/handlers/goproxy.rs", 1),
-    ("src/api/handlers/npm.rs", 6),
+    ("src/api/handlers/npm.rs", 5),
     ("src/api/handlers/oci_v2.rs", 2),
     ("src/api/handlers/plugins.rs", 2),
     ("src/api/handlers/proxy_helpers.rs", 2),
@@ -487,7 +499,9 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
          + the /v2/token form peek (#4020, rate_limit.rs +1) \
          + the virtual conda merge error replay (#4608, merge_gate.rs +1) \
          + the OCI completion retry replay (#4902, oci_v2.rs +1) \
-         + the MCP resolver's capped metadata read (#5253, mcp_resolver.rs +1); \
+         + the MCP resolver's capped metadata read (#5253, mcp_resolver.rs +1) \
+         + the npm audit read through the proxy's capped helper (#5778, npm.rs -1) \
+         + the conda shard synthesis error replay (#5005, shard_synth.rs +1); \
          got {total}"
     );
 }
@@ -546,12 +560,35 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
 /// GHSA-9f9r-c4w8-rjv9: Git LFS `upload_object` now streams through
 /// `stage_stream_content_addressed` + `put_stream`, so the gitlfs.rs row is
 /// removed.
+///
+/// #5364: the hosted Conan recipe and package file uploads stage their body
+/// through `GenericStagedBody::stage_for_repo` + `put_staged_body` (only a
+/// bounded `conanmanifest.txt` is read back for the revision admission), so
+/// the conan.rs row is removed.
+///
+/// #5074 / #5117: the hosted protobuf (BSR) `upload` handler takes `body: Bytes`
+/// because it serves both Connect unary codecs from one handler, and a unary
+/// Connect request is ONE message: the binary codec (`application/proto`, what
+/// the buf CLI sends) cannot be decoded from a partial body, and the JSON codec
+/// was already buffered whole by axum's `Json` extractor on this route before
+/// #5074 (it never appeared here only because the scan looks for `body: Bytes`).
+/// The module's files are then built into one tar.gz bundle that is hashed for
+/// the commit and b5 digests before `storage.put`, so there is no stream to
+/// pass through. It is bounded and gated:
+///   * a hard 256 MiB `DefaultBodyLimit` on the two Upload routes only (every
+///     other BSR route is capped at 4 MiB), the same cap the route had before;
+///   * every `/proto` POST passes the visibility middleware's write gate, and
+///     the handler requires the `write:artifacts` scope
+///     (`require_auth_basic_scope`) before a binary body is decoded and before
+///     anything is stored; the storage quotas are admitted before the put;
+///   * a stored bundle is only ever read back under the shared ingest
+///     extraction permit and byte budget (`with_ingest_extraction`,
+///     `bounded_archive`).
 const RAW_BODY_BLOB_ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/handlers/cocoapods.rs", 1),
     ("src/api/handlers/composer.rs", 1),
-    ("src/api/handlers/conan.rs", 2),
-    ("src/api/handlers/debian.rs", 1),
     ("src/api/handlers/goproxy.rs", 2),
+    ("src/api/handlers/protobuf.rs", 1),
     ("src/api/handlers/proxy_helpers.rs", 1),
     ("src/api/handlers/sbt.rs", 1),
     ("src/api/handlers/vscode.rs", 1),

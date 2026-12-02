@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
-use crate::models::security::{RawFinding, RawPackage, Severity};
+use crate::models::security::{CvssAssessment, CvssScore, RawFinding, RawPackage, Severity};
 use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
@@ -83,16 +83,139 @@ pub struct GrypeVulnerability {
     pub fix: Option<GrypeFix>,
     #[serde(default)]
     pub urls: Option<Vec<String>>,
+    /// The CVSS assessments on the matched advisory record (#5263). Often
+    /// empty for a distro advisory, whose scores sit on the NVD record under
+    /// `relatedVulnerabilities` instead.
+    #[serde(default, deserialize_with = "deserialize_cvss_list")]
+    pub cvss: Vec<GrypeCvss>,
 }
 
-/// A cross-referenced vulnerability id Grype attaches to a primary match.
-/// We only care about the `id` (the alias identifier); the `namespace`
-/// field is captured for completeness but unused.
+/// A cross-referenced vulnerability Grype attaches to a primary match: the
+/// alias `id`, and the CVSS assessments that record carries (#5263). The
+/// `namespace` field is captured for completeness but unused.
 #[derive(Debug, Deserialize)]
 pub struct GrypeRelatedVulnerability {
     pub id: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_cvss_list")]
+    pub cvss: Vec<GrypeCvss>,
+}
+
+/// One CVSS assessment on a Grype advisory record (#5263), e.g.
+/// `{"source": "nvd@nist.gov", "type": "Primary", "version": "3.1",
+/// "vector": "CVSS:3.1/AV:N/...", "metrics": {"baseScore": 9.8, ...}}`.
+///
+/// Every field is optional: `source` and `type` are absent from older Grype
+/// releases and from some providers, and an entry with no readable
+/// `baseScore` is skipped, not an error.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GrypeCvss {
+    #[serde(default, deserialize_with = "deserialize_cvss_text")]
+    pub source: Option<String>,
+    /// `Primary` (the advisory database's own analysis) or `Secondary` (the
+    /// CNA's or vendor's).
+    #[serde(default, rename = "type", deserialize_with = "deserialize_cvss_text")]
+    pub assessment_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_cvss_text")]
+    pub version: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_cvss_text")]
+    pub vector: Option<String>,
+    #[serde(default)]
+    pub metrics: Option<GrypeCvssMetrics>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GrypeCvssMetrics {
+    #[serde(default, rename = "baseScore")]
+    pub base_score: Option<f64>,
+}
+
+/// Descriptive metadata cannot invalidate a usable base score.
+fn deserialize_cvss_text<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().map(str::to_owned))
+}
+
+/// Read a `cvss` array without ever failing the report it is nested in
+/// (#5263). Scores refine a verdict; they must not be able to turn a scan
+/// that completed into a parse failure, as one string-shaped license once did
+/// (see [`GrypeLicense`]). So `null`, a non-array and an entry of an
+/// unexpected shape all read as "no assessment" for that entry, and the
+/// finding is then graded as unscored.
+fn deserialize_cvss_list<'de, D>(deserializer: D) -> std::result::Result<Vec<GrypeCvss>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let serde_json::Value::Array(entries) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+impl GrypeCvss {
+    /// This entry as a graded assessment, with Grype's primary/secondary
+    /// mark for [`CvssAssessment::prefer`]. `None` when it has no base score
+    /// in `0.0..=10.0`.
+    fn assessment(&self) -> Option<(Option<bool>, CvssAssessment)> {
+        let score = CvssScore::from_f64(self.metrics.as_ref()?.base_score?)?;
+        let primary = self.assessment_type.as_deref().and_then(|t| {
+            match t.trim().to_ascii_lowercase().as_str() {
+                "primary" => Some(true),
+                "secondary" => Some(false),
+                _ => None,
+            }
+        });
+        // Descriptive text only. A NUL byte cannot be stored in a `TEXT`
+        // column and would fail the whole findings batch, so such a value is
+        // dropped; the score it describes is kept.
+        let text = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.contains('\0'))
+                .map(str::to_string)
+        };
+        Some((
+            primary,
+            CvssAssessment {
+                score,
+                version: text(&self.version),
+                vector: text(&self.vector),
+                source: text(&self.source),
+            },
+        ))
+    }
+}
+
+/// The CVSS assessment a Grype match is graded by (#5263).
+///
+/// Which RECORD: the matched advisory record's own assessments when it has
+/// any, since that is the record Grype matched the package against;
+/// otherwise the assessments on its related records taken together (for a
+/// distro advisory, the NVD entry of the same CVE; for a GHSA with no score
+/// of its own, its CVE). Which ASSESSMENT within those: see
+/// [`CvssAssessment::prefer`]. `None` when no record carries a usable score.
+fn preferred_cvss(
+    vulnerability: &GrypeVulnerability,
+    related: &[GrypeRelatedVulnerability],
+) -> Option<CvssAssessment> {
+    CvssAssessment::prefer(vulnerability.cvss.iter().filter_map(GrypeCvss::assessment)).or_else(
+        || {
+            CvssAssessment::prefer(
+                related
+                    .iter()
+                    .flat_map(|r| r.cvss.iter())
+                    .filter_map(GrypeCvss::assessment),
+            )
+        },
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +359,73 @@ fn classify_grype_spawn_error(err: &std::io::Error) -> AppError {
         )
     } else {
         AppError::Internal(format!("Failed to execute Grype: {}", err))
+    }
+}
+
+/// Why a scan that needs grype fails on an instance without it. The scan is
+/// `failed`, never clean.
+pub(crate) const GRYPE_NOT_INSTALLED: &str =
+    "grype is not installed on this instance, so it runs no grype scan. Run the \
+     scans on scan workers built from the artifact-keeper-backend -scanner image \
+     (SCAN_QUEUE_ENABLED), or use that image here";
+
+#[cfg(windows)]
+const GRYPE_EXECUTABLE: &str = "grype.exe";
+#[cfg(not(windows))]
+const GRYPE_EXECUTABLE: &str = "grype";
+
+/// The `grype` executable a `PATH` value resolves to, found without running
+/// anything. Empty entries are skipped: they would mean the working directory.
+pub(crate) fn find_grype(path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(GRYPE_EXECUTABLE))
+        .find(|candidate| is_executable(candidate))
+}
+
+/// [`find_grype`] on this process's `PATH`.
+pub fn grype_on_path() -> Option<PathBuf> {
+    find_grype(std::env::var_os("PATH").as_deref())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// What to tell the operator at startup when grype is not installed, and
+/// whether it is an error. `None` when it is installed.
+pub fn grype_absence_notice(
+    installed: bool,
+    scan_queue_enabled: bool,
+    scan_worker_enabled: bool,
+) -> Option<(bool, &'static str)> {
+    match (installed, scan_queue_enabled, scan_worker_enabled) {
+        (true, _, _) => None,
+        (false, false, _) => Some((
+            true,
+            "grype is not installed and SCAN_QUEUE_ENABLED is off: every scan that needs \
+             grype fails on this instance. Use the artifact-keeper-backend -scanner image, \
+             or turn the scan queue on and run scan workers on that image",
+        )),
+        (false, true, true) => Some((
+            true,
+            "grype is not installed but this instance drains the scan queue \
+             (SCAN_WORKER_ENABLED): its scan jobs fail. Run the scan workers on the \
+             artifact-keeper-backend -scanner image and set SCAN_WORKER_ENABLED=false here",
+        )),
+        (false, true, false) => Some((
+            false,
+            "grype is not installed: hosted scans go to the scan queue for the workers. \
+             Proxy scans the queue cannot carry (OCI images, catalog rescans, OS package \
+             pins, fail_closed fills that are not cached) fail closed on this instance",
+        )),
     }
 }
 
@@ -660,6 +850,9 @@ pub struct GrypeScanner {
     /// TTL (seconds) for the per-repo scan token (config
     /// `scan_token_ttl_seconds`). Only consulted when a minter is wired.
     scan_token_ttl_seconds: i64,
+    /// The grype executable found on `PATH` at construction. `None` means no
+    /// grype process is ever started.
+    binary: Option<PathBuf>,
 }
 
 struct LocalOciBlob {
@@ -954,7 +1147,27 @@ impl GrypeScanner {
             auth: None,
             scan_identity: None,
             scan_token_ttl_seconds: 300,
+            binary: grype_on_path(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_binary(mut self, binary: Option<PathBuf>) -> Self {
+        self.binary = binary;
+        self
+    }
+
+    fn installed_binary(&self) -> Result<&Path> {
+        self.binary
+            .as_deref()
+            .ok_or_else(|| AppError::Internal(GRYPE_NOT_INSTALLED.to_string()))
+    }
+
+    /// The binary as a probe argument. `None` when grype is not installed.
+    fn probe_binary(&self) -> Option<String> {
+        self.binary
+            .as_deref()
+            .map(|b| b.to_string_lossy().into_owned())
     }
 
     /// Attach a token minter so registry-mode scans of a known repository pull
@@ -1447,7 +1660,7 @@ impl GrypeScanner {
         auth_env: &[(&'static str, String)],
         excludes: &[&str],
     ) -> Result<GrypeRun> {
-        let mut command = tokio::process::Command::new("grype");
+        let mut command = tokio::process::Command::new(self.installed_binary()?);
         // `tokio::process::Command` defaults `kill_on_drop` to `false`. This
         // spawn runs inside a caller-supplied `tokio::time::timeout` (the
         // inline proxy gate's PROXY_SCAN_INLINE_BUDGET /
@@ -1499,10 +1712,12 @@ impl GrypeScanner {
         for pattern in excludes {
             command.args(["--exclude", pattern]);
         }
-        let output = command
-            .output()
-            .await
-            .map_err(|e| classify_grype_spawn_error(&e))?;
+        // #5942: bounded by SCANNER_PROCESS_TIMEOUT_SECS when set; past it
+        // the child is killed (kill_on_drop above).
+        let output =
+            crate::services::scanner_service::wait_scanner_process("grype", command.output())
+                .await?
+                .map_err(|e| classify_grype_spawn_error(&e))?;
 
         let report = parse_grype_output(
             output.status.success(),
@@ -1680,6 +1895,10 @@ impl GrypeScanner {
                         .as_ref()
                         .and_then(|u| u.first().cloned()),
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    // #5263: the score a numeric CVSS threshold grades this
+                    // finding by. `severity` above stays Grype's own label,
+                    // which need not agree with it.
+                    cvss: preferred_cvss(&m.vulnerability, &m.related_vulnerabilities),
                 }
             })
             .collect()
@@ -1890,6 +2109,10 @@ impl Scanner for GrypeScanner {
         true
     }
 
+    fn is_installed(&self) -> bool {
+        self.binary.is_some()
+    }
+
     /// Grype handles both filesystem-style artifacts (npm tarballs, PyPI
     /// wheels, lockfiles) via `dir:` mode and OCI / Docker images via
     /// `registry:` mode (#1160). The only artifacts we explicitly reject
@@ -1941,11 +2164,12 @@ impl Scanner for GrypeScanner {
     /// probe degrades to the bare CLI token (freshness falls back to the TTL),
     /// and a missing/unparseable CLI probe still returns `None`.
     async fn version(&self) -> Option<String> {
+        let binary = self.probe_binary()?;
         cached_cli_version(&self.cached_version, || async {
-            let raw = capture_cli_version("grype", &["--version"]).await?;
+            let raw = capture_cli_version(&binary, &["--version"]).await?;
             let cli = format_grype_version(&raw)?;
             let db_build = match crate::services::scanner_service::capture_cli_output_with_env(
-                "grype",
+                &binary,
                 &["db", "status"],
                 &grype_db_env(),
             )
@@ -1966,13 +2190,14 @@ impl Scanner for GrypeScanner {
     /// JSON form first and falls back to the text form for grype releases
     /// that predate `-o json`. `None` when no valid DB is installed.
     async fn vuln_db(&self) -> Option<crate::models::security::VulnDbProvenance> {
+        let binary = self.probe_binary()?;
         let raw = crate::services::scanner_service::cached_cli_version_with_hit_ttl(
             &self.cached_db_status,
             GRYPE_DB_STATUS_TTL,
             || async {
                 let env = grype_db_env();
                 match crate::services::scanner_service::capture_cli_output_with_env(
-                    "grype",
+                    &binary,
                     &["db", "status", "-o", "json"],
                     &env,
                 )
@@ -1981,7 +2206,7 @@ impl Scanner for GrypeScanner {
                     Some(json) => Some(json),
                     None => {
                         crate::services::scanner_service::capture_cli_output_with_env(
-                            "grype",
+                            &binary,
                             &["db", "status"],
                             &env,
                         )
@@ -2000,6 +2225,7 @@ impl Scanner for GrypeScanner {
         _metadata: Option<&ArtifactMetadata>,
         content: &Bytes,
     ) -> Result<ScanOutput> {
+        self.installed_binary()?;
         info!(
             "Starting Grype scan for artifact: {} ({})",
             artifact.name, artifact.id
@@ -2036,6 +2262,7 @@ impl Scanner for GrypeScanner {
         metadata: Option<&ArtifactMetadata>,
         content: &Bytes,
     ) -> Result<ScanOutput> {
+        self.installed_binary()?;
         self.scan_target_inner(target, metadata, content).await
     }
 }
@@ -2089,13 +2316,17 @@ impl GrypeScanner {
         // returned for clean artifacts (no matches) preserves the original
         // findings-only semantic, with `extract_dependencies_for_artifact`
         // falling through to Trivy's inventory.
-        Ok(ScanOutput {
+        let mut output = ScanOutput {
             findings,
             packages,
             scan_completeness: completeness_for(truncated),
             cataloged,
             vuln_db: None,
-        })
+        };
+        // #5236: what grype reported for an Alpine subpackage pin's synthetic
+        // origin record belongs to the subpackage.
+        crate::services::scanner_service::fold_apk_origin_record(&mut output, pin);
+        Ok(output)
     }
 
     async fn scan_target_inner(
@@ -2137,7 +2368,7 @@ impl GrypeScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::scanner_service::test_helpers::{assert_scan_failed, make_test_artifact};
+    use crate::services::scanner_service::test_helpers::make_test_artifact;
 
     fn make_artifact(name: &str, content_type: &str) -> Artifact {
         make_test_artifact(name, content_type, &format!("test/{}", name))
@@ -2478,7 +2709,8 @@ mod tests {
             "must request the cyclonedx BOM in the same invocation"
         );
         assert_eq!(
-            body.matches("Command::new(\"grype\")").count(),
+            body.matches("Command::new(self.installed_binary()?)")
+                .count(),
             1,
             "exactly one grype subprocess per scan"
         );
@@ -3643,6 +3875,7 @@ mod tests {
                     urls: Some(vec![
                         "https://nvd.nist.gov/vuln/detail/CVE-2023-99999".to_string()
                     ]),
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "vulnerable-pkg".to_string(),
@@ -3696,6 +3929,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "log4j-core".to_string(),
@@ -3737,6 +3971,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "some-lib".to_string(),
@@ -3784,6 +4019,7 @@ mod tests {
                     urls: Some(vec![
                         "https://github.com/advisories/GHSA-jf85-cpcp-j695".to_string()
                     ]),
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "lodash".to_string(),
@@ -3795,6 +4031,7 @@ mod tests {
                 related_vulnerabilities: vec![GrypeRelatedVulnerability {
                     id: "CVE-2019-10744".to_string(),
                     namespace: Some("nvd:cpe".to_string()),
+                    cvss: Vec::new(),
                 }],
             }],
         };
@@ -3830,6 +4067,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "log4j-core".to_string(),
@@ -3841,6 +4079,7 @@ mod tests {
                 related_vulnerabilities: vec![GrypeRelatedVulnerability {
                     id: "CVE-2021-45046".to_string(),
                     namespace: Some("nvd:cpe".to_string()),
+                    cvss: Vec::new(),
                 }],
             }],
         };
@@ -3862,6 +4101,7 @@ mod tests {
                 &[GrypeRelatedVulnerability {
                     id: "GHSA-dddd-eeee-ffff".to_string(),
                     namespace: None,
+                    cvss: Vec::new(),
                 }]
             ),
             "GHSA-aaaa-bbbb-cccc",
@@ -4004,6 +4244,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "openssl".to_string(),
@@ -4077,28 +4318,23 @@ mod tests {
         let artifact = make_artifact("pkg-1.0.0.tar.gz", "application/gzip");
         let content = Bytes::from_static(b"not a real archive");
 
-        // Impossible workspace path
-        let bad_ws = GrypeScanner::new("/dev/null/impossible-workspace".to_string());
+        // Impossible workspace path, with a binary so the scan gets that far
+        let bad_ws = GrypeScanner::new("/dev/null/impossible-workspace".to_string())
+            .with_binary(Some(PathBuf::from("/bin/false")));
         assert!(
             bad_ws.scan(&artifact, None, &content).await.is_err(),
             "scan() must return Err when workspace creation fails"
         );
 
-        // Missing grype binary (skip if grype is installed)
-        if std::process::Command::new("grype")
-            .arg("version")
-            .output()
-            .is_ok()
-        {
-            eprintln!("grype is installed, skipping unavailable-grype test");
-            return;
-        }
+        // Missing grype binary
         let dir = tempfile::tempdir().unwrap();
-        let no_grype = GrypeScanner::new(dir.path().to_string_lossy().to_string());
-        assert_scan_failed(
-            &no_grype.scan(&artifact, None, &content).await,
-            "Grype scan",
-        );
+        let no_grype =
+            GrypeScanner::new(dir.path().to_string_lossy().to_string()).with_binary(None);
+        let err = no_grype
+            .scan(&artifact, None, &content)
+            .await
+            .expect_err("scan() must return Err without grype");
+        assert!(err.to_string().contains(GRYPE_NOT_INSTALLED), "{err}");
     }
 
     /// A minimal but REAL Python wheel: a zip carrying a `.dist-info/METADATA`,
@@ -4190,6 +4426,87 @@ mod tests {
                 p
             );
         }
+    }
+
+    /// #5236, END-TO-END against the REAL grype binary: an Alpine subpackage
+    /// pin (`libcurl`, origin `curl`) is graded against its origin's NVD CPE
+    /// matches. With the one-record installed db grype 0.121.3 matched
+    /// nothing for `libcurl 8.14.1-r4` (its only CPE is `libcurl:libcurl`,
+    /// which the origin rewrite turns into `curl:curl`, not NVD's
+    /// `haxx:curl`) and 40 advisories for `curl`. Every finding names the
+    /// served package, and the synthetic origin record is in neither the
+    /// inventory nor the catalog.
+    ///
+    /// Skips when grype is not installed or has no vulnerability database,
+    /// like the other end-to-end tests here.
+    #[tokio::test]
+    async fn e2e_alpine_subpackage_is_graded_with_its_origin_cpes_5236() {
+        use crate::services::scanner_service::{
+            ComponentEcosystem, ExpectedComponent, OsPackageContext, OsRelease,
+        };
+        if std::process::Command::new("grype")
+            .arg("version")
+            .output()
+            .is_err()
+        {
+            eprintln!("grype not installed; skipping the Alpine subpackage test");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = GrypeScanner::new(dir.path().to_string_lossy().to_string());
+        let artifact = make_artifact("libcurl-8.14.1-r4.apk", "application/octet-stream");
+        let pin = ExpectedComponent::os_package(
+            ComponentEcosystem::Alpine,
+            "libcurl",
+            "8.14.1-r4",
+            OsPackageContext {
+                release: OsRelease::new("alpine", "3.22").expect("alpine 3.22"),
+                arch: "x86_64".to_string(),
+                source: Some("curl".to_string()),
+            },
+        )
+        .expect("pin");
+        let content = Bytes::from_static(b"\x1f\x8b(apk body)");
+
+        let output = match scanner
+            .scan_file_pinned(&artifact, &content, Some(&pin))
+            .await
+        {
+            Ok(output) => output,
+            Err(e) => {
+                eprintln!("grype present but the scan could not run ({e}); skipping");
+                return;
+            }
+        };
+
+        let cpe_cves: std::collections::BTreeSet<&str> = output
+            .findings
+            .iter()
+            .filter_map(|f| f.cve_id.as_deref())
+            .collect();
+        assert!(
+            cpe_cves.len() >= 10,
+            "libcurl 8.14.1-r4 must be graded against curl's NVD advisories; got {:?}",
+            output.findings
+        );
+        for f in &output.findings {
+            assert_eq!(
+                f.affected_component.as_deref(),
+                Some("libcurl"),
+                "a finding against the synthetic origin record names the served package: {f:?}"
+            );
+        }
+        assert!(
+            output.packages.iter().all(|p| p.name != "curl"),
+            "the synthetic origin record is not inventory: {:?}",
+            output.packages
+        );
+        let cataloged = output.cataloged.expect("grype reports its catalog");
+        assert!(
+            cataloged.iter().any(|c| c.name == "libcurl"),
+            "{cataloged:?}"
+        );
+        assert!(cataloged.iter().all(|c| c.name != "curl"), "{cataloged:?}");
     }
 
     /// #5262: syft rejects an exclusion that does not start with `./`, `*/`
@@ -4645,7 +4962,10 @@ mod tests {
             body
         );
         let spawns = include_str!("grype_scanner.rs")
-            .matches("tokio::process::Command::new(\"grype\")")
+            .matches(concat!(
+                "tokio::process::Command::new(",
+                "self.installed_binary()?)"
+            ))
             .count();
         assert_eq!(
             spawns, 1,
@@ -4851,6 +5171,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "log4j-core".to_string(),
@@ -4899,6 +5220,7 @@ mod tests {
                 description: None,
                 fix: None,
                 urls: None,
+                cvss: Vec::new(),
             },
             artifact: GrypeArtifact {
                 name: "lodash".to_string(),
@@ -4940,6 +5262,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "@types/node".to_string(),
@@ -4974,6 +5297,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "".to_string(),
@@ -5002,6 +5326,7 @@ mod tests {
                     description: None,
                     fix: None,
                     urls: None,
+                    cvss: Vec::new(),
                 },
                 artifact: GrypeArtifact {
                     name: "esoteric-pkg".to_string(),
@@ -5160,5 +5485,325 @@ mod tests {
         // Object form -> both fields preserved.
         assert_eq!(licenses[1].value.as_deref(), Some("MIT"));
         assert_eq!(licenses[1].spdx_expression.as_deref(), Some("MIT"));
+    }
+
+    // -----------------------------------------------------------------------
+    // CVSS assessments (#5263)
+    // -----------------------------------------------------------------------
+
+    fn cvss_findings(json: &str) -> Vec<RawFinding> {
+        let report: GrypeReport = serde_json::from_str(json).expect("report must parse");
+        GrypeScanner::convert_findings(&report)
+    }
+
+    #[test]
+    fn cvss_metadata_cannot_discard_a_valid_score() {
+        for metadata in [
+            serde_json::json!({"source": 42}),
+            serde_json::json!({"version": 3.1}),
+            serde_json::json!({"vector": []}),
+            serde_json::json!({"type": {"unexpected": true}}),
+            serde_json::json!({"source": "bad\u{0}text"}),
+        ] {
+            let mut entry = metadata;
+            entry["metrics"] = serde_json::json!({"baseScore": 9.8});
+            let parsed: GrypeCvss = serde_json::from_value(entry).unwrap();
+            let (_, assessment) = parsed.assessment().expect("valid score survives");
+            assert_eq!(assessment.score, CvssScore::from_f64(9.8).unwrap());
+        }
+    }
+
+    /// Grype's wire shape for a match with an NVD assessment on the matched
+    /// record: score, version, vector and source all reach the finding, and
+    /// the severity stays Grype's own label.
+    #[test]
+    fn test_cvss_assessment_is_read_from_the_matched_record() {
+        let findings = cvss_findings(
+            r#"{
+            "matches": [{
+                "vulnerability": {
+                    "id": "CVE-2024-0001",
+                    "severity": "High",
+                    "cvss": [{
+                        "source": "nvd@nist.gov",
+                        "type": "Primary",
+                        "version": "3.1",
+                        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+                        "metrics": {"baseScore": 7.5, "exploitabilityScore": 3.9, "impactScore": 3.6},
+                        "vendorMetadata": {}
+                    }]
+                },
+                "artifact": {"name": "openssl", "version": "3.0.0", "type": "deb"}
+            }]
+        }"#,
+        );
+        assert_eq!(findings[0].severity, Severity::High);
+        let cvss = findings[0].cvss.as_ref().expect("a scored finding");
+        assert_eq!(cvss.score, CvssScore::from_f64(7.5).unwrap());
+        assert_eq!(cvss.version.as_deref(), Some("3.1"));
+        assert_eq!(
+            cvss.vector.as_deref(),
+            Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H")
+        );
+        assert_eq!(cvss.source.as_deref(), Some("nvd@nist.gov"));
+    }
+
+    /// A distro advisory carries no score of its own; the NVD record of the
+    /// same CVE sits under `relatedVulnerabilities`. The finding keeps the
+    /// distro's label and takes the related record's score, which is exactly
+    /// the pair that need not agree.
+    #[test]
+    fn test_cvss_assessment_falls_back_to_related_records() {
+        let findings = cvss_findings(
+            r#"{
+            "matches": [{
+                "vulnerability": {"id": "CVE-2024-0002", "severity": "Low", "cvss": []},
+                "relatedVulnerabilities": [{
+                    "id": "CVE-2024-0002",
+                    "namespace": "nvd:cpe",
+                    "cvss": [{
+                        "source": "nvd@nist.gov",
+                        "type": "Primary",
+                        "version": "3.1",
+                        "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                        "metrics": {"baseScore": 9.8}
+                    }]
+                }],
+                "artifact": {"name": "libfoo", "version": "1.0", "type": "deb"}
+            }]
+        }"#,
+        );
+        assert_eq!(findings[0].severity, Severity::Low);
+        assert_eq!(
+            findings[0].cvss.as_ref().map(|c| c.score),
+            CvssScore::from_f64(9.8)
+        );
+    }
+
+    /// The matched record's own assessment wins over a related record's,
+    /// even a higher one: it is the record the package was matched against.
+    #[test]
+    fn test_cvss_matched_record_takes_precedence_over_related() {
+        let findings = cvss_findings(
+            r#"{
+            "matches": [{
+                "vulnerability": {
+                    "id": "GHSA-aaaa-bbbb-cccc",
+                    "severity": "High",
+                    "cvss": [{"version": "3.1", "metrics": {"baseScore": 7.1}}]
+                },
+                "relatedVulnerabilities": [{
+                    "id": "CVE-2024-0003",
+                    "cvss": [{"type": "Primary", "version": "3.1", "metrics": {"baseScore": 9.1}}]
+                }],
+                "artifact": {"name": "lodash", "version": "4.17.4", "type": "npm"}
+            }]
+        }"#,
+        );
+        assert_eq!(
+            findings[0].cvss.as_ref().map(|c| c.score),
+            CvssScore::from_f64(7.1)
+        );
+    }
+
+    /// Within one record: primary before secondary, then the newest CVSS
+    /// version, then the highest score.
+    #[test]
+    fn test_cvss_precedence_within_a_record() {
+        let pick = |entries: &str| {
+            let json = format!(
+                r#"{{"matches": [{{
+                    "vulnerability": {{"id": "CVE-2024-0004", "severity": "High", "cvss": {entries}}},
+                    "artifact": {{"name": "pkg", "version": "1.0", "type": "npm"}}
+                }}]}}"#
+            );
+            let cvss = cvss_findings(&json)[0].cvss.clone().expect("scored");
+            (cvss.score.as_f64(), cvss.version, cvss.source)
+        };
+
+        // NVD's primary 3.1 analysis wins over the CNA's secondary 4.0.
+        assert_eq!(
+            pick(
+                r#"[
+                {"source": "cna@example.org", "type": "Secondary", "version": "4.0", "metrics": {"baseScore": 9.3}},
+                {"source": "nvd@nist.gov", "type": "Primary", "version": "3.1", "metrics": {"baseScore": 7.5}}
+            ]"#
+            ),
+            (
+                7.5,
+                Some("3.1".to_string()),
+                Some("nvd@nist.gov".to_string())
+            )
+        );
+        // Same assessor: the newest version.
+        assert_eq!(
+            pick(
+                r#"[
+                {"type": "Primary", "version": "2.0", "metrics": {"baseScore": 10.0}},
+                {"type": "Primary", "version": "3.0", "metrics": {"baseScore": 8.8}},
+                {"type": "Primary", "version": "3.1", "metrics": {"baseScore": 8.1}}
+            ]"#
+            )
+            .0,
+            8.1
+        );
+        // Same assessor and version: the highest score.
+        assert_eq!(
+            pick(
+                r#"[
+                {"version": "3.1", "metrics": {"baseScore": 6.5}},
+                {"version": "3.1", "metrics": {"baseScore": 8.2}}
+            ]"#
+            )
+            .0,
+            8.2
+        );
+        // An unmarked assessment ranks between primary and secondary.
+        assert_eq!(
+            pick(
+                r#"[
+                {"type": "Secondary", "version": "3.1", "metrics": {"baseScore": 9.9}},
+                {"version": "3.1", "metrics": {"baseScore": 5.0}}
+            ]"#
+            )
+            .0,
+            5.0
+        );
+    }
+
+    /// No shape of `cvss` fails the report: absent, `null`, a non-array, an
+    /// entry with no metrics, a score off the scale and an entry of the wrong
+    /// shape all leave the finding unscored (or skip that entry), and the
+    /// finding itself is still reported.
+    #[test]
+    fn test_cvss_unusable_entries_never_fail_the_report() {
+        for cvss in [
+            "",
+            r#""cvss": null,"#,
+            r#""cvss": {},"#,
+            r#""cvss": "9.8","#,
+            r#""cvss": [],"#,
+            r#""cvss": [{"version": "3.1"}],"#,
+            r#""cvss": [{"version": "3.1", "metrics": {}}],"#,
+            r#""cvss": [{"version": "3.1", "metrics": {"baseScore": 11.0}}],"#,
+            r#""cvss": [{"version": "3.1", "metrics": {"baseScore": -1}}],"#,
+            r#""cvss": [{"version": 3.1, "metrics": {"baseScore": "high"}}, 7, "x", null],"#,
+        ] {
+            let json = format!(
+                r#"{{"matches": [{{
+                    "vulnerability": {{"id": "CVE-2024-0005", {cvss} "severity": "High"}},
+                    "artifact": {{"name": "pkg", "version": "1.0", "type": "npm"}}
+                }}]}}"#
+            );
+            let findings = cvss_findings(&json);
+            assert_eq!(findings.len(), 1, "{cvss}");
+            assert!(findings[0].cvss.is_none(), "{cvss} must read as unscored");
+        }
+
+        // One bad entry does not hide a good one next to it.
+        let findings = cvss_findings(
+            r#"{"matches": [{
+                "vulnerability": {
+                    "id": "CVE-2024-0006",
+                    "severity": "High",
+                    "cvss": [{"metrics": {"baseScore": 99}}, 42, {"version": "3.1", "metrics": {"baseScore": 8.0}}]
+                },
+                "artifact": {"name": "pkg", "version": "1.0", "type": "npm"}
+            }]}"#,
+        );
+        assert_eq!(
+            findings[0].cvss.as_ref().map(|c| c.score),
+            CvssScore::from_f64(8.0)
+        );
+    }
+
+    #[cfg(unix)]
+    fn executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_grype_takes_only_an_executable_on_path() {
+        let empty = tempfile::tempdir().expect("tempdir");
+        let not_executable = tempfile::tempdir().expect("tempdir");
+        let installed = tempfile::tempdir().expect("tempdir");
+        std::fs::write(not_executable.path().join(GRYPE_EXECUTABLE), b"").expect("write");
+        executable(&installed.path().join(GRYPE_EXECUTABLE), "");
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).expect("join");
+
+        assert_eq!(find_grype(None), None);
+        assert_eq!(find_grype(Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(find_grype(Some(&path(&[empty.path()]))), None);
+        assert_eq!(
+            find_grype(Some(&path(&[empty.path(), not_executable.path()]))),
+            None
+        );
+        assert_eq!(
+            find_grype(Some(&path(&[
+                empty.path(),
+                not_executable.path(),
+                installed.path()
+            ]))),
+            Some(installed.path().join(GRYPE_EXECUTABLE))
+        );
+    }
+
+    /// A pod without grype starts no grype process, for a scan or a probe, and
+    /// the scan fails rather than coming back clean.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scanner_without_grype_starts_no_process() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let marker = bin.path().join("ran");
+        let fake = bin.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho 'grype 0.121.3'\n",
+                marker.display()
+            ),
+        );
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let ws = workspace.path().to_string_lossy().into_owned();
+
+        let installed = GrypeScanner::new(ws.clone()).with_binary(Some(fake));
+        assert!(installed.is_installed());
+        assert!(installed.version().await.is_some());
+        assert!(
+            marker.exists(),
+            "the fake grype must run when it is installed"
+        );
+        std::fs::remove_file(&marker).expect("reset marker");
+
+        let absent = GrypeScanner::new(ws).with_binary(None);
+        assert!(!absent.is_installed());
+        assert_eq!(absent.version().await, None);
+        assert!(absent.vuln_db().await.is_none());
+        let artifact = make_artifact("left-pad-1.3.0.tgz", "application/gzip");
+        let err = absent
+            .scan(&artifact, None, &Bytes::from_static(b"not scanned"))
+            .await
+            .expect_err("a scan without grype must fail, never come back clean");
+        assert!(err.to_string().contains(GRYPE_NOT_INSTALLED), "{err}");
+        assert!(!marker.exists(), "no grype process may start without grype");
+    }
+
+    #[test]
+    fn grype_absence_notice_says_what_still_runs() {
+        assert_eq!(grype_absence_notice(true, false, true), None);
+        assert_eq!(grype_absence_notice(true, true, false), None);
+
+        let (error, text) = grype_absence_notice(false, false, true).expect("notice");
+        assert!(
+            error && text.contains("SCAN_QUEUE_ENABLED is off"),
+            "{text}"
+        );
+        let (error, text) = grype_absence_notice(false, true, true).expect("notice");
+        assert!(error && text.contains("SCAN_WORKER_ENABLED"), "{text}");
+        let (error, text) = grype_absence_notice(false, true, false).expect("notice");
+        assert!(!error && text.contains("fail closed"), "{text}");
     }
 }

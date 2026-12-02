@@ -428,7 +428,7 @@ The adapter (`docker/scanner-adapter`) has its own settings:
 
 | Variable | What it does | Offline value |
 | --- | --- | --- |
-| `SCANNER_OFFLINE` | The single air-gap switch (adapter 1.7.0 and later). Implies `SCANNER_TRIVY_SKIP_DB_UPDATE=true`, skips the startup database download, and runs every image and filesystem scan with `--skip-db-update --skip-java-db-update --offline-scan`, so trivy contacts no database registry, no Java DB registry and no other network API. | `true` |
+| `SCANNER_OFFLINE` | The single air-gap switch (adapter 1.7.0 and later). Implies `SCANNER_TRIVY_SKIP_DB_UPDATE=true`, skips the startup database download, and runs every image and filesystem scan with `--skip-db-update --skip-java-db-update`, so trivy contacts no database registry and no Java DB registry. | `true` |
 | `SCANNER_ADAPTER_TOKEN` | Shared bearer token for the adapter's own `vulndb` route (`PUT` imports a database, `GET` reports it). Unset, both answer 403. | A secret you generate |
 | `SCANNER_TRIVY_SKIP_DB_UPDATE` | Skip the startup download and pass `--skip-db-update` to image and filesystem scans. | `true` (implied by `SCANNER_OFFLINE`) |
 | `SCANNER_TRIVY_DB_REPOSITORY` | OCI repository the database is pulled from (`--db-repository`). Default is trivy's public mirror. | An OCI repository in your Artifact Keeper that holds a copy of the trivy DB artifact |
@@ -456,13 +456,81 @@ With `SCANNER_OFFLINE=true` the Java DB is never downloaded, so JAR files are
 matched only if a Java DB is already in `SCANNER_TRIVY_CACHE_DIR`. Seed it
 while connected if you scan Java.
 
+**No lookups during a scan, in any mode (1.12.0, adapter 1.7.0).** Every trivy
+scan -- the adapter's image and filesystem scans and the backend's own
+`trivy filesystem` runs -- passes `--offline-scan` and turns off trivy's
+version check and telemetry (`--skip-version-check --disable-telemetry`, or
+`TRIVY_SKIP_VERSION_CHECK` / `TRIVY_DISABLE_TELEMETRY` for a locally
+installed trivy). Before that, trivy resolved the parent POM and unpinned
+dependency versions of every `pom.xml` in an extracted JAR against
+`repo.maven.apache.org`, which failed the scan on a disconnected install,
+went around your Maven remote, and told Maven Central which dependencies the
+artifact uses; each run also called `check.trivy.dev`. `trivy filesystem`
+does not open JAR files, so the libraries bundled in a fat jar
+(`BOOT-INF/lib/`) or a war (`WEB-INF/lib/`) are now handed to it as a
+synthesized `.ak-scan-jar-inventory/pom.xml` built from their own
+`pom.properties`, and graded at the versions the archive ships.
+
 ### Dependency scanner (OSV)
 
 The built-in dependency scanner looks up advisories at scan time on
 `api.osv.dev`, and on the GitHub advisory API only when `GITHUB_TOKEN` is set.
 Offline these lookups fail and the result is recorded as degraded, not clean.
-Leave `GITHUB_TOKEN` unset on a sealed instance. There is no switch to turn
-this scanner off.
+Leave `GITHUB_TOKEN` unset on a sealed instance. The scanner itself cannot be
+turned off.
+
+On a connected instance that hosts internal packages, set
+`ADVISORY_EXCLUDE_PATTERNS` (1.12.4, #5691) to keep their names out of these
+lookups: comma-separated package-URL globs matched on `pkg:<type>/<name>`,
+for example `pkg:maven/com.example.internal/*,pkg:npm/@acme/*,pkg:pypi/acme-*`.
+A matching package is never named in a request to OSV or GitHub, the scan is
+not graded partial for it, and it stays in the inventory and SBOM. Conda
+packages match on their conda name (`pkg:conda/...`), before any PyPI alias is
+looked up. A pattern without `pkg:`, with a version (`@1.*`) or with purl
+qualifiers (`?type=jar`) matches nothing and is reported as a warning at
+startup. Unset, every dependency is looked up.
+
+The setting covers the advisory lookups only. Other paths can still send an
+internal name off the instance:
+
+- Curation popularity lookups (`pypistats.org`, `api.npmjs.org`), for
+  `popularity` rules, both in the scheduled sync and when a rule evaluates a
+  package at request time. See section 5.
+- Remote and Virtual repositories: a request for a name not found locally
+  falls through to the public upstream, which then sees the internal name.
+  Keep internal packages out of Virtuals that include a public Remote, or
+  point those Remotes at internal upstreams (section 3).
+- Dependency-Track, when enabled, receives full SBOMs, internal components
+  included, and its analyzers may query public services. Mark those
+  components internal in Dependency-Track itself.
+
+For a JAR, WAR or EAR (1.12.0, #5666) it reads the coordinates of the
+libraries bundled inside -- each `META-INF/maven/<groupId>/<artifactId>/pom.properties`
+in the archive and in the jars nested one level down (`BOOT-INF/lib/`,
+`WEB-INF/lib/`) -- and looks those up, at the versions the archive ships.
+Those coordinates go only to the advisory feeds above (minus any that match
+`ADVISORY_EXCLUDE_PATTERNS`); nothing is resolved against Maven Central. A library built without a
+`pom.properties` (some Gradle and sbt builds) is not named this way.
+
+### Conda alias map (#5178)
+
+Conda advisory coverage needs an explicit conda-to-PyPI alias map (#4042). The
+backend does not guess aliases from similar names. Without a map it falls back
+to its small vendored rename table and grades packages it cannot map as
+`partial`, never clean. For an air-gapped install, import a canonical
+`artifact-keeper/conda-pypi-alias/v1` JSON file by your offline path, mount it
+into the backend container, and set `AK_CONDA_PYPI_ALIAS_MAP` to its path. See
+[docs/security/conda-alias-map.md](security/conda-alias-map.md) for the file
+shape and how to build it from the published grayskull mapping.
+
+Leave `AK_CONDA_PYPI_ALIAS_MAP_URL` unset: no refresh job reaches out. To
+replace the map later, copy the new file over the same path and call
+`POST /api/v1/admin/security/conda-alias-map/reload` as an unscoped admin;
+`GET /api/v1/admin/security/conda-alias-map` reports whether it loaded, how
+many entries it has, when its provenance was fetched, and any load error. A
+reload that fails keeps the last good map. Set
+`AK_CONDA_PYPI_ALIAS_MAX_AGE_HOURS` to get a warning when an imported map gets
+old.
 
 ### Dependency-Track and OpenSCAP
 
@@ -570,7 +638,7 @@ content crosses. Offline, a Remote answers them as follows:
 | Request | Upstream unreachable | Refused by the upstream filter | Cache-only |
 | --- | --- | --- | --- |
 | `GET /-/npm/v1/attestations/...`, `/-/v1/search` and other `/-/` reads | `503 upstream unreachable: ...` | `404 path excluded by the upstream filter of repository '<key>'` | `404 not in cache; repository '<key>' is cache-only` |
-| `POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits/quick` | `200` with an empty advisory set | `200` with an empty advisory set | `200` with an empty advisory set |
+| `POST /-/npm/v1/security/advisories/bulk`, `/-/npm/v1/security/audits/quick` | `503 npm audit could not be performed through repository '<key>': upstream unavailable: ...` | `501 npm audit is not available through repository '<key>': ...` | `501 npm audit is not available through repository '<key>': ...` |
 | `GET /-/ping`, `/-/whoami` | answered locally | `404` (filter reason) | `404` (cache-only reason) |
 
 - An attestation answer still held in the attestation negative cache
@@ -578,9 +646,17 @@ content crosses. Offline, a Remote answers them as follows:
   for up to an hour by default) is served instead of the refusal or the `503`.
   Positive attestation bundles are never cached, so `npm audit signatures`
   cannot verify provenance offline.
-- The audit endpoints degrade to an empty advisory set (#1400), so offline
-  `npm audit` reports `found 0 vulnerabilities`. That is not a clean audit:
-  audit on the low side.
+- An audit that cannot be performed is an error, never an empty advisory set
+  (#5631), so offline `npm audit` fails with the message above instead of
+  reporting `found 0 vulnerabilities`, and `npm install` prints an audit
+  warning. Audit on the low side. (Before 1.12.0 these endpoints answered
+  `200` with an empty advisory set, a false all-clear.)
+- `npm audit` through a Virtual repository is forwarded to the first Remote
+  member whose upstream answers the audit API, with that member's credentials,
+  egress proxy, upstream filter and scope policy. A Local or Staging
+  repository holds no advisory data and answers `501`, as does a Virtual with
+  no Remote member that can answer; `503` when a member's upstream was
+  contacted and failed.
 - A Virtual repository tries each Remote member in turn. When none answers it
   returns `503` if a member was unreachable, otherwise `404` listing each
   member's refusal reason.

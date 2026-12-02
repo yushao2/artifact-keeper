@@ -297,6 +297,7 @@ mod tests {
                     upstream_auth_change: None,
                     age_gate_change: None,
                     upstream_mode_change: None,
+                    upstream_limits_change: None,
                 }),
         ];
         for entry in &entries {
@@ -360,6 +361,7 @@ mod tests {
             block_on_policy_violation: false,
             severity_threshold: "high".into(),
             proxy_scan_action: action.into(),
+            cvss_threshold: crate::models::security::CvssScore::from_f64(8.0),
         };
         assert_valid_against(
             "RepositoryDetails",
@@ -392,6 +394,12 @@ mod tests {
                 upstream_mode_change: Some(details::UpstreamModeChangeAudit {
                     previous_upstream_mode: "online".into(),
                     upstream_mode: "cache_only".into(),
+                }),
+                upstream_limits_change: Some(details::UpstreamLimitsChangeAudit {
+                    previous_max_object_bytes: None,
+                    max_object_bytes: Some(1_048_576),
+                    previous_bytes_per_day: Some(10),
+                    bytes_per_day: None,
                 }),
             })
             .unwrap(),

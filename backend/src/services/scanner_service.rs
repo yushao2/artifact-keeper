@@ -23,14 +23,17 @@ use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use sqlx::PgPool;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
-use crate::models::security::{ProxyFinding, RawFinding, RawPackage, Severity, VulnDbProvenance};
+use crate::models::security::{
+    CvssScore, ProxyFinding, RawFinding, RawPackage, Severity, VulnDbProvenance,
+};
 use crate::models::user::User;
+use crate::services::advisory_exclusions::AdvisoryExclusions;
 use crate::services::auth_service::AuthService;
 use crate::services::environment_reeval::{AdvisoryDelta, AdvisoryDeltaSink};
 use crate::services::grype_scanner::GrypeScanner;
@@ -1917,9 +1920,10 @@ impl ScanWorkspace {
             // npm there is no merge concern: a lockfile the archive happens to
             // ship stays exactly where it is and is graded on its own, and the
             // pin-scoped `dedupe_findings` collapses the overlap. Cargo is the
-            // exception: a crate's own `Cargo.lock` is removed first, because
-            // no consumer ever resolves against it (#5143, see
-            // [`Self::drop_bundled_cargo_locks`]).
+            // exception: a crate's own `Cargo.lock` is removed first, and so is
+            // any other ecosystem's lockfile when the crate has no build script
+            // or proc-macro, because cargo never installs from any of them
+            // (#5143, #6440, see [`Self::drop_bundled_dependency_files`]).
             ComponentEcosystem::RubyGems => {
                 Self::write_pin_file(
                     workspace,
@@ -1929,7 +1933,7 @@ impl ScanWorkspace {
                 .await
             }
             ComponentEcosystem::Cargo => {
-                Self::drop_bundled_cargo_locks(extract_root).await;
+                Self::drop_bundled_dependency_files(extract_root, pin).await;
                 Self::write_pin_file(
                     workspace,
                     &PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME),
@@ -2143,51 +2147,75 @@ impl ScanWorkspace {
         Ok(())
     }
 
-    /// Remove every `Cargo.lock` the crate itself ships, so a pinned `.crate`
-    /// is graded on its own coordinate and nothing else (#5143).
+    /// Remove the dependency lockfiles and manifests the crate itself ships, so
+    /// a pinned `.crate` is graded on its own coordinate and nothing else
+    /// (#5143, #6440). Its own `Cargo.lock` always goes. The other ecosystems'
+    /// files ([`BUNDLED_DEPENDENCY_FILE_NAMES`]) go only when the crate runs no
+    /// code while a dependent builds it ([`crate_runs_code_at_build`]).
     ///
     /// Many published crates (every binary crate, and libraries whose authors
     /// commit one) ship a `Cargo.lock`. Both engines catalog it, so the crate
     /// used to be graded on every package in its author's build: a proxied
-    /// `async-ctrlc@1.2.0` was blocked for `crossbeam-deque@0.7.3`. Cargo
-    /// never reads a dependency's lockfile; a dependent resolves its whole
-    /// graph from its own. The one consumer that does read it,
-    /// `cargo install --locked`, downloads every locked crate through the
-    /// same registry, where each is graded on its own coordinate. Removing
-    /// the bundled lockfile therefore loses no coverage for what a consumer
-    /// installs. The crate's identity was already checked against its own
-    /// `Cargo.toml` ([`pin_agrees_with_content`]) before a pin exists, and
-    /// the pin is written right after this.
+    /// `async-ctrlc@1.2.0` was blocked for `crossbeam-deque@0.7.3` (#5143).
+    /// Crates also ship test fixtures and examples written for other
+    /// ecosystems, and both engines catalog those too:
+    /// `rustls-platform-verifier@0.7.1` ships a Go test mock (`go.mod`,
+    /// `go.sum`), `sea-orm@2.0.0-rc.41` an example web frontend
+    /// (`package-lock.json`) and `sea-schema@0.18.0` a PHP test fixture
+    /// (`composer.lock`), so each was blocked for an advisory in a Go, npm or
+    /// Composer package (#6440).
     ///
-    /// Only the archive namespace ([`SCAN_ARCHIVE_SUBDIR`]) is walked, so the
-    /// pin under [`SCAN_PIN_SUBDIR`] is out of reach. Extraction never
-    /// materialises symlinks, and the walk does not follow them.
+    /// Cargo never reads any of these files. A dependent resolves its whole
+    /// graph from its own `Cargo.lock`. The one consumer that reads a
+    /// dependency's `Cargo.lock`, `cargo install --locked`, downloads every
+    /// locked crate through the same registry, where each is graded on its
+    /// own coordinate. Nothing in cargo installs the npm, Go, Composer or other
+    /// packages another ecosystem's lockfile names. A build script or a
+    /// proc-macro can, though: it runs arbitrary code during the dependent's
+    /// build and could install from a bundled `package-lock.json` or
+    /// `go.mod`. So a crate that declares a build script, or a proc-macro
+    /// library, keeps its foreign lockfiles graded, as does a crate whose
+    /// manifest cannot be read. Bundled binaries and archives (a vendored
+    /// `.jar`, a prebuilt library) are on no list and stay graded, because a
+    /// build script can run or link them.
     ///
-    /// A failure is logged and the scan goes on: a lockfile left behind is
-    /// graded as before this change, which can over-block but never under-
-    /// grade, while a hard error would turn into an inconclusive scan that a
-    /// `fail_open` remote serves ungraded.
-    async fn drop_bundled_cargo_locks(extract_root: &Path) {
+    /// The crate's identity was already checked against its own `Cargo.toml`
+    /// ([`pin_agrees_with_content`]) before a pin exists, and the pin is
+    /// written right after this. Only the archive namespace
+    /// ([`SCAN_ARCHIVE_SUBDIR`]) is walked, so the pin under
+    /// [`SCAN_PIN_SUBDIR`] is out of reach. Extraction never materialises
+    /// symlinks, and the walk does not follow them.
+    ///
+    /// A failure is logged and the scan goes on. A file left behind is
+    /// graded as before this change, which can over-block but never
+    /// under-grade. A hard error would turn into an inconclusive scan, which
+    /// a `fail_open` remote serves ungraded.
+    async fn drop_bundled_dependency_files(extract_root: &Path, pin: &ExpectedComponent) {
         let root = extract_root.to_path_buf();
-        let removed =
-            tokio::task::spawn_blocking(move || remove_files_named(&root, CARGO_LOCK_NAME)).await;
+        let pin = pin.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            let names: &[&str] = if crate_runs_code_at_build(&root, &pin) {
+                &[CARGO_LOCK_NAME]
+            } else {
+                BUNDLED_DEPENDENCY_FILE_NAMES
+            };
+            remove_files_named(&root, names)
+        })
+        .await;
         match removed {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => debug!(
-                "Removed {} bundled {} from {} before pinning (#5143)",
+                "Removed {} bundled dependency lockfile(s)/manifest(s) from {} before pinning (#5143, #6440)",
                 n,
-                CARGO_LOCK_NAME,
                 extract_root.display()
             ),
             Ok(Err(e)) => warn!(
-                "Failed to remove bundled {} from {}: {}; it will be graded",
-                CARGO_LOCK_NAME,
+                "Failed to remove bundled dependency files from {}: {}; they will be graded",
                 extract_root.display(),
                 e
             ),
             Err(e) => warn!(
-                "Bundled {} removal task failed for {}: {}; it will be graded",
-                CARGO_LOCK_NAME,
+                "Bundled dependency file removal task failed for {}: {}; they will be graded",
                 extract_root.display(),
                 e
             ),
@@ -2668,14 +2696,93 @@ fn widen_owner_modes(root: &Path) {
     }
 }
 
-/// Remove every regular file under `root` whose name is exactly `name`, at any
-/// depth, and return how many were removed. Symlinks are neither followed nor
-/// removed. Blocking; run it off the async workers.
-fn remove_files_named(root: &Path, name: &str) -> std::io::Result<usize> {
+/// Whether the crate unpacked under `extract_root` can run code while a
+/// dependent builds it: a build script or a proc-macro library (#6440). Such a
+/// crate keeps its non-Cargo lockfiles graded, because its code could install
+/// from them ([`ScanWorkspace::drop_bundled_dependency_files`]).
+///
+/// Read from the crate's own `Cargo.toml`: the single manifest one level
+/// below `extract_root`, in the `<name>-<version>` directory `cargo package`
+/// lays it out in, whose `[package]` name and version are the `pin` that
+/// [`pin_agrees_with_content`] already verified. Cargo's two rules follow:
+/// a proc-macro library (`[lib] proc-macro = true`, `proc_macro = true`, or
+/// the legacy `crate-type`/`crate_type` list containing `"proc-macro"`) runs
+/// at build time; otherwise `cargo package` writes `build = false` when there
+/// is no build script, and an absent `build` key falls back to a `build.rs`
+/// next to the manifest. Anything that cannot be decided (no manifest, more
+/// than one, one in another directory or for another crate, unreadable,
+/// unparsable, an unexpected `build` value) answers `true`, so the files stay
+/// graded. Blocking; run it off the async workers.
+fn crate_runs_code_at_build(extract_root: &Path, pin: &ExpectedComponent) -> bool {
+    let Ok(entries) = std::fs::read_dir(extract_root) else {
+        return true;
+    };
+    let mut manifests = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path().join("Cargo.toml"))
+        .filter(|p| p.is_file());
+    let (Some(manifest), None) = (manifests.next(), manifests.next()) else {
+        return true;
+    };
+    let Some(parsed) = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|body| toml::from_str::<toml::Value>(&body).ok())
+    else {
+        return true;
+    };
+    let package = parsed.get("package");
+    let field = |key: &str| {
+        package
+            .and_then(|p| p.get(key))
+            .and_then(toml::Value::as_str)
+    };
+    let (Some(name), Some(version)) = (field("name"), field("version")) else {
+        return true;
+    };
+    let dir_name = manifest
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str);
+    if !pin_agrees_with(pin, name, version) || dir_name != Some(&*format!("{name}-{version}")) {
+        return true;
+    }
+    if lib_is_proc_macro(parsed.get("lib")) {
+        return true;
+    }
+    match package.and_then(|p| p.get("build")) {
+        Some(toml::Value::Boolean(false)) => false,
+        None => manifest.with_file_name("build.rs").exists(),
+        Some(_) => true,
+    }
+}
+
+/// Whether a `[lib]` table declares a proc-macro, in any spelling cargo
+/// accepts: `proc-macro`/`proc_macro = true`, or a `crate-type`/`crate_type`
+/// list containing `"proc-macro"` (the legacy form).
+fn lib_is_proc_macro(lib: Option<&toml::Value>) -> bool {
+    let Some(lib) = lib else {
+        return false;
+    };
+    let flag = ["proc-macro", "proc_macro"]
+        .iter()
+        .any(|key| lib.get(*key).and_then(toml::Value::as_bool) == Some(true));
+    let crate_type = ["crate-type", "crate_type"].iter().any(|key| {
+        lib.get(*key)
+            .and_then(toml::Value::as_array)
+            .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("proc-macro")))
+    });
+    flag || crate_type
+}
+
+/// Remove every regular file under `root` whose name is exactly one of
+/// `names`, at any depth, and return how many were removed. Symlinks are
+/// neither followed nor removed. Blocking; run it off the async workers.
+fn remove_files_named(root: &Path, names: &[&str]) -> std::io::Result<usize> {
     let mut removed = 0;
     for entry in walkdir::WalkDir::new(root) {
         let entry = entry.map_err(std::io::Error::from)?;
-        if entry.file_type().is_file() && entry.file_name() == name {
+        if entry.file_type().is_file() && names.iter().any(|n| entry.file_name() == *n) {
             std::fs::remove_file(entry.path())?;
             removed += 1;
         }
@@ -2713,6 +2820,54 @@ pub(crate) const GEMFILE_LOCK_NAME: &str = "Gemfile.lock";
 /// library `.crate` usually ships `Cargo.toml` but no `Cargo.lock` (#3603);
 /// one that does ship it has it removed before the pin is written (#5143).
 pub(crate) const CARGO_LOCK_NAME: &str = "Cargo.lock";
+
+/// Dependency lockfiles and manifests that a pinned `.crate` with no build
+/// script and no proc-macro has removed from its scan workspace before the pin
+/// is written (#5143, #6440, [`ScanWorkspace::drop_bundled_dependency_files`];
+/// a crate that runs code at build time loses only its `Cargo.lock`). Each is a
+/// file the bundled engines catalog in directory mode, and none is ever read
+/// by cargo on a dependent's behalf: the crate's own `Cargo.lock`, then the
+/// lockfiles and dependency manifests of other ecosystems that crates ship as
+/// test fixtures, examples or bindings. Names match exactly, at any depth.
+/// Binaries and archives are deliberately absent: they stay graded.
+pub(crate) const BUNDLED_DEPENDENCY_FILE_NAMES: &[&str] = &[
+    CARGO_LOCK_NAME,
+    // Go
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "go.work.sum",
+    // JavaScript
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    // Python
+    "requirements.txt",
+    "Pipfile.lock",
+    "poetry.lock",
+    "uv.lock",
+    "pdm.lock",
+    // PHP
+    "composer.lock",
+    // Ruby
+    "Gemfile.lock",
+    "gems.locked",
+    // JVM
+    "pom.xml",
+    "gradle.lockfile",
+    // .NET
+    "packages.lock.json",
+    "packages.config",
+    // Dart, Swift, CocoaPods, Elixir, Erlang, C/C++
+    "pubspec.lock",
+    "Package.resolved",
+    "Podfile.lock",
+    "mix.lock",
+    "rebar.lock",
+    "conan.lock",
+];
 
 /// The .NET dependency manifest the CVE engine catalogs from a directory. The
 /// basename is FIXED rather than derived from the pinned id: it is a path
@@ -2829,16 +2984,90 @@ pub(crate) fn dpkg_status_pin(name: &str, version: &str, os: &OsPackageContext) 
     stanza
 }
 
-/// The one-record `lib/apk/db/installed` for an Alpine package pin (#4113):
-/// `P` (pkgname), `V` (pkgver), `A` (arch) and `o` (origin) from the
-/// package's own `.PKGINFO`.
+/// The `lib/apk/db/installed` for an Alpine package pin (#4113): `P`
+/// (pkgname), `V` (pkgver), `A` (arch) and `o` (origin) from the package's
+/// own `.PKGINFO`.
+///
+/// A subpackage (`libcurl`, origin `curl`) gets a second record for its
+/// origin at the same version (#5236; every package an APKBUILD builds shares
+/// its `pkgver-pkgrel`). The engine matches the distribution feed through the
+/// `o:` origin, but its NVD CPE search for the origin only rewrites the
+/// subpackage's own generated CPE (`libcurl:libcurl` becomes `curl:curl`),
+/// which misses a product NVD files under another vendor (`haxx:curl`):
+/// measured on grype 0.121.3, `libcurl 8.14.1-r4` matched 0 advisories and
+/// `curl` 40. Cataloged as itself, the origin gets the CPEs the engine's
+/// dictionary knows for it. What the engine reports for that synthetic
+/// record is attributed back to the served package by
+/// [`fold_apk_origin_record`].
 pub(crate) fn apk_installed_pin(name: &str, version: &str, os: &OsPackageContext) -> String {
-    let mut record = format!("P:{name}\nV:{version}\nA:{}\n", os.arch);
-    if let Some(origin) = os.source.as_deref() {
-        record.push_str(&format!("o:{origin}\n"));
+    let record = |pkgname: &str| {
+        let mut record = format!("P:{pkgname}\nV:{version}\nA:{}\n", os.arch);
+        if let Some(origin) = os.source.as_deref() {
+            record.push_str(&format!("o:{origin}\n"));
+        }
+        record.push('\n');
+        record
+    };
+    let mut db = record(name);
+    if let Some(origin) = apk_synthetic_origin(name, os) {
+        db.push_str(&record(origin));
     }
-    record.push('\n');
-    record
+    db
+}
+
+/// The origin [`apk_installed_pin`] writes a second record for (#5236): the
+/// pin's source package, when it names a package other than the pin itself.
+fn apk_synthetic_origin<'a>(name: &str, os: &'a OsPackageContext) -> Option<&'a str> {
+    os.source
+        .as_deref()
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty() && *origin != name.trim())
+}
+
+/// Attribute what a scanner reported for the synthetic origin record of an
+/// Alpine subpackage pin (#5236, see [`apk_installed_pin`]) to the package
+/// being graded.
+///
+/// The bytes being scanned are the subpackage, so a finding against the
+/// origin record is a finding against the subpackage: it is renamed, and the
+/// callers' per-pin dedup then collapses it with the same advisory matched
+/// through the origin's distribution feed. The record is dropped from the
+/// inventory and the catalog, so the SBOM lists no component the package
+/// does not ship and the verdict records the components it graded as before.
+/// A no-op for every other pin.
+pub(crate) fn fold_apk_origin_record(output: &mut ScanOutput, pin: Option<&ExpectedComponent>) {
+    let Some(pin) = pin.filter(|p| p.ecosystem == ComponentEcosystem::Alpine) else {
+        return;
+    };
+    let Some(origin) = pin
+        .os
+        .as_ref()
+        .and_then(|os| apk_synthetic_origin(&pin.name, os))
+    else {
+        return;
+    };
+    let version = pin.version.trim();
+    let is_origin = |name: &str, v: Option<&str>| {
+        name.trim() == origin && v.is_none_or(|v| v.trim() == version)
+    };
+    for finding in &mut output.findings {
+        let Some(component) = finding.affected_component.as_deref() else {
+            continue;
+        };
+        if !is_origin(component, finding.affected_version.as_deref()) {
+            continue;
+        }
+        if let Some(advisory) = finding.title.strip_suffix(&format!(" in {origin}")) {
+            finding.title = format!("{advisory} in {}", pin.name);
+        }
+        finding.affected_component = Some(pin.name.clone());
+    }
+    output
+        .packages
+        .retain(|p| !is_origin(&p.name, p.version.as_deref()));
+    if let Some(cataloged) = output.cataloged.as_mut() {
+        cataloged.retain(|c| !is_origin(&c.name, Some(&c.version)));
+    }
 }
 
 /// The `package-lock.json` (lockfileVersion 3) body that pins exactly one
@@ -2894,8 +3123,10 @@ pub(crate) fn gemfile_lock_pin(name: &str, version: &str) -> String {
 ///
 /// Many crates do ship a `Cargo.lock` (every binary crate does). That file
 /// describes the author's build, which no consumer resolves against, so it is
-/// removed from the workspace and this pin is the crate's only gradeable
-/// component (#5143, [`ScanWorkspace::drop_bundled_cargo_locks`]).
+/// removed from the workspace, with any other ecosystem's lockfile the crate
+/// bundles when it has no build script or proc-macro, and this pin is the
+/// crate's only gradeable Cargo component (#5143, #6440,
+/// [`ScanWorkspace::drop_bundled_dependency_files`]).
 ///
 /// `checksum` is deliberately omitted: it is absent in real lockfiles for
 /// path/git sources and neither parser requires it, so inventing one would add
@@ -3286,6 +3517,49 @@ fn is_iso_excluded_package_file(filename: &str) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
+impl ScannerService {
+    /// Whether the upload `source` was graded for expected a catalog too
+    /// (#4324). The bytes are the same, so its repository format and file name
+    /// decide. A failed lookup counts as not expected,
+    /// and the upload scans
+    async fn source_expected_a_catalog(
+        &self,
+        source: &crate::models::security::ScanResult,
+        content: &[u8],
+        pinned: bool,
+    ) -> bool {
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT r.format::text, a.path, a.name FROM artifacts a \
+             JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+        )
+        .bind(source.artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
+        row.is_some_and(|(format, path, name)| {
+            let filename = path.rsplit('/').next().unwrap_or(name.as_str());
+            upload_expects_catalog(&format, filename, content, pinned)
+        })
+    }
+}
+
+/// Whether reusing `source` would hand an upload that expects a catalog
+/// another artifact's zero-findings verdict, which may have been graded
+/// without one (#4324). A verdict with findings had a catalog to find them
+/// in, and the artifact's own verdict is its own
+fn takes_over_a_verdict_without_catalog(
+    expects_catalog: bool,
+    cve_authoritative: bool,
+    source: &crate::models::security::ScanResult,
+    artifact_id: Uuid,
+) -> bool {
+    expects_catalog
+        && cve_authoritative
+        && source.findings_count == 0
+        && source.artifact_id != artifact_id
+}
+
 /// Whether this upload expects a catalog: [`format_expects_catalog`] for its
 /// format and file name, or an ISO9660 image the scan workspace stages as
 /// a rootfs package database (#1966, [`ScanWorkspace::stages_iso_rootfs`]),
@@ -3314,6 +3588,23 @@ pub(crate) fn upload_expects_catalog(
 /// [`uncataloged_floors_grade`].
 fn generic_archive_expects_catalog(lower_filename: &str) -> bool {
     ScanWorkspace::is_archive(lower_filename)
+}
+
+/// Why the CVE engine cannot grade a hosted `filename` of `repository_format`,
+/// for the files it could only ever report zero findings on. A Helm chart
+/// ships templates and values, no packages: the images it names carry them
+/// and are graded where they are pulled. The scan is recorded
+/// `not_applicable` with this reason rather than as a clean grade
+pub(crate) fn hosted_cve_ungradeable_reason(
+    repository_format: &str,
+    filename: &str,
+) -> Option<&'static str> {
+    let lower = filename.to_ascii_lowercase();
+    (repository_format == "helm" && (lower.ends_with(".tgz") || lower.ends_with(".tar.gz")))
+        .then_some(
+            "not scannable: a Helm chart ships no packages the CVE engine can grade, \
+             the images it names are graded where they are pulled",
+        )
 }
 
 /// Package-shaped archive extensions: files that are packages by
@@ -3651,6 +3942,22 @@ pub(crate) fn maven_archive_claim(
     let Ok(text) = String::from_utf8(body) else {
         return MavenArchiveClaim::Unreadable;
     };
+    match parse_pom_properties(&text) {
+        Some((group_id, artifact_id, version)) => MavenArchiveClaim::Declares {
+            group_id,
+            artifact_id,
+            version,
+        },
+        None => MavenArchiveClaim::Unreadable,
+    }
+}
+
+/// The `(groupId, artifactId, version)` a Maven `pom.properties` declares, or
+/// `None` unless all three are present and non-empty. Comment lines (`#`,
+/// `!`) are skipped and either `=` or `:` separates key from value, as in a
+/// Java properties file. The values are returned as written; callers that
+/// interpolate them anywhere validate them first.
+pub(crate) fn parse_pom_properties(text: &str) -> Option<(String, String, String)> {
     let (mut g, mut a, mut v) = (None, None, None);
     for line in text.lines() {
         let line = line.trim();
@@ -3669,16 +3976,10 @@ pub(crate) fn maven_archive_claim(
         }
     }
     match (g, a, v) {
-        (Some(group_id), Some(artifact_id), Some(version))
-            if !group_id.is_empty() && !artifact_id.is_empty() && !version.is_empty() =>
-        {
-            MavenArchiveClaim::Declares {
-                group_id,
-                artifact_id,
-                version,
-            }
+        (Some(g), Some(a), Some(v)) if !g.is_empty() && !a.is_empty() && !v.is_empty() => {
+            Some((g, a, v))
         }
-        _ => MavenArchiveClaim::Unreadable,
+        _ => None,
     }
 }
 
@@ -3916,8 +4217,9 @@ const DEFAULT_MAX_CONCURRENT_SCAN_EXTRACTIONS: usize = 4;
 const MAX_CONCURRENT_SCAN_EXTRACTIONS_ENV: &str = "MAX_CONCURRENT_SCAN_EXTRACTIONS";
 
 /// Effective concurrent-extraction cap, honouring
-/// [`MAX_CONCURRENT_SCAN_EXTRACTIONS_ENV`] over the default.
-fn max_concurrent_scan_extractions() -> usize {
+/// [`MAX_CONCURRENT_SCAN_EXTRACTIONS_ENV`] over the default. The queue
+/// worker's default concurrency reads it too (#6033).
+pub(crate) fn max_concurrent_scan_extractions() -> usize {
     positive_env_or(
         MAX_CONCURRENT_SCAN_EXTRACTIONS_ENV,
         DEFAULT_MAX_CONCURRENT_SCAN_EXTRACTIONS as u64,
@@ -3936,6 +4238,16 @@ fn scan_extraction_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(max_concurrent_scan_extractions())))
 }
 
+/// Signalled each time a scan returns a [`scan_extraction_semaphore`] permit
+/// (#5243), so a scan waiting over its tenant's fair share can take a permit no
+/// other scan is queued for. Without it such a scan woke only when one of its
+/// own tenant's fair-share scans finished, and a lone repository settled at its
+/// fair share (2 of the default 4) after its first burst.
+fn scan_extraction_freed() -> &'static Arc<Notify> {
+    static FREED: OnceLock<Arc<Notify>> = OnceLock::new();
+    FREED.get_or_init(|| Arc::new(Notify::new()))
+}
+
 /// Env var pinning the per-tenant fair-share floor used by the #2555 fairness
 /// layer. A blank, non-numeric, or zero value falls back to the computed
 /// `ceil(N/2)` default (see [`scan_extraction_per_tenant_fair_share`]).
@@ -3952,7 +4264,9 @@ const MAX_CONCURRENT_SCAN_EXTRACTIONS_PER_TENANT_ENV: &str =
 ///
 /// * When a tenant is alone, the opportunistic path in
 ///   [`acquire_scan_extraction_permit_from`] lets it burst to the full global
-///   `N` (no throttle without contention).
+///   `N` (no throttle without contention), and keep it there: a scan over its
+///   share takes any permit that frees while no other scan is queued for one
+///   (#5243).
 /// * When multiple tenants contend, each tenant only ever crowds up to
 ///   `fair_share` requests into the global FIFO, so the remaining backlog waits
 ///   on the tenant's *own* semaphore instead of blocking peers. Under sustained
@@ -3976,6 +4290,10 @@ fn scan_extraction_per_tenant_fair_share() -> usize {
 /// map stays bounded even with many short-lived tenants.
 struct TenantExtractionEntry {
     sem: Arc<Semaphore>,
+    /// One permit: held by the tenant's one over-share scan that watches the
+    /// global pool for a free permit (#5243), so a freed permit wakes one task
+    /// per tenant rather than the tenant's whole backlog.
+    burst: Arc<Semaphore>,
     refs: usize,
 }
 
@@ -4003,6 +4321,8 @@ fn scan_extraction_tenant_registry() -> TenantExtractionRegistry {
 struct ScanExtractionPermit {
     repository_id: Uuid,
     registry: TenantExtractionRegistry,
+    // Told when `_global` is returned (#5243).
+    freed: Arc<Notify>,
     // Held for the whole scan; `None` only in the impossible closed-semaphore
     // case (we fall through rather than shed a legitimate scan, matching the
     // prior `.ok()` behaviour).
@@ -4025,7 +4345,12 @@ impl Drop for ScanExtractionPermit {
                 }
             }
         }
-        // `_global` releases when the field drops after this method returns.
+        // Return the global permit, then wake the over-share scans watching for
+        // one (#5243). A scan queued on the global semaphore is handed the
+        // permit first, so the over-share scans only find it when none is.
+        if self._global.take().is_some() {
+            self.freed.notify_waiters();
+        }
     }
 }
 
@@ -4039,6 +4364,7 @@ async fn acquire_scan_extraction_permit_from(
     repository_id: Uuid,
     global: Arc<Semaphore>,
     registry: TenantExtractionRegistry,
+    freed: Arc<Notify>,
     fair_share: usize,
 ) -> ScanExtractionPermit {
     // Register this scan against its tenant and fetch the tenant's semaphore.
@@ -4046,20 +4372,23 @@ async fn acquire_scan_extraction_permit_from(
     // refcount bump: if this future is dropped at a later `.await` (permit
     // acquisition), the guard's `Drop` still decrements the refcount and prunes
     // the entry, keeping acquire/release symmetric on every exit path (#2595).
-    let (tenant_sem, mut permit) = {
+    let (tenant_sem, burst_gate, mut permit) = {
         let mut reg = registry.lock().expect("tenant registry mutex poisoned");
         let entry = reg
             .entry(repository_id)
             .or_insert_with(|| TenantExtractionEntry {
                 sem: Arc::new(Semaphore::new(fair_share.max(1))),
+                burst: Arc::new(Semaphore::new(1)),
                 refs: 0,
             });
         entry.refs += 1;
         (
             entry.sem.clone(),
+            entry.burst.clone(),
             ScanExtractionPermit {
                 repository_id,
                 registry: registry.clone(),
+                freed: freed.clone(),
                 _global: None,
                 _tenant: None,
             },
@@ -4080,20 +4409,60 @@ async fn acquire_scan_extraction_permit_from(
         Err(_) => match global.clone().try_acquire_owned() {
             Ok(gp) => (None, Some(gp)),
             // Global is contended too, so do NOT jump the FIFO ahead of other
-            // tenants: wait for this tenant's OWN fair-share slot first, then the
+            // tenants: wait for this tenant's OWN fair-share slot, then the
             // global slot. This bounds a busy tenant to `fair_share` requests in
-            // the global queue, leaving room for peers.
-            Err(_) => {
-                let tp = tenant_sem.acquire_owned().await.ok();
-                let gp = global.acquire_owned().await.ok();
-                (tp, gp)
-            }
+            // the global queue, leaving room for peers. Meanwhile take a global
+            // permit that frees while nobody is queued for it (#5243), as the
+            // burst above does, so a lone tenant stays at `N`.
+            Err(_) => wait_over_share(tenant_sem, burst_gate, global, &freed).await,
         },
     };
 
     permit._global = global_permit;
     permit._tenant = tenant_permit;
     permit
+}
+
+/// The wait of a scan over its tenant's fair share while the global pool is
+/// full: `(tenant permit, global permit)` once it has its turn.
+///
+/// The scan queues for a tenant slot, then the global slot, as before (#2555).
+/// While it waits, the tenant's first such scan also watches the pool: each
+/// time a permit is returned it tries to take one at once (#5243).
+/// `try_acquire` only succeeds when no scan is queued on the global semaphore,
+/// since a returned permit goes to the head of that queue first, so this never
+/// overtakes another tenant's queued scan. Before it, a scan here woke only
+/// when one of its own tenant's fair-share scans finished, so the permits its
+/// burst scans returned sat idle and a lone repository ran `fair_share` scans
+/// at a time after the first wave.
+async fn wait_over_share(
+    tenant_sem: Arc<Semaphore>,
+    burst_gate: Arc<Semaphore>,
+    global: Arc<Semaphore>,
+    freed: &Notify,
+) -> (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>) {
+    let tenant_turn = tenant_sem.acquire_owned();
+    tokio::pin!(tenant_turn);
+    let _watching = tokio::select! {
+        biased;
+        tp = &mut tenant_turn => return (tp.ok(), global.acquire_owned().await.ok()),
+        gate = burst_gate.acquire_owned() => gate.ok(),
+    };
+    loop {
+        // Registered before the try, so a permit returned between the two is
+        // not missed.
+        let returned = freed.notified();
+        tokio::pin!(returned);
+        returned.as_mut().enable();
+        if let Ok(gp) = global.clone().try_acquire_owned() {
+            return (None, Some(gp));
+        }
+        tokio::select! {
+            biased;
+            tp = &mut tenant_turn => return (tp.ok(), global.acquire_owned().await.ok()),
+            _ = &mut returned => {}
+        }
+    }
 }
 
 /// Process-wired entry point for [`acquire_scan_extraction_permit_from`], using
@@ -4104,6 +4473,7 @@ async fn acquire_scan_extraction_permit(repository_id: Uuid) -> ScanExtractionPe
         repository_id,
         scan_extraction_semaphore().clone(),
         scan_extraction_tenant_registry(),
+        scan_extraction_freed().clone(),
         scan_extraction_per_tenant_fair_share(),
     )
     .await
@@ -4641,6 +5011,7 @@ pub(crate) fn convert_trivy_findings(
                     source: Some(source_label.to_string()),
                     source_url: vuln.primary_url.clone(),
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    cvss: None,
                 })
         })
         .collect()
@@ -4704,10 +5075,20 @@ pub(crate) fn validate_trivy_purl(raw: &str) -> Option<String> {
 /// pre-joined expressions like `"MIT OR Apache-2.0"` are wrapped as
 /// `LicenseRef-<sanitised>` so a downstream policy engine cannot silently
 /// classify them as permissive. (#1152)
+///
+/// An element that is already a conjunctive SPDX expression (`AND` /
+/// `WITH`, no `OR`, such as `MIT AND PSF-2.0`) is kept as an expression,
+/// each operand canonicalised (an unlisted id wrapped on its own), so
+/// `["MIT AND PSF-2.0", "ISC"]` is stored as `MIT AND LicenseRef-PSF-2.0 AND ISC`
+/// instead of `LicenseRef-MIT-AND-PSF-2.0 AND ISC`, an expression with an
+/// opaque operand (#6379). Every arm of a conjunction applies, so this
+/// cannot green-light a package on one of them; an element with `OR` stays
+/// wrapped. See [`crate::services::spdx_licenses::conjunctive_spdx_expression`].
 pub(crate) fn sanitize_trivy_licenses(raw: &[String]) -> Option<String> {
+    use crate::services::spdx_licenses::{conjunctive_spdx_expression, sanitize_license_term};
     let terms: Vec<String> = raw
         .iter()
-        .filter_map(|s| crate::services::spdx_licenses::sanitize_license_term(s))
+        .filter_map(|s| conjunctive_spdx_expression(s).or_else(|| sanitize_license_term(s)))
         .collect();
     if terms.is_empty() {
         None
@@ -5376,6 +5757,22 @@ impl ComponentEcosystem {
     pub fn engine_catalogs_the_package(self) -> bool {
         !matches!(self, ComponentEcosystem::Conda)
     }
+
+    /// Stored token for a queued scan job: the
+    /// [`ExpectedComponent::pin_identity`] prefix, already persisted, so a
+    /// worker on a different build reads it back.
+    pub fn as_db_str(self) -> &'static str {
+        self.identity_token()
+    }
+
+    /// `None` for a token this build does not know. A wrong ecosystem writes
+    /// the wrong pin file, and the engine then grades nothing while reporting
+    /// clean, so callers must refuse rather than guess.
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|eco| eco.identity_token() == value)
+    }
 }
 
 /// The identity a proxied artifact is being SERVED AS — derived from the
@@ -5626,6 +6023,13 @@ pub struct ProxyScanVerdict {
     pub low_count: i32,
     /// Highest severity observed across all findings, for policy comparison.
     pub max_severity: Option<Severity>,
+    /// Highest CVSS base score among all findings that carry
+    /// one (#5263), for a numeric threshold. `None` when none of them does.
+    pub max_cvss_score: Option<CvssScore>,
+    /// Highest severity among findings above `Info` that carry NO CVSS
+    /// score (#5263). A numeric threshold cannot grade those, so it grades
+    /// them by severity. `None` when every such finding is scored.
+    pub max_unscored_severity: Option<Severity>,
     /// Scanner binary + CVE-DB version string (e.g.
     /// `grype-0.83.0+db-2026-08-10`, #3287), for CVE-DB freshness gating of a
     /// reused verdict.
@@ -5666,22 +6070,12 @@ pub struct ProxyScanVerdict {
 }
 
 impl ProxyScanVerdict {
-    /// A vulnerable verdict is any finding ABOVE `Info` (#3243 stage 2).
-    /// Whether that BLOCKS a pull is a policy decision made by the caller
-    /// against the repo's action.
-    ///
-    /// `Info` findings are deliberately excluded: that bucket holds Grype's
-    /// `Negligible` (a CVE the distro has triaged as not worth fixing) and
-    /// explicit `info`/`informational` grades. Counting them made fail-closed
-    /// OCI proxying unusable against ordinary Debian/Ubuntu base images —
-    /// every image carries a long tail of `Negligible` CVEs, each of which
-    /// produced a `vulnerable` verdict and a 403. This matches Harbor, which
-    /// documents `negligible` as never blocking a pull at any threshold. The
-    /// findings are still recorded (`findings_count`, the row, the report);
-    /// they just do not 403 the pull. Before #3243 this was
-    /// `findings_count > 0`, i.e. severity-blind.
+    /// Findings above Info, or any scored finding, need policy evaluation.
+    /// Scored Info findings are persisted as vulnerable so numeric gates can
+    /// evaluate them on cache hits. Categorical gates retain the Info exemption.
     pub fn is_vulnerable(&self) -> bool {
         self.critical_count + self.high_count + self.medium_count + self.low_count > 0
+            || self.max_cvss_score.is_some()
     }
 
     /// The stored `proxy_scan_results.verdict` token for this result.
@@ -5696,6 +6090,18 @@ impl ProxyScanVerdict {
     /// Lowercase token for the highest observed severity (schema-compatible).
     pub fn max_severity_token(&self) -> Option<&'static str> {
         self.max_severity.map(severity_token)
+    }
+
+    /// What the repository's gate grades this verdict on (#5263): the
+    /// highest severity, plus the CVSS summary a numeric threshold needs.
+    /// The same three values are stored on the verdict row, so a cached
+    /// verdict is graded exactly as the scan that produced it was.
+    pub fn grade(&self) -> crate::services::proxy_scan_service::VerdictGrade {
+        crate::services::proxy_scan_service::VerdictGrade {
+            max_severity: self.max_severity,
+            max_cvss_score: self.max_cvss_score,
+            max_unscored_severity: self.max_unscored_severity,
+        }
     }
 }
 
@@ -5897,13 +6303,23 @@ fn dedupe_findings(
         };
 
         match index_of.get(&key) {
-            // Severity is ordered Critical=0 .. Info=4 (see
-            // `aggregate_proxy_verdict`), so `<` means MORE severe — retain
-            // the max, not the first.
-            Some(&idx) if finding.severity < deduped[idx].severity => {
-                deduped[idx] = finding;
+            Some(&idx) => {
+                // #5263: whichever duplicate survives carries the highest
+                // CVSS score either had, for the same reason it carries the
+                // higher severity: a collision must not grade the finding
+                // lower than one of its copies did.
+                let cvss = crate::models::security::CvssAssessment::highest([
+                    deduped[idx].cvss.as_ref(),
+                    finding.cvss.as_ref(),
+                ]);
+                // Severity is ordered Critical=0 .. Info=4 (see
+                // `aggregate_proxy_verdict`), so `<` means MORE severe — retain
+                // the max, not the first.
+                if finding.severity < deduped[idx].severity {
+                    deduped[idx] = finding;
+                }
+                deduped[idx].cvss = cvss;
             }
-            Some(_) => {}
             None => {
                 index_of.insert(key, deduped.len());
                 deduped.push(finding);
@@ -5924,6 +6340,17 @@ pub fn aggregate_proxy_verdict(
     let count = |sev: Severity| findings.iter().filter(|f| f.severity == sev).count() as i32;
     // Severity is ordered Critical=0 .. Info=4, so `min` is the highest.
     let max_severity = findings.iter().map(|f| f.severity).min();
+    // Preserve scored Info findings: numeric policies grade the score regardless
+    // of the label. Only unscored Info keeps the historical exemption.
+    let max_cvss_score = findings
+        .iter()
+        .filter_map(|f| f.cvss.as_ref().map(|c| c.score))
+        .max();
+    let max_unscored_severity = findings
+        .iter()
+        .filter(|f| f.severity != Severity::Info && f.cvss.is_none())
+        .map(|f| f.severity)
+        .min();
     ProxyScanVerdict {
         findings_count: findings.len() as i32,
         critical_count: count(Severity::Critical),
@@ -5931,6 +6358,8 @@ pub fn aggregate_proxy_verdict(
         medium_count: count(Severity::Medium),
         low_count: count(Severity::Low),
         max_severity,
+        max_cvss_score,
+        max_unscored_severity,
         scanner_version,
         // Populated by `run_inline_proxy_scanners_target` after aggregation.
         // Kept out of this signature deliberately: the verdict contract
@@ -5941,6 +6370,22 @@ pub fn aggregate_proxy_verdict(
         findings: Vec::new(),
         components_cataloged: None,
     }
+}
+
+/// Count each vulnerability once, but retain all policy evidence from scanner
+/// assessments. A scored duplicate must not erase an unscored severity fallback.
+fn aggregate_deduped_proxy_verdict(
+    findings: Vec<RawFinding>,
+    ecosystem: Option<ComponentEcosystem>,
+    scanner_version: Option<String>,
+) -> ProxyScanVerdict {
+    let grade = aggregate_proxy_verdict(&findings, None).grade();
+    let findings = dedupe_findings(findings, ecosystem);
+    let mut verdict = aggregate_proxy_verdict(&findings, scanner_version);
+    verdict.max_cvss_score = grade.max_cvss_score;
+    verdict.max_unscored_severity = grade.max_unscored_severity;
+    verdict.findings = retain_proxy_findings(&findings);
+    verdict
 }
 
 /// Project the raw finding list onto the rows `proxy_scan_findings` stores
@@ -5983,6 +6428,7 @@ pub fn retain_proxy_findings(findings: &[RawFinding]) -> Vec<ProxyFinding> {
             package_version: f.affected_version.clone(),
             fixed_version: f.fixed_version.clone(),
             title: (!f.title.trim().is_empty()).then(|| f.title.clone()),
+            cvss: f.cvss.clone(),
         });
     }
     out
@@ -6010,8 +6456,9 @@ pub fn retain_proxy_findings(findings: &[RawFinding]) -> Vec<ProxyFinding> {
 ///    scanner failing (an optional Trivy adapter that is down) still must NOT
 ///    abort the scan — only the CVE engine is load-bearing.
 /// 2. **The CVE engine cataloged something** (#3003), when the caller supplied
-///    an `expected_component`. `is_vulnerable()` counts findings above `Info`,
-///    so an engine that ran but had nothing to grade reports "clean". The one
+///    an `expected_component`. `is_vulnerable()` includes scored findings
+///    and findings above `Info`, so an engine that ran but had nothing to
+///    grade reports "clean". The one
 ///    exception is an ecosystem the engine never catalogs as itself (conda,
 ///    see [`ComponentEcosystem::engine_catalogs_the_package`], #4594): there
 ///    an empty catalog from a completed scan is graded on its findings and
@@ -6116,7 +6563,7 @@ async fn run_inline_proxy_scanners_target(
     }
 
     // #3003: "the CVE engine ran Ok" is still not enough. `is_vulnerable()`
-    // counts findings above `Info`, so an engine that RUNS but catalogs
+    // includes scored findings and findings above `Info`, so an engine that catalogs
     // nothing to grade reports zero findings — indistinguishable from a
     // genuinely clean artifact. That is not a hypothetical: syft/grype do not catalog a bare
     // npm `package/package.json` or an sdist's root `PKG-INFO`, so a real
@@ -6251,7 +6698,6 @@ async fn run_inline_proxy_scanners_target(
     // `prepare_pinned` writes into the workspace root) before counts/severity
     // buckets are computed. See `dedupe_findings` for the mechanism and scope.
     let ecosystem = target.expected_component.map(|c| c.ecosystem);
-    let findings = dedupe_findings(findings, ecosystem);
 
     // Verdict provenance = the CVE-AUTHORITATIVE scanner's version, probed
     // through the SAME function the serve path uses as `current_version`
@@ -6278,14 +6724,11 @@ async fn run_inline_proxy_scanners_target(
         None
     };
 
-    let mut verdict = aggregate_proxy_verdict(&findings, scanner_version);
+    let mut verdict = aggregate_deduped_proxy_verdict(findings, ecosystem, scanner_version);
     // Attach the retained inventory. Deliberately after aggregation so the
     // counts/severity contract is computed from findings alone.
     verdict.packages = dedupe_packages(packages);
     verdict.scan_completeness = scan_completeness;
-    // Same contract as `packages`: attached after aggregation so the counts are
-    // computed from the raw findings and this projection cannot move them.
-    verdict.findings = retain_proxy_findings(&findings);
     // #4594: what the engine cataloged, counted once per distinct
     // `name@version`, so the stored verdict says whether it graded any
     // component or only the file contents.
@@ -6297,6 +6740,101 @@ async fn run_inline_proxy_scanners_target(
         i32::try_from(distinct.len()).unwrap_or(i32::MAX)
     });
     Ok(verdict)
+}
+
+/// How long a scan worker's reported CVE scanner version counts as live: four
+/// of its 30 s sweeps. Past that the worker is taken as gone, and with no live
+/// worker an instance without grype has no version to compare (TTL only, as
+/// for an unknown version).
+pub(crate) const REPORTED_CVE_SCANNER_VERSION_LIVE_SECS: f64 = 120.0;
+
+/// How long an instance without a CVE scanner of its own reuses the live
+/// versions it last read.
+const REPORTED_CVE_SCANNER_VERSION_CACHE: Duration = Duration::from_secs(30);
+
+/// Rows of workers gone longer than this are deleted on a sweep. Every
+/// restart reports under a new worker identity.
+const REPORTED_CVE_SCANNER_VERSION_RETENTION_SECS: f64 = 86_400.0;
+
+/// Record the CVE scanner version this scan worker runs, one row per worker,
+/// refreshed on every sweep. Instances without grype (API pods) compare stored
+/// verdicts against the versions of the live workers, so workers whose
+/// vulnerability databases updated at different times never overwrite each
+/// other.
+pub(crate) async fn publish_cve_scanner_version(
+    db: &PgPool,
+    worker_id: &str,
+    version: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO scan_worker_scanner_versions (worker_id, cve_scanner_version, reported_at) \
+         VALUES ($1, $2, NOW()) \
+         ON CONFLICT (worker_id) DO UPDATE SET \
+             cve_scanner_version = EXCLUDED.cve_scanner_version, reported_at = NOW()",
+    )
+    .bind(worker_id)
+    .bind(version)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query(
+        "DELETE FROM scan_worker_scanner_versions \
+         WHERE reported_at < NOW() - make_interval(secs => $1)",
+    )
+    .bind(REPORTED_CVE_SCANNER_VERSION_RETENTION_SECS)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Distinct CVE scanner versions the live scan workers run, newest
+/// vulnerability-DB build first. Empty when no worker reported within
+/// `live_secs` or the read failed.
+pub(crate) async fn read_live_cve_scanner_versions(db: &PgPool, live_secs: f64) -> Vec<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT cve_scanner_version FROM scan_worker_scanner_versions \
+         WHERE reported_at > NOW() - make_interval(secs => $1) \
+         GROUP BY cve_scanner_version \
+         ORDER BY split_part(cve_scanner_version, '+db-', 2) DESC, MAX(reported_at) DESC",
+    )
+    .bind(live_secs)
+    .fetch_all(db)
+    .await
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to read the scan workers' CVE scanner versions");
+        Vec::new()
+    })
+}
+
+/// [`read_live_cve_scanner_versions`] behind a short per-process cache, so the
+/// serve path reads the table at most every 30 s.
+async fn live_cve_scanner_versions(db: &PgPool) -> Arc<Vec<String>> {
+    static CACHE: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
+    if let Some((at, versions)) = CACHE.lock().ok().and_then(|c| c.clone()) {
+        if at.elapsed() < REPORTED_CVE_SCANNER_VERSION_CACHE {
+            return versions;
+        }
+    }
+    let versions =
+        Arc::new(read_live_cve_scanner_versions(db, REPORTED_CVE_SCANNER_VERSION_LIVE_SECS).await);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((Instant::now(), Arc::clone(&versions)));
+    }
+    versions
+}
+
+/// The version to compare a stored verdict against on an instance without
+/// grype: the verdict's own version when a live worker runs it (so it is
+/// fresh, whichever worker graded it), otherwise the newest live one. `None`
+/// with no live worker.
+pub(crate) fn reported_version_for(live: &[String], stored: Option<&str>) -> Option<String> {
+    if let Some(stored) = stored {
+        if live.iter().any(|v| v == stored) {
+            return Some(stored.to_owned());
+        }
+    }
+    live.first().cloned()
 }
 
 /// Live version string of the CVE-authoritative scanner (Grype), e.g.
@@ -6394,6 +6932,12 @@ pub trait Scanner: Send + Sync {
         false
     }
 
+    /// Whether this process can run the scanner's engine. `false` only for an
+    /// engine this image does not ship (grype on the image without it).
+    fn is_installed(&self) -> bool {
+        true
+    }
+
     /// Run the scan against artifact content and metadata. Returns both
     /// vulnerability findings AND the full package inventory observed by
     /// the scanner — the inventory drives SBOM generation (#903) and must
@@ -6453,6 +6997,61 @@ pub trait Scanner: Send + Sync {
     /// means "unknown", never "fresh".
     async fn vuln_db(&self) -> Option<crate::models::security::VulnDbProvenance> {
         None
+    }
+}
+
+/// Env var for the wall-clock limit on one local scanner process (#5942):
+/// the `grype` and `trivy` children the backend spawns itself. Unset, blank,
+/// `0` or unparsable means no limit of its own, the behaviour before it
+/// existed. Scans through the scanner adapter are not affected: the adapter
+/// client has its own budgets (submission, queue and report polling).
+pub const SCANNER_PROCESS_TIMEOUT_ENV: &str = "SCANNER_PROCESS_TIMEOUT_SECS";
+
+/// The local scanner process limit this process runs with, from
+/// [`SCANNER_PROCESS_TIMEOUT_ENV`]. Read at call time, like the other scan
+/// env knobs, so a test can set it per process.
+pub(crate) fn scanner_process_timeout() -> Option<Duration> {
+    parse_scanner_process_timeout(std::env::var(SCANNER_PROCESS_TIMEOUT_ENV).ok().as_deref())
+}
+
+fn parse_scanner_process_timeout(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+}
+
+/// Wait for a local scanner child (`output`, from a `kill_on_drop` command)
+/// under [`SCANNER_PROCESS_TIMEOUT_ENV`] (#5942). Past the limit the future
+/// is dropped, which kills the child, and the scan gets an error naming the
+/// limit; inside a queued job the timeout is also noted so the job is retried
+/// rather than finishing with a `failed` row. The outer `Result` is the
+/// timeout, the inner one the spawn, so each caller keeps its own spawn-error
+/// classification.
+pub(crate) async fn wait_scanner_process(
+    program: &str,
+    output: impl std::future::Future<Output = std::io::Result<std::process::Output>>,
+) -> Result<std::io::Result<std::process::Output>> {
+    wait_scanner_process_with_limit(program, scanner_process_timeout(), output).await
+}
+
+async fn wait_scanner_process_with_limit(
+    program: &str,
+    limit: Option<Duration>,
+    output: impl std::future::Future<Output = std::io::Result<std::process::Output>>,
+) -> Result<std::io::Result<std::process::Output>> {
+    let Some(limit) = limit else {
+        return Ok(output.await);
+    };
+    match tokio::time::timeout(limit, output).await {
+        Ok(out) => Ok(out),
+        Err(_) => {
+            crate::services::scan_queue::note_scanner_timed_out();
+            Err(AppError::Internal(format!(
+                "{program} did not finish within {SCANNER_PROCESS_TIMEOUT_ENV}={}s; \
+                 the process was stopped",
+                limit.as_secs()
+            )))
+        }
     }
 }
 
@@ -6875,8 +7474,7 @@ pub(crate) fn format_trivy_version(raw: &str) -> Option<String> {
 /// metadata timestamp (#3287). Accepts both the space-separated shape
 /// (`2026-08-10 01:31:31 +0000 UTC`) and the ISO shape
 /// (`2026-08-10T01:31:31Z`), reducing either to the date. Day resolution
-/// matches the daily CVE-DB release cadence of both Grype and Trivy, and keeps
-/// the composed token within `scan_results.scanner_version`'s `VARCHAR(50)`.
+/// matches the daily CVE-DB release cadence of both Grype and Trivy.
 pub(crate) fn db_build_date_token(value: &str) -> Option<String> {
     let first = value.split_whitespace().next()?;
     let date = first.split('T').next().unwrap_or(first);
@@ -7075,6 +7673,9 @@ pub struct AdvisoryClient {
     delta_sink: Option<Arc<dyn AdvisoryDeltaSink>>,
     /// Wall-clock budget for fetching full OSV records after a batch (#4150).
     osv_hydrate_budget: Duration,
+    /// Packages never sent to an external feed (#5691,
+    /// `ADVISORY_EXCLUDE_PATTERNS`). Empty by default: nothing is excluded.
+    exclusions: AdvisoryExclusions,
 }
 
 struct CachedAdvisory {
@@ -7222,6 +7823,22 @@ const GITHUB_ADVISORY_URL: &str = "https://api.github.com/advisories";
 
 impl AdvisoryClient {
     pub fn new(github_token: Option<String>) -> Self {
+        let exclusions = AdvisoryExclusions::from_env();
+        if !exclusions.is_empty() {
+            info!(
+                patterns = exclusions.len(),
+                "ADVISORY_EXCLUDE_PATTERNS is set: matching packages are never sent to \
+                 OSV.dev or the GitHub Advisory Database (#5691)"
+            );
+        }
+        for (pattern, why) in exclusions.suspicious() {
+            warn!(
+                pattern = %pattern,
+                "ADVISORY_EXCLUDE_PATTERNS entry probably matches nothing: {why}. \
+                 Patterns are package-URL globs on `pkg:<type>/<name>`, e.g. \
+                 `pkg:npm/@acme/*` (#5691)"
+            );
+        }
         Self {
             http: crate::services::http_client::base_client_builder()
                 .timeout(Duration::from_secs(30))
@@ -7238,6 +7855,7 @@ impl AdvisoryClient {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map_or(OSV_HYDRATE_BUDGET, Duration::from_secs),
+            exclusions,
         }
     }
 
@@ -7270,11 +7888,23 @@ impl AdvisoryClient {
             cache_ttl,
             delta_sink: None,
             osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+            exclusions: AdvisoryExclusions::default(),
         }
     }
 
     fn osv_batch_url(&self) -> &str {
         &self.osv_batch_url
+    }
+
+    /// The `ADVISORY_EXCLUDE_PATTERNS` this client applies (#5691).
+    pub(crate) fn exclusions(&self) -> &AdvisoryExclusions {
+        &self.exclusions
+    }
+
+    /// #5691: `dep` matches `ADVISORY_EXCLUDE_PATTERNS` and must never be
+    /// named in a request to an external feed.
+    pub(crate) fn excluded(&self, dep: &Dependency) -> bool {
+        self.exclusions.excludes(&dep.ecosystem, &dep.name)
     }
 
     fn github_advisory_url(&self) -> &str {
@@ -7319,6 +7949,12 @@ impl AdvisoryClient {
         {
             let cache = self.cache.read().await;
             for (i, dep) in deps.iter().enumerate() {
+                // #5691: an excluded package is never asked about. Recorded
+                // as unasked, not degraded: leaving it out is deliberate.
+                if self.excluded(dep) {
+                    out.not_queried.push(i);
+                    continue;
+                }
                 match cache.get(&Self::cache_key(dep)) {
                     Some(cached) if cached.fetched_at.elapsed() < cache_ttl => {
                         out.per_dep[i] = cached.findings.clone();
@@ -7539,6 +8175,11 @@ impl AdvisoryClient {
         };
 
         for (i, dep) in deps.iter().enumerate() {
+            // #5691: never name an excluded package to the feed.
+            if self.excluded(dep) {
+                out.not_queried.push(i);
+                continue;
+            }
             let ecosystem_param = match dep.ecosystem.as_str() {
                 "npm" => "npm",
                 "PyPI" | "pypi" => "pip",
@@ -8137,6 +8778,15 @@ struct CondaCoverageGap {
     reason: String,
 }
 
+/// What [`DependencyScanner::plan_conda_queries`] made of a batch: the
+/// queries to send, the conda packages no alias could identify, and how many
+/// conda packages `ADVISORY_EXCLUDE_PATTERNS` left out (#5691).
+struct CondaPlan {
+    planned: Vec<(Dependency, DepOrigin)>,
+    gaps: Vec<CondaCoverageGap>,
+    excluded: usize,
+}
+
 impl DependencyScanner {
     /// The CVE an advisory is about: its first `CVE-` alias, or its own id
     /// when that is a CVE.
@@ -8292,15 +8942,26 @@ impl DependencyScanner {
     fn plan_conda_queries(
         batch: Vec<(Dependency, DepOrigin)>,
         map: &crate::services::conda_identity::AliasMap,
-    ) -> (Vec<(Dependency, DepOrigin)>, Vec<CondaCoverageGap>) {
+        exclusions: &AdvisoryExclusions,
+    ) -> CondaPlan {
         use crate::services::conda_identity::{pypi_aliases, AliasCoverage};
 
         let mut planned = Vec::with_capacity(batch.len());
         let mut gaps = Vec::new();
+        let mut excluded = 0;
 
         for (dep, origin) in batch {
             if origin != DepOrigin::Declared || dep.ecosystem != ECOSYSTEM_CONDA {
                 planned.push((dep, origin));
+                continue;
+            }
+
+            // #5691: matched on the conda name the artifact ships, BEFORE it is
+            // rewritten to a PyPI alias or an unscoped query, which a
+            // `pkg:conda/...` pattern could never match. Left out entirely:
+            // not queried, and not a coverage gap, since it is deliberate.
+            if exclusions.excludes(ECOSYSTEM_CONDA, &dep.name) {
+                excluded += 1;
                 continue;
             }
 
@@ -8344,7 +9005,11 @@ impl DependencyScanner {
             }
         }
 
-        (planned, gaps)
+        CondaPlan {
+            planned,
+            gaps,
+            excluded,
+        }
     }
 
     /// The conda package an artifact IS, as a dependency to resolve advisories
@@ -8465,6 +9130,12 @@ impl DependencyScanner {
         }
 
         let name = artifact.name.to_lowercase();
+        // #5666: a JVM archive is binary, so the UTF-8 gate below sent it home
+        // with nothing -- a Spring Boot fat jar bundling 141 libraries was
+        // queried for none of them and graded 0 findings.
+        if Self::is_jvm_artifact(artifact) {
+            return Self::jvm_archive_dependencies(artifact, content);
+        }
         let content_str = match std::str::from_utf8(content) {
             Ok(s) => s,
             Err(_) => return vec![], // binary artifact, skip manifest parsing
@@ -8491,6 +9162,49 @@ impl DependencyScanner {
             // Try to infer from path patterns
             Self::infer_dependencies(artifact, content_str)
         }
+    }
+
+    fn is_jvm_artifact(artifact: &Artifact) -> bool {
+        [&artifact.name, &artifact.path].iter().any(|n| {
+            let n = n.to_ascii_lowercase();
+            n.ends_with(".jar") || n.ends_with(".war") || n.ends_with(".ear")
+        })
+    }
+
+    /// The libraries a JVM archive bundles (#5666), as Maven dependencies at
+    /// the versions their own `pom.properties` declare: those stored in the
+    /// archive (a shaded jar) and in the jars nested one level inside it (a
+    /// Spring Boot fat jar's `BOOT-INF/lib/`, a war's `WEB-INF/lib/`). The
+    /// archive's own coordinate is left out -- a package is not one of its
+    /// own dependencies; the orchestrator's pin queries it as `Own` (#4669).
+    fn jvm_archive_dependencies(artifact: &Artifact, content: &Bytes) -> Vec<Dependency> {
+        let file = artifact
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|f| !f.is_empty())
+            .unwrap_or(&artifact.name);
+        let segments: Vec<&str> = artifact.path.split('/').collect();
+        let is_own = |c: &crate::services::trivy_fs_scanner::MavenCoordinate| {
+            let stem = format!("{}-{}", c.artifact_id, c.version);
+            let named = file
+                .strip_prefix(stem.as_str())
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'));
+            // Maven layout: <group path>/<artifactId>/<version>/<file>.
+            let laid_out = segments.len() >= 3
+                && segments[segments.len() - 3] == c.artifact_id
+                && segments[segments.len() - 2] == c.version;
+            named || laid_out
+        };
+        crate::services::trivy_fs_scanner::maven_coordinates_in_archive(content)
+            .into_iter()
+            .filter(|c| !is_own(c))
+            .map(|c| Dependency {
+                name: format!("{}:{}", c.group_id, c.artifact_id),
+                version: Some(c.version),
+                ecosystem: "Maven".to_string(),
+            })
+            .collect()
     }
 
     fn parse_npm(content: &str) -> Vec<Dependency> {
@@ -8789,7 +9503,20 @@ impl DependencyScanner {
         content: &Bytes,
         pin: Option<&ExpectedComponent>,
     ) -> Result<ScanOutput> {
-        let declared = Self::extract_dependencies(artifact, metadata, content);
+        // A JVM archive's bundled libraries are read by inflating its nested
+        // jars (#5666), which is too much CPU for an async worker on a large
+        // fat jar.
+        let declared = if Self::is_jvm_artifact(artifact) {
+            let (artifact, content) = (artifact.clone(), content.clone());
+            tokio::task::spawn_blocking(move || Self::jvm_archive_dependencies(&artifact, &content))
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Bundled-library walk of a JVM archive failed: {}", e);
+                    Vec::new()
+                })
+        } else {
+            Self::extract_dependencies(artifact, metadata, content)
+        };
 
         // The native libraries compiled INTO this artifact (#4043). A conda
         // package or a wheel declares none of them -- `extract_dependencies`
@@ -8867,8 +9594,15 @@ impl DependencyScanner {
         // naming the conda package the artifact ships rather than the PyPI
         // alias it was looked up under -- and keeps naming the ones no alias
         // could be found for, which leave the batch entirely.
-        let (batch, conda_gaps) =
-            Self::plan_conda_queries(batch, crate::services::conda_identity::process_alias_map());
+        let CondaPlan {
+            planned: batch,
+            gaps: conda_gaps,
+            excluded: conda_excluded,
+        } = Self::plan_conda_queries(
+            batch,
+            &crate::services::conda_identity::process_alias_map(),
+            self.advisory.exclusions(),
+        );
 
         for gap in &conda_gaps {
             warn!(
@@ -8913,12 +9647,31 @@ impl DependencyScanner {
             );
         }
 
-        if !gh_results.not_queried.is_empty() {
+        // #5691: what ADVISORY_EXCLUDE_PATTERNS kept out of every external
+        // request for this scan (conda names before planning, the rest in the
+        // advisory client), recorded so a reader can tell it from coverage.
+        let excluded: Vec<bool> = deps.iter().map(|d| self.advisory.excluded(d)).collect();
+        let advisory_excluded = conda_excluded + excluded.iter().filter(|e| **e).count();
+        if advisory_excluded > 0 {
+            info!(
+                artifact_id = %artifact.id,
+                advisory_excluded,
+                "dependencies matching ADVISORY_EXCLUDE_PATTERNS were not sent to \
+                 any external advisory feed (#5691)"
+            );
+        }
+
+        let gh_unasked = gh_results
+            .not_queried
+            .iter()
+            .filter(|&&i| !excluded.get(i).copied().unwrap_or(false))
+            .count();
+        if gh_unasked > 0 {
             tracing::debug!(
                 artifact_id = %artifact.id,
-                count = gh_results.not_queried.len(),
-                "GitHub Advisory does not serve these dependencies' ecosystems; \
-                 they were never asked about, and OSV is their only coverage"
+                count = gh_unasked,
+                "GitHub Advisory was not asked about these dependencies (no token, \
+                 or an ecosystem it does not serve); OSV is their only coverage"
             );
         }
 
@@ -9061,6 +9814,7 @@ impl DependencyScanner {
                     source: Some(source),
                     source_url: advisory_match.source_url,
                     finding_class,
+                    cvss: None,
                 });
             }
         }
@@ -9108,6 +9862,13 @@ fn completeness_for_feeds(degraded: bool) -> ScanCompleteness {
 // Scanner orchestrator
 // ---------------------------------------------------------------------------
 
+/// What a DB-update rescan (#5947) changes in a scan: which scanners run, and
+/// that only a result graded at or after `fresh_since` may be reused.
+struct RescanScope<'a> {
+    fresh_since: DateTime<Utc>,
+    scan_types: &'a [String],
+}
+
 pub struct ScannerService {
     db: PgPool,
     scanners: Vec<Arc<dyn Scanner>>,
@@ -9121,6 +9882,10 @@ pub struct ScannerService {
     scan_workspace_path: String,
     dependency_track:
         Option<Arc<crate::services::dependency_track_service::DependencyTrackService>>,
+    /// `SCAN_QUEUE_ENABLED`, mirrored here because the scan_on_upload trigger
+    /// is handed the scanner, not the config. Set by
+    /// [`crate::api::AppState::set_scanner_service`].
+    scan_queue_enabled: std::sync::atomic::AtomicBool,
 }
 
 /// Construction-only types and the scanner-registry owner.
@@ -9158,6 +9923,8 @@ mod construction {
             trivy_url: Option<String>,
             trivy_adapter_url: Option<String>,
             incus_scanner_enabled: bool,
+            // #6233: TRIVY_IGNORE_EMBEDDED_POM_DECLARATIONS.
+            trivy_ignore_embedded_pom_declarations: bool,
             storage: Arc<dyn StorageBackend>,
             storage_registry: Arc<crate::storage::StorageRegistry>,
             storage_base_path: String,
@@ -9222,10 +9989,15 @@ mod construction {
                         "Trivy filesystem scanner enabled (scanner-adapter at {})",
                         adapter_url
                     );
-                    scanners.push(Arc::new(TrivyFsScanner::new_with_adapter(
-                        adapter_url.clone(),
-                        scan_workspace_path.clone(),
-                    )));
+                    scanners.push(Arc::new(
+                        TrivyFsScanner::new_with_adapter(
+                            adapter_url.clone(),
+                            scan_workspace_path.clone(),
+                        )
+                        .with_ignore_embedded_pom_declarations(
+                            trivy_ignore_embedded_pom_declarations,
+                        ),
+                    ));
                     if let Some(capability) = incus_capability {
                         info!("Incus container image scanner enabled (scanner-adapter)");
                         scanners.push(Arc::new(
@@ -9239,10 +10011,12 @@ mod construction {
                 }
                 (None, Some(url)) => {
                     info!("Trivy filesystem scanner enabled (local CLI)");
-                    scanners.push(Arc::new(TrivyFsScanner::new(
-                        url.clone(),
-                        scan_workspace_path.clone(),
-                    )));
+                    scanners.push(Arc::new(
+                        TrivyFsScanner::new(url.clone(), scan_workspace_path.clone())
+                            .with_ignore_embedded_pom_declarations(
+                                trivy_ignore_embedded_pom_declarations,
+                            ),
+                    ));
                     if let Some(capability) = incus_capability {
                         info!("Incus container image scanner enabled (local CLI)");
                         scanners.push(Arc::new(crate::services::incus_scanner::IncusScanner::new(
@@ -9261,8 +10035,12 @@ mod construction {
             // image and intentionally stays fail-closed: a missing grype binary is
             // `classify_grype_spawn_error` -> hard error -> `failed`, the safety net
             // for an image that somehow ships no scanner engine at all.
-            info!("Grype scanner enabled");
             let mut grype_scanner = GrypeScanner::new(scan_workspace_path.clone());
+            if grype_scanner.is_installed() {
+                info!("Grype scanner enabled");
+            } else {
+                warn!("Grype scanner enabled but grype is not installed, grype scans fail here");
+            }
             // Wire the per-repo token minter so grype's registry pull is
             // authenticated for private images (#2093).
             if let Some(identity) = scan_identity.clone() {
@@ -9293,6 +10071,7 @@ mod construction {
                 storage_base_path,
                 scan_workspace_path,
                 dependency_track: None,
+                scan_queue_enabled: Default::default(),
             }
         }
     }
@@ -9307,6 +10086,18 @@ impl ScannerService {
         dt: Arc<crate::services::dependency_track_service::DependencyTrackService>,
     ) {
         self.dependency_track = Some(dt);
+    }
+
+    /// Route `scan_on_upload` through the durable scan queue (#5946).
+    pub fn set_scan_queue_enabled(&self, enabled: bool) {
+        self.scan_queue_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether `scan_on_upload` queues its scan instead of spawning it.
+    pub fn scan_queue_enabled(&self) -> bool {
+        self.scan_queue_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Synchronously create one placeholder `running` scan_result row per
@@ -9440,8 +10231,70 @@ impl ScannerService {
         force: bool,
         bypass_dedup: bool,
     ) -> Result<()> {
-        self.scan_artifact_inner(artifact_id, force, bypass_dedup, Some(prepared))
-            .await
+        // #5830: the trigger handler already returned these ids, and the
+        // scan runs detached, so whatever it returns nobody reads. Keep the
+        // ids to fail every row it did not finish, with the reason, instead
+        // of leaving them `running` until the stuck-scan janitor reaps them.
+        let prepared_ids: Vec<(String, Uuid)> = prepared
+            .iter()
+            .map(|(scan_type, id)| (scan_type.clone(), *id))
+            .collect();
+        let result = self
+            .scan_artifact_inner(artifact_id, force, bypass_dedup, Some(prepared), None)
+            .await;
+        self.fail_unfinished_prepared_scans(artifact_id, prepared_ids, result.as_ref().err())
+            .await;
+        result
+    }
+
+    /// Fail each of a trigger's pre-allocated `prepared` rows the scan left
+    /// `running` (#5830).
+    ///
+    /// A scan returns before its scanners reach their rows when the artifact
+    /// is gone, its bytes cannot be read, or a database call fails before or
+    /// between scanners. Each such row ends `failed` with that error, and the
+    /// artifact gets the same fail-closed treatment as a scanner that errored
+    /// ([`Self::flag_after_failed_scan`]). A row the scan finished is not
+    /// touched (the update is guarded on `running`), and a scan that returned
+    /// `Ok` with a row still `running` names that too rather than leaving it.
+    /// Best-effort: an error here is logged, and the janitor stays the
+    /// backstop.
+    async fn fail_unfinished_prepared_scans(
+        &self,
+        artifact_id: Uuid,
+        mut prepared: Vec<(String, Uuid)>,
+        error: Option<&AppError>,
+    ) {
+        prepared.sort();
+        let mut scanned: Option<String> = None;
+        let mut failed_any = false;
+        for (scan_type, scan_id) in prepared {
+            let reason = match error {
+                Some(e) => format!("scan stopped before the {scan_type} scanner finished: {e}"),
+                None => format!("scan finished without running the {scan_type} scanner"),
+            };
+            match self
+                .scan_result_service
+                .fail_scan_if_running(scan_id, &reason)
+                .await
+            {
+                Ok(Some(checksum)) => {
+                    warn!("Scan {} of artifact {}: {}", scan_id, artifact_id, reason);
+                    failed_any = true;
+                    scanned = scanned.or(checksum);
+                }
+                Ok(None) => {}
+                Err(e) => error!(
+                    "Failed to fail unfinished scan {} of artifact {}: {}",
+                    scan_id, artifact_id, e
+                ),
+            }
+        }
+        // The hold binds to the bytes the rows were prepared for.
+        if failed_any {
+            self.flag_after_failed_scan(artifact_id, scanned.as_deref())
+                .await;
+        }
     }
 
     /// Run the leaf scanners over raw in-memory bytes with NO `artifacts` row
@@ -9571,7 +10424,32 @@ impl ScannerService {
     /// proxy serve path threads this into `verdict_is_fresh` as
     /// `current_version` so a cached verdict from an older scanner / CVE-DB
     /// forces a re-scan instead of serving stale-clean until the TTL expires.
+    ///
+    /// Without the engine installed here, the newest version a live scan
+    /// worker reports, see [`Self::cve_scanner_version_for`].
     pub async fn cve_scanner_version(&self) -> Option<String> {
+        self.cve_scanner_version_for(None).await
+    }
+
+    /// [`Self::cve_scanner_version`] for one stored verdict. Without the
+    /// engine installed here, the verdict's own version when a live scan
+    /// worker runs it, else the newest live one, `None` with no live worker.
+    /// Also records the version's first sighting for the vulnerability-DB
+    /// update grace (#6300), once per version per process.
+    pub async fn cve_scanner_version_for(&self, stored: Option<&str>) -> Option<String> {
+        let cve = self.scanners.iter().find(|s| s.is_cve_authoritative())?;
+        let version = if cve.is_installed() {
+            cve.version().await
+        } else {
+            reported_version_for(&live_cve_scanner_versions(&self.db).await, stored)
+        }?;
+        crate::services::proxy_scan_service::observe_live_scanner_version(&self.db, &version).await;
+        Some(version)
+    }
+
+    /// The CVE scanner version this process can run itself, without the
+    /// version the scan workers report.
+    pub async fn local_cve_scanner_version(&self) -> Option<String> {
         cve_authoritative_scanner_version(&self.scanners).await
     }
 
@@ -9599,6 +10477,7 @@ impl ScannerService {
             storage_base_path,
             scan_workspace_path,
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         }
     }
 
@@ -9614,8 +10493,55 @@ impl ScannerService {
         force: bool,
         bypass_dedup: bool,
     ) -> Result<()> {
-        self.scan_artifact_inner(artifact_id, force, bypass_dedup, None)
+        self.scan_artifact_inner(artifact_id, force, bypass_dedup, None, None)
             .await
+    }
+
+    /// Rescan one artifact after a vulnerability-database update (#5947).
+    ///
+    /// Reuses only a result graded at or after `fresh_since` (the rescan's
+    /// start, on the database clock): the first row of a digest scans fresh,
+    /// every later row of that digest copies that fresh result as an
+    /// `is_reused` row instead of scanning the same bytes again. Earlier rows
+    /// are never touched, a rescan only adds results. Honours the repository's
+    /// scan config like [`Self::scan_artifact`].
+    ///
+    /// Only the scanners whose `scan_type` is in `scan_types` run: the ones
+    /// with a vulnerability database. A license or compliance result does not
+    /// go stale when a CVE database updates.
+    pub async fn rescan_artifact_graded_since(
+        &self,
+        artifact_id: Uuid,
+        fresh_since: DateTime<Utc>,
+        scan_types: &[String],
+    ) -> Result<()> {
+        self.scan_artifact_inner(
+            artifact_id,
+            false,
+            false,
+            None,
+            Some(RescanScope {
+                fresh_since,
+                scan_types,
+            }),
+        )
+        .await
+    }
+
+    /// The vulnerability-database build each registered scanner reports right
+    /// now (#5947), as `(scan_type, built_at)`. Live-API scanners (the
+    /// dependency scanner's `live:*` feeds) are left out: they have no build,
+    /// their "published" time is the query time.
+    pub async fn current_vuln_db_builds(&self) -> Vec<(String, DateTime<Utc>)> {
+        let mut builds = Vec::new();
+        for scanner in &self.scanners {
+            if let Some(p) = scanner.vuln_db().await {
+                if let (false, Some(at)) = (p.version.starts_with("live:"), p.published_at) {
+                    builds.push((scanner.scan_type().to_string(), at));
+                }
+            }
+        }
+        builds
     }
 
     async fn scan_artifact_inner(
@@ -9624,7 +10550,9 @@ impl ScannerService {
         force: bool,
         bypass_dedup: bool,
         prepared: Option<HashMap<String, Uuid>>,
+        rescan: Option<RescanScope<'_>>,
     ) -> Result<()> {
+        let fresh_since = rescan.as_ref().map(|r| r.fresh_since);
         // Fetch artifact and content
         let artifact = sqlx::query_as!(
             Artifact,
@@ -9801,10 +10729,31 @@ impl ScannerService {
         );
 
         for scanner in &self.scanners {
+            // #5947: a DB-update rescan runs only the database-backed scanners.
+            if let Some(r) = rescan.as_ref() {
+                if !r.scan_types.iter().any(|t| t == scanner.scan_type()) {
+                    continue;
+                }
+            }
             // Take any pre-allocated row id committed by the trigger handler.
             // The id was already returned to the client in TriggerScanResponse,
             // so we must keep the same row alive (UPDATE rather than INSERT).
             let prepared_action = resolve_prepared_action(prepared.remove(scanner.scan_type()));
+            // #5942: a retried queued job reaches here with the row its
+            // timed-out attempt recorded `failed`. Reopen it before anything
+            // below touches it: the dedup conversions (`convert_to_reused`)
+            // only update a `running` row, so on a `failed` one they were
+            // no-ops that left attempt 1's row and its partial findings as
+            // the artifact's latest result. The reopened
+            // row keeps counting as that failure for the gates until this
+            // attempt completes or fails it. Reopening is one statement,
+            // committed before any of those take their locks, so the lock
+            // order stays as it was.
+            if let PreparedScanAction::Reuse(target_id) = &prepared_action {
+                self.scan_result_service
+                    .reopen_failed_scan(*target_id)
+                    .await?;
+            }
 
             // Gate on applicability BEFORE creating a scan_results row or
             // copying a reusable result. A non-applicable scanner must leave
@@ -9824,7 +10773,11 @@ impl ScannerService {
             // was falsely BLOCKED (#1648). We now INSERT a terminal
             // `not_applicable` row so the artifact classifies as scanned-OK
             // (not unscanned) and the operator sees a deterministic record.
-            if !scanner.is_applicable_for_target(&target) {
+            let ungradeable = scanner
+                .is_cve_authoritative()
+                .then(|| hosted_cve_ungradeable_reason(&repository_format, upload_filename))
+                .flatten();
+            if ungradeable.is_some() || !scanner.is_applicable_for_target(&target) {
                 info!(
                     "Scanner {} not applicable for artifact {} (content_type={}, path={}), skipping",
                     scanner.name(),
@@ -9832,10 +10785,12 @@ impl ScannerService {
                     artifact.content_type,
                     artifact.path,
                 );
-                let reason = format!(
-                    "Scanner {} does not apply to this artifact format",
-                    scanner.name(),
-                );
+                let reason = ungradeable.map(str::to_string).unwrap_or_else(|| {
+                    format!(
+                        "Scanner {} does not apply to this artifact format",
+                        scanner.name(),
+                    )
+                });
                 match prepared_action {
                     PreparedScanAction::Reuse(target_id) => {
                         if let Err(e) = self
@@ -9898,6 +10853,50 @@ impl ScannerService {
                     .ok()
                     .flatten()
             };
+            // #5947: a DB-update rescan reuses only what was graded after it
+            // started; anything older is the stale verdict it exists to replace.
+            let reusable = match fresh_since {
+                Some(since) => reusable.filter(|r| r.completed_at.is_some_and(|c| c >= since)),
+                None => reusable,
+            };
+            // #4324: another artifact's zero-findings verdict may come from an
+            // upload of these bytes whose format expects no catalog, where an
+            // empty catalog still counts as complete. An upload that expects a
+            // catalog does not take it over: it keeps its own verdict if it has
+            // one (so it never gains a second completed row) and scans
+            // otherwise. A source that expected a catalog too was graded with
+            // one, so its clean stays reusable
+            let reusable = match reusable {
+                Some(r)
+                    if takes_over_a_verdict_without_catalog(
+                        expects_catalog,
+                        scanner.is_cve_authoritative(),
+                        &r,
+                        artifact_id,
+                    ) && !self
+                        .source_expected_a_catalog(&r, &content, upload_pin.is_some())
+                        .await =>
+                {
+                    self.scan_result_service
+                        .find_own_reusable_scan(
+                            artifact_id,
+                            checksum,
+                            scanner.scan_type(),
+                            DEDUP_TTL_DAYS,
+                            ZERO_FINDINGS_DEDUP_TTL_DAYS,
+                            pin_identity.as_deref(),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        // #5947: a rescan's own row predates the new database
+                        .filter(|own| {
+                            fresh_since
+                                .is_none_or(|since| own.completed_at.is_some_and(|c| c >= since))
+                        })
+                }
+                other => other,
+            };
             if let Some(mut source_scan) = reusable {
                 // #4425: `find_reusable_scan` only returns ORIGINAL scans, so
                 // an artifact whose own row is a reused copy is handed the
@@ -9908,7 +10907,11 @@ impl ScannerService {
                 // (pin, not_cataloged, TTL), so the #1373 branch below treats
                 // it as already scanned. A lookup error falls through to the
                 // copy, the pre-#4425 behaviour.
-                if needs_own_scan_lookup(source_scan.artifact_id, artifact_id, &prepared_action) {
+                // A rescan's fresh source must not be traded for this
+                // artifact's own (stale) row.
+                if fresh_since.is_none()
+                    && needs_own_scan_lookup(source_scan.artifact_id, artifact_id, &prepared_action)
+                {
                     match self
                         .scan_result_service
                         .find_own_reusable_scan(
@@ -10006,7 +11009,11 @@ impl ScannerService {
                     // is a pure re-derivation from existing rows, so it is cheap and
                     // idempotent (#2912).
                     if let Err(e) = self
-                        .update_quarantine_status(artifact_id, source_scan.findings_count)
+                        .update_quarantine_status_of(
+                            artifact_id,
+                            Some(&artifact.checksum_sha256),
+                            source_scan.findings_count,
+                        )
                         .await
                     {
                         warn!(
@@ -10056,8 +11063,12 @@ impl ScannerService {
                         );
                         catalog_set.record_reused(&reused.scan_completeness);
                         // Update quarantine status based on copied findings
-                        self.update_quarantine_status(artifact_id, reused.findings_count)
-                            .await?;
+                        self.update_quarantine_status_of(
+                            artifact_id,
+                            Some(&artifact.checksum_sha256),
+                            reused.findings_count,
+                        )
+                        .await?;
                         continue;
                     }
                     Err(e) => {
@@ -10072,6 +11083,7 @@ impl ScannerService {
             // Either reuse path failed or no reusable scan: run a fresh scan.
             // If we still have a prepared id, reuse it; otherwise create a row.
             let scan_result = match prepared_action {
+                // Reopened above when an earlier attempt left it `failed`.
                 PreparedScanAction::Reuse(target_id) => {
                     self.scan_result_service.get_scan(target_id).await?
                 }
@@ -10093,9 +11105,16 @@ impl ScannerService {
             // for dedup-checking and may sit briefly before scan invocation).
             // See issue #902.
             let started_at = chrono::Utc::now();
-            match scanner
-                .scan_target(&target, metadata.as_ref(), &content)
-                .await
+            // #5942: in a queued job the scanner stops at the job's deadline
+            // and its row is recorded `failed` (the job is then retried),
+            // instead of the job budget dropping the whole scan with this row
+            // and every later one left `running`. In-process scans run as
+            // before.
+            match crate::services::scan_queue::within_job_deadline(
+                scanner.name(),
+                scanner.scan_target(&target, metadata.as_ref(), &content),
+            )
+            .await
             {
                 Ok(ScanOutput {
                     findings,
@@ -10204,7 +11223,7 @@ impl ScannerService {
                             &repository_format,
                             &scope_name,
                             scope_version.as_deref(),
-                            crate::services::conda_identity::process_alias_map(),
+                            &crate::services::conda_identity::process_alias_map(),
                         );
                     let findings = match &component_scope {
                         Some(scope) => {
@@ -10306,10 +11325,12 @@ impl ScannerService {
                     // scanner. It is not completed without the findings it
                     // lost (that would be a cleaner verdict than the scanner
                     // gave), and `?` here used to abandon the row `running`
-                    // and skip every later scanner.
+                    // and skip every later scanner. #5942: on a row a retry
+                    // reopened, this replaces the failed attempt's findings
+                    // and packages in the same transaction.
                     if let Err(e) = self
                         .scan_result_service
-                        .create_findings(scan_result.id, artifact_id, &findings)
+                        .create_findings_for_row(scan_result.id, artifact_id, &findings)
                         .await
                     {
                         let reason = format!(
@@ -10320,6 +11341,7 @@ impl ScannerService {
                         error!("Scan of artifact {}: {}", artifact_id, reason);
                         self.record_failed_scan(
                             artifact_id,
+                            &artifact.checksum_sha256,
                             scan_result.id,
                             scanner.as_ref(),
                             &reason,
@@ -10444,7 +11466,13 @@ impl ScannerService {
                     } else {
                         (effective_completeness, completeness_reason.clone())
                     };
-                    self.scan_result_service
+                    // #5564: a `complete_scan` write the schema still refuses
+                    // (before 342, an over-long scanner version or vuln-db
+                    // identity) must fail THIS scan, named, and the set moves
+                    // on. The `?` here used to abandon the row `running` and
+                    // skip every later scanner.
+                    let settled = match self
+                        .scan_result_service
                         .complete_scan(
                             scan_result.id,
                             total,
@@ -10462,7 +11490,32 @@ impl ScannerService {
                             written_reason.as_deref(),
                             vuln_db.as_ref(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(settled) => settled,
+                        Err(e) => {
+                            let reason =
+                                format!("{} could not record its scan result: {e}", scanner.name());
+                            error!("Scan of artifact {}: {}", artifact_id, reason);
+                            self.record_failed_scan(
+                                artifact_id,
+                                &artifact.checksum_sha256,
+                                scan_result.id,
+                                scanner.as_ref(),
+                                &reason,
+                                started_at,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    // #6423: a queued job whose claim was recovered for a rerun
+                    // left the row as recovery recorded it. These totals were
+                    // discarded, so neither log them as a completed scan nor
+                    // grade quarantine on them: the rerun does both.
+                    if !settled {
+                        continue;
+                    }
                     catalog_set.record_completed(
                         scan_result.id,
                         contributed,
@@ -10506,7 +11559,12 @@ impl ScannerService {
                     );
 
                     // Update quarantine status
-                    self.update_quarantine_status(artifact_id, total).await?;
+                    self.update_quarantine_status_of(
+                        artifact_id,
+                        Some(&artifact.checksum_sha256),
+                        total,
+                    )
+                    .await?;
                 }
                 Err(AppError::ScannerEngineUnavailable(reason)) => {
                     // #2059 dropped the trivy CLI from the runtime image (image
@@ -10550,6 +11608,7 @@ impl ScannerService {
                     );
                     self.record_failed_scan(
                         artifact_id,
+                        &artifact.checksum_sha256,
                         scan_result.id,
                         scanner.as_ref(),
                         &e.to_string(),
@@ -10659,6 +11718,18 @@ impl ScannerService {
         // source repo. `purl_type` comes from the repo format because
         // purl encoding is a property of the format, not the artifact.
         let repo_format = repo_row.as_ref().and_then(|(_, fmt)| fmt.clone());
+        // DT-only policy: local scans/results/gates have already completed.
+        // Parse real coordinates before inventory extraction or SBOM generation.
+        let maven_coordinates = dt.maven_coordinates(repo_format.as_deref(), &artifact.path);
+        if let Some(coordinates) = maven_coordinates.as_ref() {
+            if dt.excludes_maven_classifier(coordinates) {
+                info!(artifact_id = %artifact.id, maven_group = %coordinates.group_id,
+                    maven_artifact = %coordinates.artifact_id, maven_version = %coordinates.version,
+                    classifier = ?coordinates.classifier,
+                    "Excluded Maven classifier from Dependency-Track submission");
+                return;
+            }
+        }
         let (repo_label, purl_type) =
             derive_dt_project_info(repo_row, &artifact.repository_id.to_string());
         let project_name = artifact.name.as_str();
@@ -10819,14 +11890,26 @@ impl ScannerService {
         // the endpoint URL, the DT response body, and (on 401/403) the
         // required DT team permissions. Without this, the operator sees a
         // fully green scan even when DT silently rejects every upload.
-        let dt_project = match dt
-            .get_or_create_project(
-                project_name,
-                artifact.version.as_deref(),
-                Some(&format!("Repository: {}", repo_label)),
+        let description = format!("Repository: {}", repo_label);
+        let project_result = if let Some(coordinates) =
+            maven_coordinates.as_ref().filter(|_| dt.auto_collections())
+        {
+            dt.get_or_create_maven_project(
+                &self.db,
+                artifact.repository_id,
+                coordinates,
+                &description,
             )
             .await
-        {
+        } else {
+            dt.get_or_create_project(
+                project_name,
+                artifact.version.as_deref(),
+                Some(&description),
+            )
+            .await
+        };
+        let dt_project = match project_result {
             Ok(p) => p,
             Err(e) => {
                 error!(
@@ -11204,6 +12287,7 @@ impl ScannerService {
     async fn record_failed_scan(
         &self,
         artifact_id: Uuid,
+        scanned: &str,
         scan_result_id: Uuid,
         scanner: &dyn Scanner,
         reason: &str,
@@ -11246,6 +12330,17 @@ impl ScannerService {
             );
         }
 
+        self.flag_after_failed_scan(artifact_id, Some(scanned))
+            .await;
+        Ok(())
+    }
+
+    /// The artifact side of a failed scan: `flagged` unless it is already in
+    /// a blocking state, then `block_on_fail` policies (#2912) bound to
+    /// `scanned`, the bytes the scan was for (the hold is unbound when that
+    /// is unknown, as [`Self::scan_hold_row`] does for `None`). The `flagged`
+    /// write is bound to `scanned` as well (#5766).
+    async fn flag_after_failed_scan(&self, artifact_id: Uuid, scanned: Option<&str>) {
         // Mark as flagged on failure (conservative), but never
         // downgrade an artifact that is already in a blocking or
         // admin-controlled quarantine-workflow state. A scanner
@@ -11253,13 +12348,24 @@ impl ScannerService {
         // artifact (policy violation, or admin action) must not
         // silently un-block it by stomping the status back to
         // 'flagged'. Only flag from a non-blocking state.
-        if let Err(e) = sqlx::query!(
-            "UPDATE artifacts SET quarantine_status = 'flagged' \
-             WHERE id = $1 \
-               AND (quarantine_status IS NULL \
-                    OR quarantine_status IN ('clean', 'flagged', 'unscanned'))",
-            artifact_id,
-        )
+        //
+        // #5766: bound to the bytes the scan was for. A tag row is rewritten
+        // in place when the tag moves, so after a failed scan of D1 an
+        // unbound write would mark D2, which this scan never read. On an OCI
+        // manifest row the write is a no-op once the row names other bytes;
+        // any other row is written as before.
+        let bind = scanned.map(|s| s.trim().to_ascii_lowercase());
+        if let Err(e) = sqlx::query(concat!(
+            "UPDATE artifacts a SET quarantine_status = 'flagged' \
+             WHERE a.id = $1 \
+               AND (a.quarantine_status IS NULL \
+                    OR a.quarantine_status IN ('clean', 'flagged', 'unscanned')) \
+               AND ($2::text IS NULL OR a.checksum_sha256 = $2::bpchar OR NOT ",
+            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+            ")"
+        ))
+        .bind(artifact_id)
+        .bind(bind.as_deref())
         .execute(&self.db)
         .await
         {
@@ -11273,8 +12379,8 @@ impl ScannerService {
         // 'flagged' is downloadable, so a `block_on_fail` policy has to
         // be applied here — this path never reaches
         // update_quarantine_status (#2912).
-        self.enforce_policy_after_failed_scan(artifact_id).await;
-        Ok(())
+        self.enforce_policy_after_failed_scan(artifact_id, scanned)
+            .await;
     }
 
     /// Apply scan policies after a scan *failed* (#2912).
@@ -11288,7 +12394,11 @@ impl ScannerService {
     /// Escalate-only: on a violation the artifact becomes a permanent quarantine;
     /// a clean evaluation leaves the `flagged` status the caller just set, so this
     /// can never downgrade. Guarded against `rejected`, and fails open on error.
-    async fn enforce_policy_after_failed_scan(&self, artifact_id: Uuid) {
+    ///
+    /// The hold binds to the bytes the scan read (`scanned`, #5646): when an
+    /// OCI tag moved to another image during the scan, the old image's row is
+    /// held, not the new one.
+    async fn enforce_policy_after_failed_scan(&self, artifact_id: Uuid, scanned: Option<&str>) {
         let repository_id: Option<Uuid> =
             match sqlx::query_scalar("SELECT repository_id FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
@@ -11332,16 +12442,31 @@ impl ScannerService {
             violations = %reason,
             "Quarantining artifact after failed scan due to scan policy violation"
         );
+        let (row_id, bind) = match self.scan_hold_row(artifact_id, scanned).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(
+                    artifact_id = %artifact_id,
+                    error = %e,
+                    "Failed to resolve the scanned image's row; not quarantining"
+                );
+                return;
+            }
+        };
         if let Err(e) = sqlx::query(
             "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
              quarantine_reason = $2, \
              quarantine_source = CASE WHEN quarantine_status = 'quarantined' \
                                            AND quarantine_until IS NULL \
-                                      THEN quarantine_source ELSE 'scan_policy' END \
-             WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'rejected'",
+                                      THEN quarantine_source ELSE $4 END \
+             WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'rejected' \
+               AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
         )
-        .bind(artifact_id)
+        .bind(row_id)
         .bind(&reason)
+        .bind(bind.as_deref())
+        .bind(scan_hold_source(artifact_id, row_id))
         .execute(&self.db)
         .await
         {
@@ -11363,7 +12488,91 @@ impl ScannerService {
     /// and clears the quarantine_until timestamp. Uses a conditional UPDATE
     /// (`WHERE quarantine_status = 'quarantined'`) to prevent a clean scan
     /// from overwriting a rejection set by an admin or another scanner.
+    #[cfg(test)]
     async fn update_quarantine_status(&self, artifact_id: Uuid, findings_count: i32) -> Result<()> {
+        self.update_quarantine_status_of(artifact_id, None, findings_count)
+            .await
+    }
+
+    /// The row a hold decided by a scan of `artifact_id` lands on, and the
+    /// checksum the write binds to (#5646). `scanned` is the sha256 hex of
+    /// the bytes the scan read. For an OCI manifest row whose tag moved to
+    /// another image meanwhile, that is a row of the scanned digest
+    /// ([`oci_manifests::hold_target`]); `None` when the scanned digest has
+    /// no row left, so nothing is written. Any other row is written as before,
+    /// unbound.
+    ///
+    /// [`oci_manifests::hold_target`]: crate::services::oci_manifests::hold_target
+    async fn scan_hold_row(
+        &self,
+        artifact_id: Uuid,
+        scanned: Option<&str>,
+    ) -> Result<Option<(Uuid, Option<String>)>> {
+        use crate::services::oci_manifests::{hold_target, manifest_checksum, HoldTarget};
+        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let Some(scanned) = scanned else {
+            return Ok(Some((artifact_id, None)));
+        };
+        if manifest_checksum(&self.db, artifact_id)
+            .await
+            .map_err(db_err)?
+            .is_none()
+        {
+            return Ok(Some((artifact_id, None)));
+        }
+        let bind = Some(scanned.trim().to_ascii_lowercase());
+        Ok(
+            match hold_target(&self.db, artifact_id, scanned.trim())
+                .await
+                .map_err(db_err)?
+            {
+                HoldTarget::Same => Some((artifact_id, bind)),
+                HoldTarget::Moved {
+                    artifact_id: target,
+                    held_digest,
+                    moved_to,
+                } => {
+                    tracing::info!(
+                        %artifact_id,
+                        held_artifact_id = %target,
+                        %held_digest,
+                        %moved_to,
+                        "OCI tag moved during the scan; its verdict applies to the scanned digest"
+                    );
+                    Some((target, bind))
+                }
+                HoldTarget::Gone {
+                    held_digest,
+                    moved_to,
+                } => {
+                    tracing::info!(
+                        %artifact_id,
+                        %held_digest,
+                        %moved_to,
+                        "OCI tag moved during the scan and the scanned digest has no row left; \
+                         verdict not applied"
+                    );
+                    None
+                }
+            },
+        )
+    }
+
+    /// [`Self::update_quarantine_status`] for the bytes `scanned` (sha256
+    /// hex) the scan read (#5646): see [`Self::scan_hold_row`]. The policy is
+    /// evaluated on `artifact_id`, whose scan results these are; the state
+    /// read and written is that of the row the verdict lands on.
+    async fn update_quarantine_status_of(
+        &self,
+        scanned_artifact_id: Uuid,
+        scanned: Option<&str>,
+        findings_count: i32,
+    ) -> Result<()> {
+        let Some((artifact_id, bind)) = self.scan_hold_row(scanned_artifact_id, scanned).await?
+        else {
+            return Ok(());
+        };
+        let hold_source = scan_hold_source(scanned_artifact_id, artifact_id);
         // Read the quarantine state and the owning repository in one round trip:
         // whether the artifact is in quarantine-period mode, whether that
         // quarantine is a timed hold (upload/age-gate, non-NULL quarantine_until)
@@ -11389,7 +12598,10 @@ impl ScannerService {
         let policy_result = match repository_id {
             Some(repository_id) => {
                 let svc = crate::services::policy_service::PolicyService::new(self.db.clone());
-                match svc.evaluate_artifact(artifact_id, repository_id).await {
+                match svc
+                    .evaluate_artifact(scanned_artifact_id, repository_id)
+                    .await
+                {
                     Ok(r) => Some(r),
                     Err(e) => {
                         tracing::warn!(
@@ -11419,11 +12631,12 @@ impl ScannerService {
         if matches!(current_status.as_deref(), Some("quarantined"))
             && !has_timed_hold
             && policy_result.as_ref().is_some_and(|p| p.allowed)
-            && crate::services::quarantine_service::release_cleared_scan_policy_hold(
+            && crate::services::quarantine_service::release_cleared_scan_policy_hold_bound(
                 &self.db,
                 artifact_id,
                 None,
                 "scan",
+                bind.as_deref(),
             )
             .await?
         {
@@ -11445,7 +12658,7 @@ impl ScannerService {
             );
         }
 
-        if decision.clear_until {
+        let written = if decision.clear_until {
             // Guard on BOTH halves of the predicate that selected this branch: the
             // artifact must still be quarantined AND still carry a timed hold.
             // Re-checking only the status would let this write land on an admin
@@ -11457,14 +12670,17 @@ impl ScannerService {
                 "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
                        quarantine_reason = CASE WHEN $2 = 'released' THEN NULL \
                                                 ELSE COALESCE($3, quarantine_reason) END, \
-                       quarantine_source = CASE WHEN $2 = 'quarantined' THEN 'scan_policy' \
+                       quarantine_source = CASE WHEN $2 = 'quarantined' THEN $5 \
                                                 ELSE quarantine_source END \
                  WHERE id = $1 AND quarantine_status = 'quarantined' \
-                       AND quarantine_until IS NOT NULL",
+                       AND quarantine_until IS NOT NULL \
+                       AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
             )
             .bind(artifact_id)
             .bind(&decision.status)
             .bind(&decision.reason)
+            .bind(bind.as_deref())
+            .bind(hold_source)
             .execute(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -11476,6 +12692,7 @@ impl ScannerService {
                     "Quarantine transition skipped: artifact is no longer under a timed hold"
                 );
             }
+            result.rows_affected()
         } else {
             // Deliberate change from the unguarded pre-enforcement UPDATE: a
             // completing scan must never downgrade a concurrently set admin
@@ -11484,19 +12701,54 @@ impl ScannerService {
                 "UPDATE artifacts SET quarantine_status = $2, \
                        quarantine_until = CASE WHEN $2 = 'quarantined' THEN NULL ELSE quarantine_until END, \
                        quarantine_reason = $3, \
-                       quarantine_source = CASE WHEN $2 = 'quarantined' THEN 'scan_policy' \
+                       quarantine_source = CASE WHEN $2 = 'quarantined' THEN $5 \
                                                 ELSE quarantine_source END \
                  WHERE id = $1 AND quarantine_status IS DISTINCT FROM 'quarantined' \
-                       AND quarantine_status IS DISTINCT FROM 'rejected'",
+                       AND quarantine_status IS DISTINCT FROM 'rejected' \
+                       AND ($4::text IS NULL OR checksum_sha256 = $4::bpchar)",
             )
             .bind(artifact_id)
             .bind(&decision.status)
             .bind(&decision.reason)
+            .bind(bind.as_deref())
+            .bind(hold_source)
             .execute(&self.db)
             .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .rows_affected()
+        };
+        // #5646: the tag moved between the row was resolved and the write,
+        // which the checksum binding then refused: decide again for the row of
+        // the scanned digest (once: that row's checksum never changes).
+        if written == 0
+            && bind.is_some()
+            && artifact_id == scanned_artifact_id
+            && crate::services::oci_manifests::manifest_checksum(&self.db, artifact_id)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?
+                .is_some_and(|now| Some(now.to_ascii_lowercase()) != bind)
+        {
+            return Box::pin(self.update_quarantine_status_of(
+                scanned_artifact_id,
+                scanned,
+                findings_count,
+            ))
+            .await;
         }
         Ok(())
+    }
+}
+
+/// The `quarantine_source` a scan's hold records on `row_id` (#5646): the
+/// scan-policy origin on the scanned row itself; `admin` on a row of the
+/// scanned digest that took the verdict after a tag move, as a carried hold
+/// is recorded (#5457): that row has no scan of its own, so an acknowledgement
+/// release would otherwise lift it with the findings still open.
+fn scan_hold_source(scanned_artifact_id: Uuid, row_id: Uuid) -> &'static str {
+    if scanned_artifact_id == row_id {
+        "scan_policy"
+    } else {
+        "admin"
     }
 }
 
@@ -11592,25 +12844,6 @@ pub(crate) mod test_helpers {
         }
     }
 
-    /// Assert that a scan result is an error containing the expected label.
-    pub fn assert_scan_failed(
-        result: &crate::error::Result<crate::services::scanner_service::ScanOutput>,
-        expected_label: &str,
-    ) {
-        assert!(
-            result.is_err(),
-            "scan() must return Err, not Ok(vec![]), when {} fails",
-            expected_label
-        );
-        let err_msg = result.as_ref().unwrap_err().to_string();
-        assert!(
-            err_msg.contains(&format!("{} failed", expected_label)),
-            "error message should contain '{} failed', got: {}",
-            expected_label,
-            err_msg
-        );
-    }
-
     /// A non-login scanner service-account `User` fixture (#2093). Shared by the
     /// image- and grype-scanner token-minter tests so the fixture is defined
     /// once.
@@ -11689,7 +12922,7 @@ pub(crate) mod test_helpers {
     /// Hold every scan-extraction permit, so that a scan queues until the guard
     /// drops (#5231). The semaphore is process-wide, which nextest's one process
     /// per test keeps to the test that calls this.
-    pub async fn hold_all_scan_permits() -> tokio::sync::OwnedSemaphorePermit {
+    pub(crate) async fn hold_all_scan_permits() -> tokio::sync::OwnedSemaphorePermit {
         super::scan_extraction_semaphore()
             .clone()
             .acquire_many_owned(super::max_concurrent_scan_extractions() as u32)
@@ -11840,6 +13073,7 @@ pub(crate) mod test_helpers {
                             source: Some("grype".to_string()),
                             source_url: None,
                             finding_class: crate::models::security::FindingClass::Vulnerability,
+                            cvss: None,
                         }],
                         ..Default::default()
                     })
@@ -11861,12 +13095,32 @@ pub(crate) mod test_helpers {
                             source: Some("grype".to_string()),
                             source_url: None,
                             finding_class: crate::models::security::FindingClass::Vulnerability,
+                            cvss: None,
                         }],
                     ))
                 }
             }
         }
     }
+}
+
+/// Test override: run an upload's scan inline in the triggering task (#5692).
+///
+/// Production fan-out stays fire-and-forget. A regression test that asserts
+/// which metadata the scan saw at its start needs the scan to run inside
+/// `trigger_scan_on_upload`, before the handler can proceed to its next write.
+#[cfg(test)]
+pub(crate) static TEST_INLINE_SCAN_ON_UPLOAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn scan_on_upload_runs_inline() -> bool {
+    TEST_INLINE_SCAN_ON_UPLOAD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(test))]
+fn scan_on_upload_runs_inline() -> bool {
+    false
 }
 
 /// Fire-and-forget `scan_on_upload` trigger for a freshly-inserted artifact.
@@ -11936,6 +13190,7 @@ pub async fn scan_on_upload_enabled(db: &PgPool, repository_id: Uuid) -> bool {
 /// the upload response is not delayed. Call it AFTER the row is committed
 /// (and after format metadata is written, where the handler writes any), so
 /// the scan sees the finished artifact. Returns whether a scan was spawned.
+/// Unit tests can set `TEST_INLINE_SCAN_ON_UPLOAD` to run it synchronously.
 ///
 /// The `every_format_upload_triggers_scan_on_upload` ratchet test in
 /// `api::handlers::proxy_helpers` requires every handler that inserts an
@@ -11950,15 +13205,93 @@ pub async fn trigger_scan_on_upload(
     artifact_id: Uuid,
 ) -> bool {
     record_upload_metrics(db, repository_id, artifact_id).await;
+    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id).await
+}
+
+/// [`trigger_scan_on_upload`] for a caller that already holds the
+/// repository's key and format and the artifact's size (the shared upload
+/// service's finalize, #6318): the upload is counted from them instead of a
+/// lookup, which saved nothing but a pool checkout per upload. The scan gate
+/// and the scan itself are the same code.
+pub async fn trigger_scan_on_upload_for(
+    db: &PgPool,
+    scanner: Option<Arc<ScannerService>>,
+    upload: (&str, &str, i64),
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> bool {
+    let (repo_key, format, size_bytes) = upload;
+    crate::services::metrics_service::record_artifact_upload(
+        repo_key,
+        format,
+        u64::try_from(size_bytes).unwrap_or(0),
+    );
+    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id).await
+}
+
+async fn trigger_scan_after_upload_metrics(
+    db: &PgPool,
+    scanner: Option<Arc<ScannerService>>,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> bool {
     let Some(scanner) = scanner else {
         return false;
     };
     let should_scan = scan_on_upload_enabled(db, repository_id).await;
-    spawn_scan_on_upload(should_scan, artifact_id, move |aid| async move {
+    if should_scan && scanner.scan_queue_enabled() {
+        match enqueue_scan_on_upload(db, repository_id, artifact_id).await {
+            Ok(()) => return true,
+            // The upload committed; a lost scan is worse than an in-process one.
+            Err(e) => tracing::warn!(
+                artifact_id = %artifact_id, error = %e,
+                "could not queue the scan_on_upload; running it in this process"
+            ),
+        }
+    }
+    let scan = move |aid| async move {
         if let Err(e) = scanner.scan_artifact(aid).await {
             tracing::warn!(artifact_id = %aid, error = %e, "scan_on_upload trigger failed");
         }
-    })
+    };
+    if scan_on_upload_runs_inline() {
+        scan(artifact_id).await;
+        return true;
+    }
+    spawn_scan_on_upload(should_scan, artifact_id, scan)
+}
+
+/// Queue a committed upload's scan at the hosted band (#5946). A pushed OCI
+/// manifest becomes one `hosted_image` job per (repository, digest); every
+/// other artifact one `hosted_upload` job.
+pub(crate) async fn enqueue_scan_on_upload(
+    db: &PgPool,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<()> {
+    use crate::services::scan_queue::{ScanQueue, PRIORITY_HOSTED};
+    // The worker selects manifest rows with the same predicate (#5946).
+    let row: Option<(String, bool)> =
+        sqlx::query_as(crate::services::scan_queue::UPLOAD_SCAN_TARGET_SQL)
+            .bind(artifact_id)
+            .bind(repository_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let queue = ScanQueue::new(db.clone());
+    match row {
+        Some((digest, true)) => {
+            queue
+                .enqueue_hosted_image(repository_id, &digest, PRIORITY_HOSTED)
+                .await?;
+        }
+        _ => {
+            queue
+                .enqueue_hosted_upload(artifact_id, PRIORITY_HOSTED)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Count one committed upload (#4642), labelled by the artifact's repository
@@ -12022,6 +13355,7 @@ mod tests {
             trivy_url,
             trivy_adapter_url,
             incus_scanner_enabled,
+            false,
             storage,
             storage_registry,
             "/tmp/ak-incus-construction-test".to_string(),
@@ -13202,6 +14536,154 @@ mod tests {
         );
     }
 
+    /// A `ScannerService` with no grype installed, as on an API pod without it.
+    fn service_without_grype(pool: &PgPool, ws: &str) -> ScannerService {
+        ScannerService {
+            db: pool.clone(),
+            scanners: vec![Arc::new(
+                crate::services::grype_scanner::GrypeScanner::new(ws.to_string()).with_binary(None),
+            )],
+            scan_result_service: Arc::new(ScanResultService::new(pool.clone())),
+            scan_config_service: Arc::new(ScanConfigService::new(pool.clone())),
+            storage: Arc::new(crate::storage::filesystem::FilesystemStorage::new(ws)),
+            storage_registry: Arc::new(crate::storage::StorageRegistry::new(
+                HashMap::new(),
+                "filesystem".to_string(),
+            )),
+            storage_base_path: ws.to_string(),
+            scan_workspace_path: ws.to_string(),
+            dependency_track: None,
+            scan_queue_enabled: Default::default(),
+        }
+    }
+
+    async fn clear_worker_versions(pool: &PgPool) {
+        sqlx::query("DELETE FROM scan_worker_scanner_versions")
+            .execute(pool)
+            .await
+            .expect("clear worker versions");
+    }
+
+    #[test]
+    fn reported_version_is_the_verdicts_own_when_a_live_worker_runs_it() {
+        let live = vec![
+            "grype-1+db-2026-11-14".to_string(),
+            "grype-1+db-2026-11-13".to_string(),
+        ];
+        for stored in ["grype-1+db-2026-11-14", "grype-1+db-2026-11-13"] {
+            assert_eq!(
+                reported_version_for(&live, Some(stored)).as_deref(),
+                Some(stored)
+            );
+        }
+        assert_eq!(
+            reported_version_for(&live, Some("grype-1+db-2026-11-12")).as_deref(),
+            Some("grype-1+db-2026-11-14")
+        );
+        assert_eq!(
+            reported_version_for(&live, None).as_deref(),
+            Some("grype-1+db-2026-11-14")
+        );
+        assert_eq!(
+            reported_version_for(&[], Some("grype-1+db-2026-11-14")),
+            None
+        );
+    }
+
+    /// Two workers on different vulnerability-DB builds: a verdict either one
+    /// graded stays fresh on an instance without grype, whichever worker
+    /// reported last. An older build than any live worker runs is stale.
+    /// `_queued`: scan worker tests publish too.
+    #[tokio::test]
+    async fn verdicts_of_every_live_worker_stay_fresh_without_grype_queued() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        clear_worker_versions(&pool).await;
+        let (old, new) = ("grype-0.121.3+db-2026-11-13", "grype-0.121.3+db-2026-11-14");
+        for (worker, version) in [("w-a", old), ("w-b", new), ("w-a", old)] {
+            publish_cve_scanner_version(&pool, worker, version)
+                .await
+                .expect("publish");
+        }
+        assert_eq!(
+            read_live_cve_scanner_versions(&pool, REPORTED_CVE_SCANNER_VERSION_LIVE_SECS).await,
+            vec![new.to_string(), old.to_string()]
+        );
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let service = service_without_grype(&pool, &workspace.path().to_string_lossy());
+        assert_eq!(service.local_cve_scanner_version().await, None);
+        let now = Utc::now();
+        let scanned_at = now - chrono::Duration::hours(1);
+        for stored in [old, new] {
+            let live = service.cve_scanner_version_for(Some(stored)).await;
+            assert!(
+                crate::services::proxy_scan_service::verdict_is_fresh(
+                    scanned_at,
+                    Some(stored),
+                    live.as_deref(),
+                    DEDUP_TTL_DAYS as i64,
+                    now
+                ),
+                "a verdict graded by a live worker ({stored}) is fresh, compared against {live:?}"
+            );
+        }
+        let older = "grype-0.121.3+db-2026-11-12";
+        let live = service.cve_scanner_version_for(Some(older)).await;
+        assert!(!crate::services::proxy_scan_service::verdict_is_fresh(
+            scanned_at,
+            Some(older),
+            live.as_deref(),
+            DEDUP_TTL_DAYS as i64,
+            now
+        ));
+        assert_eq!(service.cve_scanner_version().await.as_deref(), Some(new));
+
+        clear_worker_versions(&pool).await;
+    }
+
+    /// With every worker gone, the version they last reported stops counting
+    /// after four sweeps, and a worker gone a day is deleted on the next one.
+    #[tokio::test]
+    async fn a_version_no_live_worker_reports_is_ignored_without_grype_queued() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        clear_worker_versions(&pool).await;
+        let version = "grype-0.121.3+db-2026-11-13";
+        publish_cve_scanner_version(&pool, "w-gone", version)
+            .await
+            .expect("publish");
+        publish_cve_scanner_version(&pool, "w-long-gone", version)
+            .await
+            .expect("publish");
+        sqlx::query(
+            "UPDATE scan_worker_scanner_versions SET reported_at = NOW() - CASE worker_id \
+             WHEN 'w-gone' THEN interval '5 minutes' ELSE interval '2 days' END",
+        )
+        .execute(&pool)
+        .await
+        .expect("age the rows");
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let service = service_without_grype(&pool, &workspace.path().to_string_lossy());
+        assert_eq!(service.cve_scanner_version_for(Some(version)).await, None);
+        assert_eq!(service.cve_scanner_version().await, None);
+
+        publish_cve_scanner_version(&pool, "w-new", "grype-0.121.3+db-2026-11-14")
+            .await
+            .expect("publish");
+        let workers: Vec<String> =
+            sqlx::query_scalar("SELECT worker_id FROM scan_worker_scanner_versions ORDER BY 1")
+                .fetch_all(&pool)
+                .await
+                .expect("rows");
+        assert_eq!(workers, vec!["w-gone".to_string(), "w-new".to_string()]);
+
+        clear_worker_versions(&pool).await;
+    }
+
     /// Build a `ScannerService` wired to the fixture's pool and storage.
     ///
     /// Shared by the DB-backed quarantine tests so the (long) struct literal is
@@ -13221,6 +14703,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         }
     }
 
@@ -13320,6 +14803,165 @@ mod tests {
         .execute(&fx.pool)
         .await
         .expect("insert artifact");
+    }
+
+    /// #5646: a scan of an OCI image whose tag moved to another image while
+    /// the scan ran lands its verdict on the scanned digest, never on the tag
+    /// row that now names the new image. The tag row already names D2; the
+    /// scan read D1, whose only record is the registry's manifest row, so its
+    /// digest-path row is created and held (recorded `admin`, as a carried
+    /// hold is). The control scan of D2 itself holds the tag row.
+    #[tokio::test]
+    async fn scan_verdict_after_a_tag_move_holds_the_scanned_digest_5646() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let (d1, d2) = (fresh_checksum(), fresh_checksum());
+        let tag_row = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'app:1.0', 'v2/app/manifests/1.0', 10, $3, \
+                     'application/vnd.oci.image.manifest.v1+json', $4)",
+        )
+        .bind(tag_row)
+        .bind(fx.repo_id)
+        .bind(&d2)
+        .bind(format!("oci-manifests/sha256:{d2}"))
+        .execute(&fx.pool)
+        .await
+        .expect("insert tag row");
+        sqlx::query(
+            "INSERT INTO oci_manifests (repository_id, digest, content_type, size_bytes) \
+             VALUES ($1, $2, 'application/vnd.oci.image.manifest.v1+json', 10)",
+        )
+        .bind(fx.repo_id)
+        .bind(format!("sha256:{d1}"))
+        .execute(&fx.pool)
+        .await
+        .expect("record D1");
+        seed_completed_scan_with_high_finding(&fx.pool, tag_row, fx.repo_id).await;
+        seed_enabled_policy(&fx.pool, fx.repo_id, "gate-5646").await;
+
+        let scanner = scanner_for_fixture(&fx);
+        scanner
+            .update_quarantine_status_of(tag_row, Some(&d1), 1)
+            .await
+            .expect("verdict for D1");
+        let hold = |path: String| {
+            let pool = fx.pool.clone();
+            let repo = fx.repo_id;
+            async move {
+                sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                    "SELECT quarantine_status, quarantine_source FROM artifacts \
+                     WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+                )
+                .bind(repo)
+                .bind(path)
+                .fetch_optional(&pool)
+                .await
+                .expect("read hold")
+            }
+        };
+        let tag_after_d1 = hold("v2/app/manifests/1.0".into()).await;
+        let d1_row = hold(format!("v2/app/manifests/sha256:{d1}")).await;
+
+        scanner
+            .update_quarantine_status_of(tag_row, Some(&d2), 1)
+            .await
+            .expect("verdict for D2");
+        let tag_after_d2 = hold("v2/app/manifests/1.0".into()).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            tag_after_d1,
+            Some((None, None)),
+            "D1's verdict must not hold the tag row, which names D2"
+        );
+        assert_eq!(
+            d1_row,
+            Some((Some("quarantined".into()), Some("admin".into()))),
+            "D1's verdict holds D1's digest row"
+        );
+        assert_eq!(
+            tag_after_d2,
+            Some((Some("quarantined".into()), Some("scan_policy".into()))),
+            "control: D2's own verdict holds the tag row"
+        );
+    }
+
+    /// #5766: the `flagged` write after a FAILED scan binds to the bytes the
+    /// scan was for. The tag row already names D2 (the tag moved while the
+    /// scan of D1 ran), so the failure of D1's scan leaves it alone; the
+    /// control failure of a scan of D2 flags it. A non-manifest row is
+    /// flagged whatever `scanned` says, as before.
+    #[tokio::test]
+    async fn failed_scan_flag_after_a_tag_move_leaves_the_new_digest_5766() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let (d1, d2) = (fresh_checksum(), fresh_checksum());
+        let (tag_row, other_row) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, path, sum) in [
+            (tag_row, "v2/app/manifests/1.0", &d2),
+            (other_row, "app/readme.txt", &d2),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, \
+                                        checksum_sha256, content_type, storage_key, \
+                                        quarantine_status) \
+                 VALUES ($1, $2, $3, $3, 10, $4, 'application/octet-stream', $5, 'clean')",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .bind(path)
+            .bind(sum)
+            .bind(format!("k/{id}"))
+            .execute(&fx.pool)
+            .await
+            .expect("insert row");
+        }
+        let status = |id: Uuid| {
+            let pool = fx.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT quarantine_status FROM artifacts WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read status")
+            }
+        };
+
+        let scanner = scanner_for_fixture(&fx);
+        scanner.flag_after_failed_scan(tag_row, Some(&d1)).await;
+        let tag_after_d1 = status(tag_row).await;
+        scanner.flag_after_failed_scan(other_row, Some(&d1)).await;
+        let other_after_d1 = status(other_row).await;
+        scanner
+            .flag_after_failed_scan(tag_row, Some(&d2.to_ascii_uppercase()))
+            .await;
+        let tag_after_d2 = status(tag_row).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            tag_after_d1.as_deref(),
+            Some("clean"),
+            "a failed scan of D1 must not flag the tag row, which names D2"
+        );
+        assert_eq!(
+            other_after_d1.as_deref(),
+            Some("flagged"),
+            "a non-manifest row is flagged as before"
+        );
+        assert_eq!(
+            tag_after_d2.as_deref(),
+            Some("flagged"),
+            "control: a failed scan of D2 flags the tag row"
+        );
     }
 
     /// The regression test for the headline bug (#2912): an enabled scan policy
@@ -13580,6 +15222,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         };
 
         // A clean rescan (0 findings) must not release/downgrade the rejection.
@@ -13661,6 +15304,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         };
 
         // A clean rescan (0 findings) must not release the admin/policy hold.
@@ -13999,9 +15643,6 @@ mod tests {
         assert_eq!(format_grype_db_build("no such database"), None);
         assert_eq!(db_build_date_token("  "), None);
         assert_eq!(db_build_date_token("unknown"), None);
-        // The composed grype token stays within scan_results.scanner_version's
-        // VARCHAR(50).
-        assert!("grype-0.83.0+db-2026-08-10".len() <= 50);
     }
 
     /// #3296: the shared `trivy filesystem` severity allowlist must admit
@@ -14585,6 +16226,98 @@ mod tests {
             "timeout did not fire promptly; elapsed was {:?}",
             elapsed
         );
+    }
+
+    /// #5942: unset, blank, garbage or `0` is no limit (the behaviour before
+    /// the knob), so a scan that finishes today cannot start failing.
+    #[test]
+    fn scanner_process_timeout_is_off_unless_set() {
+        assert_eq!(parse_scanner_process_timeout(None), None);
+        assert_eq!(parse_scanner_process_timeout(Some("")), None);
+        assert_eq!(parse_scanner_process_timeout(Some("soon")), None);
+        assert_eq!(parse_scanner_process_timeout(Some("-1")), None);
+        assert_eq!(parse_scanner_process_timeout(Some("0")), None);
+        assert_eq!(
+            parse_scanner_process_timeout(Some(" 900 ")),
+            Some(Duration::from_secs(900))
+        );
+    }
+
+    /// `sh -c` that records its pid, then sleeps `secs` and prints `done`.
+    #[cfg(unix)]
+    fn sleeping_child(pidfile: &std::path::Path, secs: u32) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "echo $$ > '{}'; exec sleep {secs}",
+                pidfile.display()
+            ))
+            .kill_on_drop(true);
+        command
+    }
+
+    /// #5942: a local scanner process past `SCANNER_PROCESS_TIMEOUT_SECS` is
+    /// stopped (killed through `kill_on_drop`, not orphaned) and the scan gets
+    /// an error naming the limit. One that finishes inside the limit returns
+    /// its output untouched, and with no limit nothing changes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_scanner_process_past_its_limit_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+
+        let started = std::time::Instant::now();
+        let err = wait_scanner_process_with_limit(
+            "grype",
+            Some(Duration::from_secs(1)),
+            sleeping_child(&pidfile, 600).output(),
+        )
+        .await
+        .expect_err("a hung process must time out");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            err.to_string()
+                .contains("grype did not finish within SCANNER_PROCESS_TIMEOUT_SECS=1s"),
+            "{err}"
+        );
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let stat = std::path::PathBuf::from(format!("/proc/{}/stat", pid.trim()));
+        if std::path::Path::new("/proc/self/stat").exists() {
+            // Killed: gone, or a zombie until tokio reaps it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let alive = std::fs::read_to_string(&stat)
+                    .map(|s| !s.contains(") Z "))
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the timed-out child {} is still running",
+                    pid.trim()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        let mut slow = tokio::process::Command::new("/bin/sh");
+        slow.args(["-c", "sleep 1; echo done"]).kill_on_drop(true);
+        let out =
+            wait_scanner_process_with_limit("grype", Some(Duration::from_secs(20)), slow.output())
+                .await
+                .expect("inside the limit")
+                .expect("spawned");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+
+        let mut quick = tokio::process::Command::new("/bin/sh");
+        quick.args(["-c", "echo done"]);
+        let out = wait_scanner_process_with_limit("grype", None, quick.output())
+            .await
+            .expect("no limit")
+            .expect("spawned");
+        assert!(out.status.success());
     }
 
     /// Default `Scanner::version()` returns None so existing scanners
@@ -17048,6 +18781,286 @@ mod tests {
         );
     }
 
+    /// Every path under `root` whose file name is in
+    /// [`BUNDLED_DEPENDENCY_FILE_NAMES`], relative to `root`, sorted.
+    fn bundled_dependency_files_under(root: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = walkdir::WalkDir::new(root)
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                e.file_type().is_file()
+                    && BUNDLED_DEPENDENCY_FILE_NAMES
+                        .iter()
+                        .any(|n| e.file_name() == *n)
+            })
+            .map(|e| e.path().strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// A crate shaped like the three in #6440: a Go test mock
+    /// (`rustls-platform-verifier@0.7.1`), an example web frontend
+    /// (`sea-orm@2.0.0-rc.41`) and a PHP test fixture (`sea-schema@0.18.0`),
+    /// each naming a package with a critical advisory, plus a vendored jar and
+    /// files whose names only resemble a lockfile.
+    fn crate_with_foreign_lockfiles() -> Bytes {
+        crate_with_foreign_lockfiles_and(
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\nbuild = false\n",
+            &[],
+        )
+    }
+
+    /// [`crate_with_foreign_lockfiles`] with the given `Cargo.toml` and extra
+    /// entries (paths relative to the crate root).
+    fn crate_with_foreign_lockfiles_and(manifest: &str, extra: &[(&str, &[u8])]) -> Bytes {
+        let mut entries: Vec<(String, Vec<u8>)> = extra
+            .iter()
+            .map(|(path, body)| (format!("demo-1.0.0/{path}"), body.to_vec()))
+            .collect();
+        entries.push(("demo-1.0.0/Cargo.toml".into(), manifest.as_bytes().to_vec()));
+        for (path, body) in FOREIGN_LOCKFILE_CRATE_ENTRIES {
+            entries.push((format!("demo-1.0.0/{path}"), body.to_vec()));
+        }
+        let borrowed: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.clone()))
+            .collect();
+        Bytes::from(build_tar_gz(&borrowed))
+    }
+
+    const FOREIGN_LOCKFILE_CRATE_ENTRIES: &[(&str, &[u8])] = &[
+        ("Cargo.lock", BUNDLED_CARGO_LOCK.as_bytes()),
+        (
+            "src/tests/verification_mock/go.mod",
+            b"module mock\n\ngo 1.17\n\nrequire golang.org/x/crypto v0.0.0-20211117183948-ae814b36b871\n",
+        ),
+        (
+            "src/tests/verification_mock/go.sum",
+            b"golang.org/x/crypto v0.0.0-20211117183948-ae814b36b871 h1:x=\n",
+        ),
+        (
+            "examples/frontend/package-lock.json",
+            br#"{"name":"f","lockfileVersion":3,"packages":{"node_modules/form-data":{"version":"4.0.0"}}}"#,
+        ),
+        (
+            "tests/sakila/composer.lock",
+            br#"{"packages":[{"name":"doctrine/dbal","version":"3.0.0"}]}"#,
+        ),
+        ("android/libs/helper.jar", b"PK\x03\x04"),
+        ("tests/go.mod.orig", b"module old\n"),
+        ("src/lib.rs", b"// lib\n"),
+    ];
+
+    /// #6440: a pinned `.crate` with no build script (`build = false`) drops
+    /// every bundled dependency lockfile or manifest, not only its own
+    /// `Cargo.lock`. Cargo never installs from a Go,
+    /// npm or Composer lockfile inside a crate, so none of them may reach
+    /// either engine; the pin is the only dependency file left. Everything
+    /// else the crate ships, including a vendored jar and look-alike names,
+    /// is untouched.
+    #[tokio::test]
+    async fn test_prepare_pinned_drops_foreign_lockfiles_6440() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = crate_with_foreign_lockfiles();
+        let pin = ExpectedComponent::new(ComponentEcosystem::Cargo, "demo", "1.0.0");
+        assert!(
+            pin_agrees_with_content(&content, &pin, "demo-1.0.0.crate"),
+            "the fixture must be a crate the serve path would pin"
+        );
+
+        let workspace =
+            pinned_workspace(&tmp.path().join("ws"), "demo-1.0.0.crate", &content, &pin).await;
+
+        assert_eq!(
+            bundled_dependency_files_under(&workspace),
+            vec![PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME)],
+            "the pin must be the only dependency file either engine can catalog"
+        );
+        let crate_root = workspace.join(SCAN_ARCHIVE_SUBDIR).join("demo-1.0.0");
+        for kept in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "android/libs/helper.jar",
+            "tests/go.mod.orig",
+        ] {
+            assert!(crate_root.join(kept).exists(), "{kept} must be kept");
+        }
+    }
+
+    /// #6440 scope: like #5143, the removal applies ONLY to a Cargo pin. An
+    /// unpinned scan and an archive pinned as another ecosystem keep grading
+    /// every lockfile they ship, exactly as before.
+    #[tokio::test]
+    async fn test_foreign_lockfiles_kept_without_a_cargo_pin_6440() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = crate_with_foreign_lockfiles();
+        let artifact = test_helpers::make_test_artifact(
+            "demo-1.0.0.crate",
+            "application/octet-stream",
+            "demo-1.0.0.crate",
+        );
+        let unpinned = ScanWorkspace::prepare_pinned(
+            tmp.path().join("unpinned").to_str().unwrap(),
+            None,
+            &artifact,
+            &content,
+            None,
+        )
+        .await
+        .expect("prepare");
+        let expected: Vec<PathBuf> = [
+            "demo-1.0.0/Cargo.lock",
+            "demo-1.0.0/examples/frontend/package-lock.json",
+            "demo-1.0.0/src/tests/verification_mock/go.mod",
+            "demo-1.0.0/src/tests/verification_mock/go.sum",
+            "demo-1.0.0/tests/sakila/composer.lock",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(bundled_dependency_files_under(&unpinned), expected);
+
+        let zip = Bytes::from(build_zip(&[
+            (
+                "example.com/m@v1.0.0/go.mod",
+                b"module example.com/m\n".to_vec(),
+            ),
+            (
+                "example.com/m@v1.0.0/web/package-lock.json",
+                br#"{"name":"w","lockfileVersion":3,"packages":{}}"#.to_vec(),
+            ),
+        ]));
+        let go =
+            ExpectedComponent::coordinate_pin(ComponentEcosystem::Go, "example.com/m", "v1.0.0")
+                .expect("a module path is pinnable");
+        let ws = pinned_workspace(&tmp.path().join("go"), "v1.0.0.zip", &zip, &go).await;
+        let found = bundled_dependency_files_under(&ws);
+        assert!(
+            found.contains(
+                &PathBuf::from(SCAN_ARCHIVE_SUBDIR)
+                    .join("example.com/m@v1.0.0/web/package-lock.json")
+            ),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&PathBuf::from(SCAN_ARCHIVE_SUBDIR).join("example.com/m@v1.0.0/go.mod")),
+            "{found:?}"
+        );
+    }
+
+    /// #6440 guard: a crate that can run code while a dependent builds it (a
+    /// build script or a proc-macro) could install from a bundled lockfile,
+    /// so it keeps its foreign lockfiles graded and loses only its own
+    /// `Cargo.lock` (#5143). A crate whose `Cargo.toml` names no `build`
+    /// follows cargo's own rule: a `build.rs` next to it is a build script. A
+    /// manifest that cannot be read keeps the files too.
+    #[tokio::test]
+    async fn test_crate_running_code_at_build_keeps_foreign_lockfiles_6440() {
+        let pin_file = PathBuf::from(SCAN_PIN_SUBDIR).join(CARGO_LOCK_NAME);
+        let mut foreign_kept: Vec<PathBuf> = [
+            "demo-1.0.0/examples/frontend/package-lock.json",
+            "demo-1.0.0/src/tests/verification_mock/go.mod",
+            "demo-1.0.0/src/tests/verification_mock/go.sum",
+            "demo-1.0.0/tests/sakila/composer.lock",
+        ]
+        .iter()
+        .map(|p| PathBuf::from(SCAN_ARCHIVE_SUBDIR).join(p))
+        .collect();
+        foreign_kept.push(pin_file.clone());
+        foreign_kept.sort();
+        let pin_only = vec![pin_file];
+        let pkg = "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+        let build_rs: &[(&str, &[u8])] = &[("build.rs", b"fn main() {}\n")];
+        type Extra<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: Vec<(&str, String, Extra, &Vec<PathBuf>)> = vec![
+            (
+                "explicit build script",
+                format!("{pkg}build = \"build.rs\"\n"),
+                build_rs,
+                &foreign_kept,
+            ),
+            (
+                "implicit build.rs",
+                pkg.to_string(),
+                build_rs,
+                &foreign_kept,
+            ),
+            (
+                "proc-macro",
+                format!("{pkg}build = false\n\n[lib]\nproc-macro = true\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "proc_macro (underscore)",
+                format!("{pkg}build = false\n\n[lib]\nproc_macro = true\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "legacy crate-type proc-macro",
+                format!("{pkg}build = false\n\n[lib]\ncrate-type = [\"proc-macro\"]\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "legacy crate_type proc-macro (underscore)",
+                format!("{pkg}build = false\n\n[lib]\ncrate_type = [\"rlib\", \"proc-macro\"]\n"),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "crate-type without proc-macro",
+                format!("{pkg}build = false\n\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n"),
+                &[],
+                &pin_only,
+            ),
+            (
+                "manifest names another crate than the pin",
+                "[package]\nname = \"other\"\nversion = \"1.0.0\"\nbuild = false\n".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+            (
+                "manifest names another version than the pin",
+                "[package]\nname = \"demo\"\nversion = \"1.0.1\"\nbuild = false\n".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+            ("no build key, no build.rs", pkg.to_string(), &[], &pin_only),
+            (
+                "unparsable manifest",
+                "[package\nname = ".to_string(),
+                &[],
+                &foreign_kept,
+            ),
+        ];
+        let pin = ExpectedComponent::new(ComponentEcosystem::Cargo, "demo", "1.0.0");
+        for (i, (label, manifest, extra, want)) in cases.into_iter().enumerate() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let content = crate_with_foreign_lockfiles_and(&manifest, extra);
+            // The serve path never pins a crate whose manifest it cannot read;
+            // staging one anyway shows the helper keeps the files when it
+            // cannot decide.
+            let ws = pinned_workspace(
+                &tmp.path().join(format!("ws{i}")),
+                "demo-1.0.0.crate",
+                &content,
+                &pin,
+            )
+            .await;
+            assert_eq!(&bundled_dependency_files_under(&ws), want, "{label}");
+            assert!(
+                !ws.join(SCAN_ARCHIVE_SUBDIR)
+                    .join("demo-1.0.0")
+                    .join(CARGO_LOCK_NAME)
+                    .exists(),
+                "{label}: the crate's own Cargo.lock always goes (#5143)"
+            );
+        }
+    }
+
     /// #3603: a hosted `.nupkg` must leave a `*.deps.json`. The filename is
     /// fixed, so a package id can never choose a path component.
     #[tokio::test]
@@ -17299,9 +19312,157 @@ mod tests {
             .unwrap();
         assert_eq!(
             installed,
-            "P:libcrypto3\nV:3.1.4-r0\nA:x86_64\no:openssl\n\n"
+            "P:libcrypto3\nV:3.1.4-r0\nA:x86_64\no:openssl\n\n\
+             P:openssl\nV:3.1.4-r0\nA:x86_64\no:openssl\n\n",
+            "a subpackage is written with its origin's record too (#5236)"
         );
         assert!(!ws.join(DPKG_STATUS_PATH).exists());
+    }
+
+    /// #5236: an Alpine subpackage's synthetic installed db carries a second
+    /// record for its origin at the same version, so the engine catalogs the
+    /// origin as itself and searches the CPEs it knows for it (`haxx:curl`
+    /// for `curl`; `libcurl` alone generated only `libcurl:libcurl`). A
+    /// package that is its own origin, or names none, gets one record.
+    #[test]
+    fn apk_installed_pin_adds_the_origin_record_for_a_subpackage_5236() {
+        let ctx = |source: Option<&str>| os_context("alpine", "3.22", "x86_64", source);
+        assert_eq!(
+            apk_installed_pin("libcurl", "8.14.1-r4", &ctx(Some("curl"))),
+            "P:libcurl\nV:8.14.1-r4\nA:x86_64\no:curl\n\n\
+             P:curl\nV:8.14.1-r4\nA:x86_64\no:curl\n\n"
+        );
+        assert_eq!(
+            apk_installed_pin("curl", "8.14.1-r4", &ctx(Some("curl"))),
+            "P:curl\nV:8.14.1-r4\nA:x86_64\no:curl\n\n"
+        );
+        assert_eq!(
+            apk_installed_pin("busybox", "1.36.1-r15", &ctx(None)),
+            "P:busybox\nV:1.36.1-r15\nA:x86_64\n\n"
+        );
+        assert_eq!(
+            apk_installed_pin("busybox", "1.36.1-r15", &ctx(Some(" "))),
+            "P:busybox\nV:1.36.1-r15\nA:x86_64\no: \n\n",
+            "a blank origin names no second package"
+        );
+    }
+
+    /// #5236: what a scanner reports for the synthetic origin record is the
+    /// subpackage's. Its findings are renamed to the served package (so the
+    /// per-pin dedup collapses an advisory matched both through the origin's
+    /// feed and on the record), and the record leaves the inventory and the
+    /// catalog. Other components, and every non-Alpine pin, are untouched.
+    #[test]
+    fn fold_apk_origin_record_attributes_the_origin_record_to_the_subpackage_5236() {
+        let finding = |component: &str, version: &str, cve: &str| RawFinding {
+            severity: Severity::Critical,
+            title: format!("{cve} in {component}"),
+            description: None,
+            cve_id: Some(cve.to_string()),
+            affected_component: Some(component.to_string()),
+            affected_version: Some(version.to_string()),
+            fixed_version: None,
+            source: Some("grype".to_string()),
+            source_url: None,
+            finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
+        };
+        let package = |name: &str, version: &str| RawPackage {
+            name: name.to_string(),
+            version: Some(version.to_string()),
+            purl: None,
+            license: None,
+            source_target: None,
+        };
+        let cataloged = |name: &str, version: &str| CatalogedComponent {
+            name: name.to_string(),
+            version: version.to_string(),
+        };
+        let output = || ScanOutput {
+            findings: vec![
+                finding("libcurl", "8.14.1-r4", "CVE-2025-0001"),
+                finding("curl", "8.14.1-r4", "CVE-2025-0001"),
+                finding("curl", "8.14.1-r4", "CVE-2025-0002"),
+                finding("curl", "7.0.0-r0", "CVE-2025-0003"),
+            ],
+            packages: vec![
+                package("libcurl", "8.14.1-r4"),
+                package("curl", "8.14.1-r4"),
+                package("alpine-baselayout", "3.7.0-r0"),
+            ],
+            scan_completeness: ScanCompleteness::Complete,
+            cataloged: Some(vec![
+                cataloged("libcurl", "8.14.1-r4"),
+                cataloged("curl", "8.14.1-r4"),
+            ]),
+            vuln_db: None,
+        };
+        let pin = ExpectedComponent::os_package(
+            ComponentEcosystem::Alpine,
+            "libcurl",
+            "8.14.1-r4",
+            os_context("alpine", "3.22", "x86_64", Some("curl")),
+        )
+        .unwrap();
+
+        let mut folded = output();
+        fold_apk_origin_record(&mut folded, Some(&pin));
+        let named: Vec<(&str, &str)> = folded
+            .findings
+            .iter()
+            .map(|f| (f.affected_component.as_deref().unwrap(), f.title.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("libcurl", "CVE-2025-0001 in libcurl"),
+                ("libcurl", "CVE-2025-0001 in libcurl"),
+                ("libcurl", "CVE-2025-0002 in libcurl"),
+                // Another version of the origin is not the synthetic record.
+                ("curl", "CVE-2025-0003 in curl"),
+            ]
+        );
+        assert_eq!(
+            folded
+                .packages
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["libcurl", "alpine-baselayout"]
+        );
+        assert_eq!(
+            folded.cataloged,
+            Some(vec![cataloged("libcurl", "8.14.1-r4")])
+        );
+        // The pin's dedup then counts the doubly matched advisory once.
+        let deduped = dedupe_findings(folded.findings, Some(ComponentEcosystem::Alpine));
+        assert_eq!(deduped.len(), 3, "{deduped:?}");
+
+        // No-ops: a package that is its own origin, a Debian pin, no pin.
+        let own = ExpectedComponent::os_package(
+            ComponentEcosystem::Alpine,
+            "curl",
+            "8.14.1-r4",
+            os_context("alpine", "3.22", "x86_64", Some("curl")),
+        )
+        .unwrap();
+        let deb = ExpectedComponent::os_package(
+            ComponentEcosystem::Debian,
+            "libcurl4",
+            "8.14.1-r4",
+            os_context("debian", "12", "amd64", Some("curl")),
+        )
+        .unwrap();
+        for pin in [Some(&own), Some(&deb), None] {
+            let mut untouched = output();
+            fold_apk_origin_record(&mut untouched, pin);
+            assert_eq!(
+                format!("{:?}", untouched.findings),
+                format!("{:?}", output().findings)
+            );
+            assert_eq!(untouched.packages, output().packages);
+            assert_eq!(untouched.cataloged, output().cataloged);
+        }
     }
 
     /// An OS package pin with no release would catalog the package and grade
@@ -19414,6 +21575,7 @@ tonic-build = "0.12"
             cache_ttl,
             delta_sink: None,
             osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+            exclusions: AdvisoryExclusions::default(),
         };
 
         let deps: Vec<_> = (0..1001)
@@ -19506,6 +21668,7 @@ tonic-build = "0.12"
             cache_ttl,
             delta_sink: None,
             osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+            exclusions: AdvisoryExclusions::default(),
         };
 
         let deps = vec![Dependency {
@@ -19612,6 +21775,7 @@ tonic-build = "0.12"
             cache_ttl,
             delta_sink: Some(sink.clone()),
             osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+            exclusions: AdvisoryExclusions::default(),
         };
         (server, client, sink)
     }
@@ -19680,6 +21844,7 @@ tonic-build = "0.12"
             cache_ttl: Duration::from_secs(3600),
             delta_sink: Some(sink.clone()),
             osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+            exclusions: AdvisoryExclusions::default(),
         };
         let deps = vec![Dependency {
             name: "never-seen-pkg".to_string(),
@@ -19737,6 +21902,7 @@ tonic-build = "0.12"
                 cache_ttl: Duration::from_secs(3600),
                 delta_sink: None,
                 osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+                exclusions: AdvisoryExclusions::default(),
             })
         }
 
@@ -19907,6 +22073,64 @@ tonic-build = "0.12"
                 1,
                 "the inventory still carries what the manifest declared (#903)"
             );
+        }
+
+        /// #5666 end to end: a fat jar bundling a vulnerable library is
+        /// queried for it and produces the finding, where it used to send the
+        /// feed nothing and report 0.
+        #[tokio::test]
+        async fn test_scan_of_fat_jar_grades_bundled_library() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/querybatch"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{ "vulns": [{
+                        "id": "GHSA-jfh8-c2jp-5v3q",
+                        "summary": "Remote code injection in Log4j",
+                        "aliases": ["CVE-2021-44228"],
+                        "database_specific": { "severity": "CRITICAL" },
+                        "affected": [{ "ranges": [{ "events": [{ "fixed": "2.15.0" }] }] }]
+                    }]}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let scanner = DependencyScanner::new(advisory_client_at(&format!(
+                "{}/v1/querybatch",
+                server.uri()
+            )));
+            let fat = zip_owned(vec![
+                pom_properties_entry("com.example", "app", "1.0.0"),
+                (
+                    "BOOT-INF/lib/log4j-core-2.14.1.jar".into(),
+                    zip_owned(vec![pom_properties_entry(
+                        "org.apache.logging.log4j",
+                        "log4j-core",
+                        "2.14.1",
+                    )]),
+                ),
+            ]);
+            let artifact = make_artifact(
+                "app-1.0.0.jar",
+                "com/example/app/1.0.0/app-1.0.0.jar",
+                Some("1.0.0"),
+            );
+            let out = scanner
+                .scan(&artifact, None, &Bytes::from(fat))
+                .await
+                .expect("scan");
+
+            assert_eq!(out.findings.len(), 1, "{:?}", out.findings);
+            assert_eq!(
+                out.findings[0].affected_component.as_deref(),
+                Some("org.apache.logging.log4j:log4j-core")
+            );
+            assert!(out
+                .packages
+                .iter()
+                .any(|p| p.name == "org.apache.logging.log4j:log4j-core"
+                    && p.version.as_deref() == Some("2.14.1")));
         }
 
         // -------------------------------------------------------------------
@@ -20263,6 +22487,165 @@ tonic-build = "0.12"
                     .map(|m| &m.id)
                     .collect::<Vec<_>>()
             );
+        }
+
+        // -------------------------------------------------------------------
+        // #5691: internal packages are never named to an external feed
+        // -------------------------------------------------------------------
+
+        /// `advisory_client_for` with `ADVISORY_EXCLUDE_PATTERNS` set to `raw`.
+        fn excluding_client(osv_url: &str, github: Option<&str>, raw: &str) -> AdvisoryClient {
+            let mut client = Arc::try_unwrap(advisory_client_for(osv_url, github))
+                .unwrap_or_else(|_| unreachable!("a fresh Arc has one owner"));
+            client.exclusions = AdvisoryExclusions::parse(raw);
+            client
+        }
+
+        fn eco_dep(name: &str, version: &str, ecosystem: &str) -> Dependency {
+            Dependency {
+                name: name.to_string(),
+                version: Some(version.to_string()),
+                ecosystem: ecosystem.to_string(),
+            }
+        }
+
+        /// The names in every querybatch the mock received.
+        async fn osv_names_sent(server: &MockServer) -> Vec<String> {
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.url.path() == "/v1/querybatch")
+                .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+                .flat_map(|b| {
+                    b["queries"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|q| q["package"]["name"].as_str().map(str::to_string))
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn test_excluded_package_is_never_sent_to_osv_and_public_one_still_is() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/querybatch"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "results": [{ "vulns": [{ "id": "GHSA-j7hp-h8jx-5ppr" }] }]
+                })))
+                .mount(&server)
+                .await;
+            let client = excluding_client(
+                &format!("{}/v1/querybatch", server.uri()),
+                None,
+                "pkg:pypi/acme-*",
+            );
+
+            let lookup = client
+                .query_osv_detailed(&[pypi("acme-billing", "4.2.0"), pypi("pillow", "10.0.0")])
+                .await;
+
+            assert_eq!(
+                osv_names_sent(&server).await,
+                vec!["pillow".to_string()],
+                "the internal package must not appear in any OSV request"
+            );
+            assert!(
+                !lookup.degraded,
+                "a deliberate exclusion is not an unanswered question"
+            );
+            assert_eq!(lookup.not_queried, vec![0]);
+            assert!(lookup.per_dep[0].is_empty());
+            assert_eq!(
+                lookup.per_dep[1].len(),
+                1,
+                "the public package keeps its match"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_a_batch_of_only_excluded_packages_sends_no_request() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+            let client = excluding_client(
+                &format!("{}/v1/querybatch", server.uri()),
+                None,
+                "pkg:npm/@acme/*",
+            );
+            let lookup = client
+                .query_osv_detailed(&[eco_dep("@acme/billing", "4.2.0", "npm")])
+                .await;
+            assert!(!lookup.degraded);
+            assert_eq!(lookup.not_queried, vec![0]);
+        }
+
+        #[tokio::test]
+        async fn test_excluded_package_is_never_sent_to_github() {
+            let gh = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/advisories"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&gh)
+                .await;
+            let client = excluding_client(
+                "http://127.0.0.1:1/unused",
+                Some(&format!("{}/advisories", gh.uri())),
+                "pkg:maven/com.example.internal/*",
+            );
+            let lookup = client
+                .query_github_detailed(&[
+                    eco_dep("com.example.internal:billing-lib", "4.2.0", "Maven"),
+                    eco_dep("org.apache.commons:commons-text", "1.9", "Maven"),
+                ])
+                .await;
+
+            let asked: Vec<String> = gh
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|r| r.url.query().unwrap_or_default().to_string())
+                .collect();
+            assert_eq!(
+                asked.len(),
+                1,
+                "only the public package is asked: {asked:?}"
+            );
+            assert!(asked[0].contains("commons-text"));
+            assert!(!asked.iter().any(|q| q.contains("internal")));
+            assert!(!lookup.degraded);
+            assert_eq!(lookup.not_queried, vec![0]);
+        }
+
+        /// Unset, nothing changes: every dependency is asked, as before #5691.
+        #[tokio::test]
+        async fn test_no_exclusions_sends_every_package() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/querybatch"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "results": [{}, {}] })),
+                )
+                .mount(&server)
+                .await;
+            let client = excluding_client(&format!("{}/v1/querybatch", server.uri()), None, "");
+            let lookup = client
+                .query_osv_detailed(&[pypi("acme-billing", "4.2.0"), pypi("pillow", "10.0.0")])
+                .await;
+            assert_eq!(
+                osv_names_sent(&server).await,
+                vec!["acme-billing".to_string(), "pillow".to_string()]
+            );
+            assert!(lookup.not_queried.is_empty());
         }
 
         // -------------------------------------------------------------------
@@ -20964,6 +23347,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         }
     }
 
@@ -21084,6 +23468,154 @@ tonic-build = "0.12"
     }
 
     // -----------------------------------------------------------------------
+    // CVSS summary of a proxy verdict (#5263)
+    // -----------------------------------------------------------------------
+
+    fn scored(severity: Severity, score: Option<f64>) -> RawFinding {
+        RawFinding {
+            cvss: score.map(|s| crate::models::security::CvssAssessment {
+                score: CvssScore::from_f64(s).unwrap(),
+                version: Some("3.1".to_string()),
+                vector: None,
+                source: Some("nvd@nist.gov".to_string()),
+            }),
+            ..make_finding(severity)
+        }
+    }
+
+    /// The summary is the highest score among scored findings and the highest
+    /// severity among unscored findings above `Info`.
+    #[test]
+    fn test_proxy_verdict_cvss_summary() {
+        let verdict = aggregate_proxy_verdict(
+            &[
+                scored(Severity::High, Some(7.5)),
+                scored(Severity::Low, Some(9.8)),
+                scored(Severity::Critical, Some(6.0)),
+                scored(Severity::Medium, None),
+                scored(Severity::Low, None),
+            ],
+            None,
+        );
+        assert_eq!(verdict.max_severity, Some(Severity::Critical));
+        assert_eq!(verdict.max_cvss_score, CvssScore::from_f64(9.8));
+        assert_eq!(verdict.max_unscored_severity, Some(Severity::Medium));
+        assert_eq!(
+            verdict.grade(),
+            crate::services::proxy_scan_service::VerdictGrade {
+                max_severity: Some(Severity::Critical),
+                max_cvss_score: CvssScore::from_f64(9.8),
+                max_unscored_severity: Some(Severity::Medium),
+            }
+        );
+
+        let all_scored = aggregate_proxy_verdict(&[scored(Severity::High, Some(7.5))], None);
+        assert_eq!(all_scored.max_unscored_severity, None);
+        let none_scored = aggregate_proxy_verdict(&[scored(Severity::High, None)], None);
+        assert_eq!(none_scored.max_cvss_score, None);
+        assert_eq!(none_scored.max_unscored_severity, Some(Severity::High));
+    }
+
+    #[test]
+    fn scored_info_is_evaluated_by_numeric_policies() {
+        use crate::services::proxy_scan_service::{CvssGate, ProxySeverityGate as G};
+        let verdict = aggregate_proxy_verdict(&[scored(Severity::Info, Some(9.8))], None);
+        assert!(verdict.is_vulnerable());
+        assert_eq!(verdict.verdict_token(), "vulnerable");
+        assert_eq!(verdict.max_cvss_score, CvssScore::from_f64(9.8));
+        assert_eq!(verdict.max_unscored_severity, None);
+        let numeric = G::Cvss(CvssGate {
+            min_score: CvssScore::from_f64(8.0).unwrap(),
+            unscored_severity: Severity::High,
+            any_severity: None,
+        });
+        assert!(numeric.blocks_grade(verdict.grade()));
+        assert!(!G::BlockOnAny.blocks_grade(verdict.grade()));
+        assert!(!G::Threshold(Severity::Info).blocks_grade(verdict.grade()));
+        assert!(G::stricter(G::BlockOnAny, numeric).blocks_grade(verdict.grade()));
+        assert!(!aggregate_proxy_verdict(&[scored(Severity::Info, None)], None).is_vulnerable());
+    }
+
+    #[test]
+    fn deduplication_preserves_unscored_policy_evidence_in_either_order() {
+        use crate::services::proxy_scan_service::{CvssGate, ProxySeverityGate};
+        let mut unscored = scored(Severity::High, None);
+        unscored.cve_id = Some("CVE-2024-0001".to_string());
+        unscored.affected_component = Some("requests".to_string());
+        unscored.affected_version = Some("2.0.0".to_string());
+        let mut scored_copy = unscored.clone();
+        scored_copy.cvss = scored(Severity::High, Some(7.5)).cvss;
+        let gate = ProxySeverityGate::Cvss(CvssGate {
+            min_score: CvssScore::from_f64(8.0).unwrap(),
+            unscored_severity: Severity::High,
+            any_severity: None,
+        });
+        for findings in [
+            vec![unscored.clone(), scored_copy.clone()],
+            vec![scored_copy.clone(), unscored],
+        ] {
+            let verdict =
+                aggregate_deduped_proxy_verdict(findings, Some(ComponentEcosystem::Python), None);
+            assert_eq!(verdict.findings_count, 1);
+            assert_eq!(verdict.findings.len(), 1);
+            assert_eq!(verdict.max_cvss_score, CvssScore::from_f64(7.5));
+            assert_eq!(verdict.max_unscored_severity, Some(Severity::High));
+            assert!(gate.blocks_grade(verdict.grade()));
+        }
+        let scored_only = aggregate_deduped_proxy_verdict(
+            vec![scored_copy],
+            Some(ComponentEcosystem::Python),
+            None,
+        );
+        assert!(!gate.blocks_grade(scored_only.grade()));
+    }
+
+    /// Duplicates of one vulnerability in one component collapse to the most
+    /// severe copy, and that copy carries the highest score either had,
+    /// whichever order they arrive in.
+    #[test]
+    fn test_dedupe_findings_keeps_the_highest_cvss_score() {
+        let copy = |severity: Severity, score: Option<f64>| RawFinding {
+            cvss: scored(severity, score).cvss,
+            ..dedup_finding(
+                Some("CVE-2024-0001"),
+                Some("requests"),
+                Some("2.0.0"),
+                severity,
+                Some("grype"),
+                "dup",
+            )
+        };
+        for (first, second) in [
+            (copy(Severity::High, None), copy(Severity::Low, Some(9.1))),
+            (copy(Severity::Low, Some(9.1)), copy(Severity::High, None)),
+            (
+                copy(Severity::High, Some(7.0)),
+                copy(Severity::Low, Some(9.1)),
+            ),
+        ] {
+            let deduped = dedupe_findings(vec![first, second], Some(ComponentEcosystem::Python));
+            assert_eq!(deduped.len(), 1);
+            assert_eq!(deduped[0].severity, Severity::High);
+            assert_eq!(
+                deduped[0].cvss.as_ref().map(|c| c.score),
+                CvssScore::from_f64(9.1)
+            );
+        }
+    }
+
+    /// The finding rows shown to an operator carry the assessment the
+    /// verdict was graded by.
+    #[test]
+    fn test_retain_proxy_findings_carries_the_cvss_assessment() {
+        let mut finding = scored(Severity::High, Some(8.8));
+        finding.cve_id = Some("CVE-2024-0002".to_string());
+        let retained = retain_proxy_findings(&[finding.clone()]);
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].cvss, finding.cvss);
+    }
+
+    // -----------------------------------------------------------------------
     // dedupe_findings — proxy scan findings_count inflation fix
     //
     // Mechanism under test: `ScanWorkspace::prepare_pinned` catalogs a PyPI
@@ -21112,6 +23644,7 @@ tonic-build = "0.12"
             source: source.map(str::to_string),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         }
     }
 
@@ -22395,6 +24928,7 @@ tonic-build = "0.12"
             source: Some("trivy".to_string()),
             source_url: Some("https://trivy.dev/vuln/CVE-2024-0001".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["severity"], "critical");
@@ -22420,6 +24954,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["severity"], "info");
@@ -22465,6 +25000,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: Some("https://example.com".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         let cloned = finding.clone();
         assert_eq!(cloned.severity, finding.severity);
@@ -23072,6 +25608,111 @@ tonic-build = "0.12"
         let deps = DependencyScanner::extract_dependencies(&artifact, None, &content);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].ecosystem, "NuGet");
+    }
+
+    // -----------------------------------------------------------------------
+    // extract_dependencies - JVM archives (#5666)
+    // -----------------------------------------------------------------------
+
+    fn pom_properties_entry(group: &str, artifact: &str, version: &str) -> (String, Vec<u8>) {
+        (
+            format!("META-INF/maven/{group}/{artifact}/pom.properties"),
+            format!(
+                "#Generated by Maven\ngroupId={group}\nartifactId={artifact}\nversion={version}\n"
+            )
+            .into_bytes(),
+        )
+    }
+
+    fn zip_owned(entries: Vec<(String, Vec<u8>)>) -> Vec<u8> {
+        let refs: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.clone()))
+            .collect();
+        build_zip(&refs)
+    }
+
+    /// #5666: a Spring Boot fat jar is binary, so the dependency scanner
+    /// returned no dependencies for it and graded 0 findings however many
+    /// vulnerable libraries it bundled. The libraries under `BOOT-INF/lib/`
+    /// are now queried at the versions their own `pom.properties` declare;
+    /// the application's own coordinate is not one of them.
+    #[test]
+    fn test_extract_dependencies_fat_jar_bundled_libraries() {
+        let lib = |g: &str, a: &str, v: &str| zip_owned(vec![pom_properties_entry(g, a, v)]);
+        let fat = zip_owned(vec![
+            pom_properties_entry("com.example", "app", "1.0.0"),
+            (
+                "BOOT-INF/classes/application.properties".into(),
+                b"x=1".to_vec(),
+            ),
+            (
+                "BOOT-INF/lib/jackson-databind-2.9.10.jar".into(),
+                lib("com.fasterxml.jackson.core", "jackson-databind", "2.9.10"),
+            ),
+            (
+                "BOOT-INF/lib/log4j-core-2.14.1.jar".into(),
+                lib("org.apache.logging.log4j", "log4j-core", "2.14.1"),
+            ),
+            (
+                "BOOT-INF/lib/commons-collections-3.2.1.jar".into(),
+                lib("commons-collections", "commons-collections", "3.2.1"),
+            ),
+        ]);
+        let artifact = make_artifact(
+            "app-1.0.0.jar",
+            "com/example/app/1.0.0/app-1.0.0.jar",
+            Some("1.0.0"),
+        );
+        let mut deps: Vec<(String, Option<String>, String)> =
+            DependencyScanner::extract_dependencies(&artifact, None, &Bytes::from(fat))
+                .into_iter()
+                .map(|d| (d.name, d.version, d.ecosystem))
+                .collect();
+        deps.sort();
+        let want = |n: &str, v: &str| (n.to_string(), Some(v.to_string()), "Maven".to_string());
+        assert_eq!(
+            deps,
+            vec![
+                want("com.fasterxml.jackson.core:jackson-databind", "2.9.10"),
+                want("commons-collections:commons-collections", "3.2.1"),
+                want("org.apache.logging.log4j:log4j-core", "2.14.1"),
+            ]
+        );
+    }
+
+    /// #5666: a shaded jar carries the `pom.properties` of what it bundles
+    /// beside its own; a war bundles under `WEB-INF/lib/`. A renamed archive
+    /// outside a Maven layout keeps its own coordinate out by file name, and
+    /// a jar that is not a zip yields nothing rather than an error.
+    #[test]
+    fn test_extract_dependencies_shaded_jar_war_and_garbage() {
+        let shaded = zip_owned(vec![
+            pom_properties_entry("org.example", "tool", "2.1"),
+            pom_properties_entry("com.google.guava", "guava", "20.0"),
+        ]);
+        let artifact = make_artifact("tool-2.1-all.jar", "uploads/tool-2.1-all.jar", None);
+        let deps = DependencyScanner::extract_dependencies(&artifact, None, &Bytes::from(shaded));
+        assert_eq!(deps.len(), 1, "{deps:?}");
+        assert_eq!(deps[0].name, "com.google.guava:guava");
+        assert_eq!(deps[0].version.as_deref(), Some("20.0"));
+
+        let war = zip_owned(vec![(
+            "WEB-INF/lib/snakeyaml-1.26.jar".into(),
+            zip_owned(vec![pom_properties_entry("org.yaml", "snakeyaml", "1.26")]),
+        )]);
+        let artifact = make_artifact("site.WAR", "site.WAR", None);
+        let deps = DependencyScanner::extract_dependencies(&artifact, None, &Bytes::from(war));
+        assert_eq!(deps.len(), 1, "{deps:?}");
+        assert_eq!(deps[0].name, "org.yaml:snakeyaml");
+
+        let artifact = make_artifact("broken.jar", "broken.jar", None);
+        assert!(DependencyScanner::extract_dependencies(
+            &artifact,
+            None,
+            &Bytes::from_static(b"not a zip")
+        )
+        .is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -24534,6 +27175,7 @@ tonic-build = "0.12"
     async fn test_scan_extraction_lone_tenant_reaches_full_global() {
         let global = Arc::new(Semaphore::new(4));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 2; // ceil(4/2)
         let tenant = Uuid::new_v4();
 
@@ -24541,7 +27183,13 @@ tonic-build = "0.12"
         for i in 0..4 {
             let permit = tokio::time::timeout(
                 Duration::from_millis(500),
-                acquire_scan_extraction_permit_from(tenant, global.clone(), registry.clone(), fair),
+                acquire_scan_extraction_permit_from(
+                    tenant,
+                    global.clone(),
+                    registry.clone(),
+                    freed.clone(),
+                    fair,
+                ),
             )
             .await
             .unwrap_or_else(|_| panic!("lone tenant throttled at permit {} of N=4", i));
@@ -24556,7 +27204,13 @@ tonic-build = "0.12"
         // The 5th scan is correctly bounded by the GLOBAL cap, not per-tenant.
         let blocked = tokio::time::timeout(
             Duration::from_millis(150),
-            acquire_scan_extraction_permit_from(tenant, global.clone(), registry.clone(), fair),
+            acquire_scan_extraction_permit_from(
+                tenant,
+                global.clone(),
+                registry.clone(),
+                freed.clone(),
+                fair,
+            ),
         )
         .await;
         assert!(
@@ -24567,6 +27221,102 @@ tonic-build = "0.12"
         drop(held);
     }
 
+    /// #5243: a lone tenant STAYS at `N` past its first wave. With N=4 and a
+    /// fair share of 2, its first four scans are two fair-share scans and two
+    /// bursts, and the rest wait over its share. When the bursts finish, the
+    /// waiting scans take the two permits they returned. Before the fix those
+    /// scans woke only when a fair-share scan finished, so the permits sat
+    /// idle and the tenant ran two scans at a time from then on. A second
+    /// tenant queued on the pool still gets the next permit ahead of the first
+    /// tenant's backlog.
+    #[tokio::test]
+    async fn test_scan_extraction_lone_tenant_stays_at_full_global_after_first_wave() {
+        let global = Arc::new(Semaphore::new(4));
+        let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
+        let fair = 2;
+        let tenant = Uuid::new_v4();
+        let acquire = |t: Uuid| {
+            let (g, r, f) = (global.clone(), registry.clone(), freed.clone());
+            tokio::spawn(async move { acquire_scan_extraction_permit_from(t, g, r, f, fair).await })
+        };
+
+        let mut wave = Vec::new();
+        for _ in 0..4 {
+            wave.push(
+                acquire_scan_extraction_permit_from(
+                    tenant,
+                    global.clone(),
+                    registry.clone(),
+                    freed.clone(),
+                    fair,
+                )
+                .await,
+            );
+        }
+        let bursts: Vec<_> = wave.split_off(2);
+        assert!(
+            bursts.iter().all(|p| p._tenant.is_none()),
+            "scans 3 and 4 burst"
+        );
+        let backlog: Vec<_> = (0..4).map(|_| acquire(tenant)).collect();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(backlog.iter().all(|h| !h.is_finished()), "the pool is full");
+
+        // The two bursts finish: two of the waiting scans take their permits.
+        drop(bursts);
+        let mut started = Vec::new();
+        let mut waiting = Vec::new();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for h in backlog {
+            if h.is_finished() {
+                started.push(h.await.expect("scan task"));
+            } else {
+                waiting.push(h);
+            }
+        }
+        assert_eq!(
+            started.len(),
+            2,
+            "a lone tenant fell back to its fair share once its bursts finished"
+        );
+        assert_eq!(
+            global.available_permits(),
+            0,
+            "every permit is in use again"
+        );
+
+        // Contention: a second tenant queues on the pool, and the next permit a
+        // first-tenant burst returns goes to it, not to the first tenant's
+        // remaining backlog.
+        let peer = acquire(Uuid::new_v4());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let burst = started.pop().expect("a burst");
+        assert!(burst._tenant.is_none());
+        drop(burst);
+        let peer_permit = tokio::time::timeout(Duration::from_millis(1000), peer)
+            .await
+            .expect("the second tenant starved behind the first tenant's backlog")
+            .expect("peer task");
+        assert!(
+            waiting.iter().all(|h| !h.is_finished()),
+            "the first tenant's backlog overtook the queued second tenant"
+        );
+
+        drop(peer_permit);
+        drop(started);
+        drop(wave);
+        for h in waiting {
+            drop(
+                tokio::time::timeout(Duration::from_millis(1000), h)
+                    .await
+                    .expect("backlog drains")
+                    .expect("scan task"),
+            );
+        }
+        assert_eq!(global.available_permits(), 4);
+    }
+
     /// Under contention a busy tenant cannot monopolize the FIFO: a second
     /// tenant's single scan acquires a global permit ahead of the first tenant's
     /// backlog, because that backlog waits on tenant 1's OWN semaphore rather
@@ -24575,18 +27325,29 @@ tonic-build = "0.12"
     async fn test_scan_extraction_second_tenant_not_starved_by_backlog() {
         let global = Arc::new(Semaphore::new(2));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 1; // ceil(2/2)
         let tenant1 = Uuid::new_v4();
         let tenant2 = Uuid::new_v4();
 
         // Tenant 1 saturates the global pool alone: one fair-share permit plus
         // one opportunistic burst permit.
-        let p1_fair =
-            acquire_scan_extraction_permit_from(tenant1, global.clone(), registry.clone(), fair)
-                .await;
-        let p1_burst =
-            acquire_scan_extraction_permit_from(tenant1, global.clone(), registry.clone(), fair)
-                .await;
+        let p1_fair = acquire_scan_extraction_permit_from(
+            tenant1,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
+        let p1_burst = acquire_scan_extraction_permit_from(
+            tenant1,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
         assert_eq!(
             global.available_permits(),
             0,
@@ -24597,18 +27358,20 @@ tonic-build = "0.12"
         let backlog = {
             let g = global.clone();
             let r = registry.clone();
-            tokio::spawn(
-                async move { acquire_scan_extraction_permit_from(tenant1, g, r, fair).await },
-            )
+            let f = freed.clone();
+            tokio::spawn(async move {
+                acquire_scan_extraction_permit_from(tenant1, g, r, f, fair).await
+            })
         };
 
         // Tenant 2 arrives and queues on the global semaphore.
         let t2 = {
             let g = global.clone();
             let r = registry.clone();
-            tokio::spawn(
-                async move { acquire_scan_extraction_permit_from(tenant2, g, r, fair).await },
-            )
+            let f = freed.clone();
+            tokio::spawn(async move {
+                acquire_scan_extraction_permit_from(tenant2, g, r, f, fair).await
+            })
         };
 
         // Let both queued tasks register their waiters.
@@ -24636,6 +27399,7 @@ tonic-build = "0.12"
     async fn test_scan_extraction_no_deadlock_and_prunes_idle_tenants() {
         let global = Arc::new(Semaphore::new(4));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 2;
         let tenants: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
 
@@ -24644,8 +27408,9 @@ tonic-build = "0.12"
             let tenant = tenants[i % tenants.len()];
             let g = global.clone();
             let r = registry.clone();
+            let f = freed.clone();
             handles.push(tokio::spawn(async move {
-                let _permit = acquire_scan_extraction_permit_from(tenant, g, r, fair).await;
+                let _permit = acquire_scan_extraction_permit_from(tenant, g, r, f, fair).await;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }));
         }
@@ -24676,21 +27441,33 @@ tonic-build = "0.12"
     async fn test_scan_extraction_cancelled_acquire_does_not_leak_refcount() {
         let global = Arc::new(Semaphore::new(1));
         let registry: TenantExtractionRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let freed = Arc::new(Notify::new());
         let fair = 1;
         let blocker = Uuid::new_v4();
         let victim = Uuid::new_v4();
 
         // Saturate the global pool so the next acquire parks on the global await.
-        let held =
-            acquire_scan_extraction_permit_from(blocker, global.clone(), registry.clone(), fair)
-                .await;
+        let held = acquire_scan_extraction_permit_from(
+            blocker,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
 
         // The victim is within its fair share (fresh tenant), so it reserves its
         // tenant slot and then blocks at `global.acquire_owned().await`. The
         // timeout drops the acquire future at exactly that cancellation point.
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
-            acquire_scan_extraction_permit_from(victim, global.clone(), registry.clone(), fair),
+            acquire_scan_extraction_permit_from(
+                victim,
+                global.clone(),
+                registry.clone(),
+                freed.clone(),
+                fair,
+            ),
         )
         .await;
         assert!(
@@ -24706,9 +27483,14 @@ tonic-build = "0.12"
 
         // Normal acquire/release cycle stays symmetric after the cancellation.
         drop(held);
-        let permit =
-            acquire_scan_extraction_permit_from(victim, global.clone(), registry.clone(), fair)
-                .await;
+        let permit = acquire_scan_extraction_permit_from(
+            victim,
+            global.clone(),
+            registry.clone(),
+            freed.clone(),
+            fair,
+        )
+        .await;
         assert_eq!(
             registry.lock().unwrap().get(&victim).map(|e| e.refs),
             Some(1),
@@ -26248,6 +29030,7 @@ tonic-build = "0.12"
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         }];
         let out = ScanOutput::findings_only(findings);
         assert_eq!(out.findings.len(), 1);
@@ -26660,6 +29443,81 @@ tonic-build = "0.12"
         );
     }
 
+    /// #6379: a Trivy license list that joins a conjunctive compound
+    /// expression with other terms keeps the expression, so the SBOM
+    /// exports an expression of real licenses, not one with an opaque
+    /// `LicenseRef-MIT-AND-PSF-2.0` operand. Parentheses, `+` and an
+    /// element longer than the 64-character LicenseRef body survive too.
+    /// An element with `OR` stays wrapped (#1152), alone or joined, and so
+    /// does prose that is not an SPDX expression.
+    #[test]
+    fn test_sanitize_trivy_licenses_keeps_conjunctive_expressions_6379() {
+        let long = "Apache-2.0 AND BSD-3-Clause AND MIT AND ISC AND Zlib AND BSL-1.0 AND 0BSD";
+        assert!(long.len() > 64);
+        let long_want = format!("{long} AND MIT");
+        for (raw, want) in [
+            (
+                vec!["MIT AND PSF-2.0", "ISC"],
+                "MIT AND LicenseRef-PSF-2.0 AND ISC",
+            ),
+            (
+                vec!["ISC", "MIT AND PSF-2.0"],
+                "ISC AND MIT AND LicenseRef-PSF-2.0",
+            ),
+            (vec!["MIT AND PSF-2.0"], "MIT AND LicenseRef-PSF-2.0"),
+            (
+                vec!["(MIT AND PSF-2.0)", "isc"],
+                "(MIT AND LicenseRef-PSF-2.0) AND ISC",
+            ),
+            (vec!["GPL-2.0+ AND MIT", "ISC"], "GPL-2.0+ AND MIT AND ISC"),
+            (
+                vec!["Apache-2.0 WITH LLVM-exception", "MIT"],
+                "Apache-2.0 WITH LLVM-exception AND MIT",
+            ),
+            (
+                vec!["  MIT   AND\tPSF-2.0 ", "ISC"],
+                "MIT AND LicenseRef-PSF-2.0 AND ISC",
+            ),
+            // Operands are canonicalised: known ids take their case, an
+            // unlisted id is wrapped on its own.
+            (vec!["mit AND zlib", "isc"], "MIT AND Zlib AND ISC"),
+            (
+                vec!["MIT AND Acme-EULA", "ISC"],
+                "MIT AND LicenseRef-Acme-EULA AND ISC",
+            ),
+            (vec![long, "MIT"], long_want.as_str()),
+            // #1152 unchanged: a choice is never kept as an expression.
+            (
+                vec!["MIT OR Apache-2.0", "ISC"],
+                "LicenseRef-MIT-OR-Apache-2.0 AND ISC",
+            ),
+            (
+                vec!["(MIT AND ISC) OR GPL-3.0-only"],
+                "LicenseRef-MIT-AND-ISC-OR-GPL-3.0-only",
+            ),
+            // Prose with operator words is not an expression.
+            (
+                vec!["GPL v2 and MIT", "ISC"],
+                "LicenseRef-GPL-v2-and-MIT AND ISC",
+            ),
+            (
+                vec!["MIT/Apache-2.0 AND ISC"],
+                "LicenseRef-MIT-Apache-2.0-AND-ISC",
+            ),
+        ] {
+            let raw: Vec<String> = raw.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                sanitize_trivy_licenses(&raw).as_deref(),
+                Some(want),
+                "{raw:?}"
+            );
+        }
+        // An oversized element is still wrapped and capped.
+        let huge = vec![format!("MIT{}", " AND MIT".repeat(64))];
+        let out = sanitize_trivy_licenses(&huge).unwrap();
+        assert!(out.starts_with("LicenseRef-") && out.len() <= 75, "{out}");
+    }
+
     // -----------------------------------------------------------------------
     // Trivy partial-scan signal (issue #1153)
     // -----------------------------------------------------------------------
@@ -27042,6 +29900,7 @@ tonic-build = "0.12"
                         source: Some("grype".to_string()),
                         source_url: None,
                         finding_class: crate::models::security::FindingClass::Vulnerability,
+                        cvss: None,
                     }])),
                 }
             }
@@ -27478,6 +30337,18 @@ tonic-build = "0.12"
         assert!(!ComponentEcosystem::Conda.engine_catalogs_the_package());
     }
 
+    /// A queued job stores the ecosystem as a token a worker on another build
+    /// decodes. A rename that updates only one side silently drops the pin,
+    /// and an unpinned scan grades nothing while recording `clean`.
+    #[test]
+    fn test_ecosystem_db_token_round_trips() {
+        for eco in ComponentEcosystem::ALL {
+            assert_eq!(ComponentEcosystem::from_db_str(eco.as_db_str()), Some(eco));
+        }
+        assert_eq!(ComponentEcosystem::from_db_str("java"), None);
+        assert_eq!(ComponentEcosystem::from_db_str(""), None);
+    }
+
     /// #4594: a conda package the engine scanned to completion and cataloged
     /// nothing for is a clean verdict graded on file contents, with
     /// `components_cataloged = 0`.
@@ -27521,6 +30392,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                cvss: None,
             }],
         })];
         let artifact = conda_artifact();
@@ -27582,6 +30454,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                cvss: None,
             }],
         })];
         let verdict = run_inline_proxy_scanners_target(
@@ -28708,6 +31581,117 @@ tonic-build = "0.12"
         }
     }
 
+    /// CVE-authoritative and applicable, so only the format rule can keep it
+    /// from running
+    struct CveScannerThatMustNotRun;
+
+    #[async_trait]
+    impl Scanner for CveScannerThatMustNotRun {
+        fn name(&self) -> &str {
+            "cve-must-not-run"
+        }
+
+        fn scan_type(&self) -> &str {
+            "grype"
+        }
+
+        fn is_cve_authoritative(&self) -> bool {
+            true
+        }
+
+        fn is_applicable(&self, _artifact: &Artifact) -> bool {
+            true
+        }
+
+        async fn scan(
+            &self,
+            _artifact: &Artifact,
+            _metadata: Option<&ArtifactMetadata>,
+            _content: &Bytes,
+        ) -> Result<ScanOutput> {
+            panic!("the CVE engine must not grade a Helm chart");
+        }
+    }
+
+    #[test]
+    fn test_hosted_cve_ungradeable_reason_names_helm_charts_only() {
+        assert!(hosted_cve_ungradeable_reason("helm", "nginx-1.0.0.tgz").is_some());
+        assert!(hosted_cve_ungradeable_reason("helm", "charts/NGINX-1.0.0.TAR.GZ").is_some());
+        assert!(hosted_cve_ungradeable_reason("helm", "index.yaml").is_none());
+        assert!(hosted_cve_ungradeable_reason("npm", "nginx-1.0.0.tgz").is_none());
+        assert!(hosted_cve_ungradeable_reason("generic", "nginx-1.0.0.tgz").is_none());
+    }
+
+    /// A Helm chart uploaded with scan-on-upload records the CVE engine as
+    /// `not_applicable`, saying why, instead of a zero-finding clean
+    #[tokio::test]
+    async fn test_hosted_helm_chart_records_the_cve_engine_not_applicable() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "helm").await else {
+            return;
+        };
+        let artifact_id = Uuid::new_v4();
+        let checksum = fresh_checksum();
+        let storage_key = format!("helm-chart/{artifact_id}.tgz");
+        fx.state
+            .storage
+            .put(&storage_key, Bytes::from_static(b"chart"))
+            .await
+            .expect("store chart bytes");
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, is_deleted) \
+             VALUES ($1, $2, 'nginx', 'nginx-1.0.0.tgz', 5, $3, 'application/gzip', $4, false)",
+        )
+        .bind(artifact_id)
+        .bind(fx.repo_id)
+        .bind(&checksum)
+        .bind(&storage_key)
+        .execute(&fx.pool)
+        .await
+        .expect("insert chart");
+        let scanner = ScannerService {
+            db: fx.pool.clone(),
+            scanners: vec![Arc::new(CveScannerThatMustNotRun)],
+            scan_result_service: Arc::new(ScanResultService::new(fx.pool.clone())),
+            scan_config_service: Arc::new(ScanConfigService::new(fx.pool.clone())),
+            storage: fx.state.storage.clone(),
+            storage_registry: fx.state.storage_registry.clone(),
+            storage_base_path: fx.storage_dir.to_string_lossy().into_owned(),
+            scan_workspace_path: fx
+                .storage_dir
+                .join("scan-workspace")
+                .to_string_lossy()
+                .into_owned(),
+            dependency_track: None,
+            scan_queue_enabled: Default::default(),
+        };
+
+        scanner
+            .scan_artifact_with_options(artifact_id, true, true)
+            .await
+            .expect("scan orchestration succeeds");
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, error_message FROM scan_results WHERE artifact_id = $1")
+                .bind(artifact_id)
+                .fetch_all(&fx.pool)
+                .await
+                .expect("read scan rows");
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "not_applicable");
+        assert!(
+            rows[0]
+                .1
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Helm chart"),
+            "{rows:?}"
+        );
+    }
+
     /// #1470 regression: on the InsertFresh path (auto-scan-on-upload, no
     /// pre-allocated row), a scanner that does not apply must persist a single
     /// terminal `not_applicable` scan_results row -- NOT `failed`, and NOT zero
@@ -28762,6 +31746,7 @@ tonic-build = "0.12"
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         };
 
         // prepared=None -> InsertFresh path.
@@ -28793,6 +31778,821 @@ tonic-build = "0.12"
 
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
+    }
+
+    /// #5942: in a queued job, two scanners that never return share the job's
+    /// budget. Each is stopped at the deadline and its row recorded `failed`
+    /// with the retry message (not left `running` for the janitor), the scope
+    /// reports the timeout so the worker retries the job, and a scanner after
+    /// them that answers at once still completes. Real time, not a paused
+    /// clock: the scan does Postgres I/O between the scanners.
+    #[tokio::test]
+    async fn test_hung_scanners_in_a_queued_job_stop_at_its_shared_deadline() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        struct HungScanner(&'static str);
+        #[async_trait::async_trait]
+        impl Scanner for HungScanner {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn scan_type(&self) -> &str {
+                self.0
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                std::future::pending().await
+            }
+        }
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = Uuid::new_v4();
+        let checksum = fresh_checksum();
+        let storage_key = format!("scanner-deadline/{artifact_id}.bin");
+        fx.state
+            .storage
+            .put(&storage_key, Bytes::from_static(b"data"))
+            .await
+            .expect("store artifact bytes");
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, is_deleted) \
+             VALUES ($1, $2, 'pkg.bin', 'pkg.bin', 4, $3, 'application/octet-stream', $4, false)",
+        )
+        .bind(artifact_id)
+        .bind(fx.repo_id)
+        .bind(&checksum)
+        .bind(&storage_key)
+        .execute(&fx.pool)
+        .await
+        .expect("insert artifact");
+        let mut scanner = scanner_for_fixture(&fx);
+        scanner.scanners = vec![
+            Arc::new(HungScanner("grype")),
+            Arc::new(HungScanner("filesystem")),
+            Arc::new(inline_proxy_scan_fixtures::TrivialDependencyScanner),
+        ];
+
+        let budget = std::time::Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            crate::services::scan_queue::with_job_deadline(
+                started + budget,
+                budget,
+                scanner.scan_artifact_with_options(artifact_id, true, true),
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT scan_type, status, error_message FROM scan_results \
+             WHERE artifact_id = $1 ORDER BY scan_type",
+        )
+        .bind(artifact_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("read scan rows");
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        let (result, timed_out) = outcome.expect("the scan must return at the job deadline");
+        result.expect("scan orchestration succeeds");
+        assert!(
+            timed_out,
+            "the worker must see the timeout to retry the job"
+        );
+        assert!(
+            elapsed < budget * 2,
+            "two hung scanners must share one budget, took {elapsed:?}"
+        );
+        let summary: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(t, s, _)| (t.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("dependency", "completed"),
+                ("filesystem", "failed"),
+                ("grype", "failed")
+            ],
+            "{rows:?}"
+        );
+        for (scan_type, _, error) in &rows[1..] {
+            let error = error.as_deref().unwrap_or_default();
+            assert!(
+                error.contains(&format!("scanner {scan_type} was stopped"))
+                    && error.contains("2s budget"),
+                "{rows:?}"
+            );
+        }
+    }
+
+    /// #5942 review: a queued on-demand scan whose grype attempt timed out and
+    /// whose retry succeeds. The retry scans into the same pre-allocated row,
+    /// so the row must end a clean `completed` (no stale error, inventory not
+    /// `failed`), not keep the first attempt's leftovers. And the
+    /// `block_on_fail` hold the failed attempt put on the artifact is released
+    /// by the successful retry (#5153), so the hold lasts only between
+    /// attempts. The failed row is seeded with a finding and a package, as an
+    /// attempt that stored them and then failed to complete (#5564) leaves
+    /// it: the retry must hold ONE attempt's findings, not both, and the
+    /// janitor must time the retry from its own start.
+    #[tokio::test]
+    async fn a_retry_after_a_timed_out_attempt_completes_the_row_and_releases_the_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct HangsOnce(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl Scanner for HangsOnce {
+            fn name(&self) -> &str {
+                "grype"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(ScanOutput {
+                    findings: vec![RawFinding {
+                        severity: Severity::Low,
+                        title: "CVE-2026-5942 in libretry".to_string(),
+                        description: None,
+                        cve_id: Some("CVE-2026-5942".to_string()),
+                        affected_component: Some("libretry".to_string()),
+                        affected_version: Some("1.0.0".to_string()),
+                        fixed_version: None,
+                        source: None,
+                        source_url: None,
+                        finding_class: Default::default(),
+                    }],
+                    packages: vec![RawPackage {
+                        name: "libretry".to_string(),
+                        version: Some("1.0.0".to_string()),
+                        purl: None,
+                        license: None,
+                        source_target: None,
+                    }],
+                    ..ScanOutput::default()
+                })
+            }
+        }
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = Uuid::new_v4();
+        insert_test_artifact(&fx, artifact_id, "scanner-retry", None, None).await;
+        seed_enabled_policy(&fx.pool, fx.repo_id, &format!("retry-{artifact_id}")).await;
+        let mut scanner = scanner_for_fixture(&fx);
+        scanner.scanners = vec![Arc::new(HangsOnce(Arc::new(AtomicUsize::new(0))))];
+        let prepared = prepared_pairs_to_map(
+            scanner
+                .prepare_artifact_scan(artifact_id, true, false)
+                .await
+                .expect("prepare"),
+        );
+        let row_id = prepared["grype"];
+        let row = |pool: PgPool| async move {
+            sqlx::query_as::<_, (String, Option<String>, String, bool)>(
+                "SELECT status, error_message, inventory_status, completed_at IS NOT NULL \
+                 FROM scan_results WHERE id = $1",
+            )
+            .bind(row_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read row")
+        };
+        let attempt = |deadline_secs: u64| {
+            let budget = std::time::Duration::from_secs(deadline_secs);
+            crate::services::scan_queue::with_job_deadline(
+                tokio::time::Instant::now() + budget,
+                budget,
+                scanner.scan_artifact_with_prepared(artifact_id, prepared.clone(), true, false),
+            )
+        };
+
+        let source = |pool: PgPool| async move {
+            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                "SELECT quarantine_status, quarantine_source FROM artifacts WHERE id = $1",
+            )
+            .bind(artifact_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read hold")
+        };
+
+        let (first, timed_out) = attempt(1).await;
+        let after_first = row(fx.pool.clone()).await;
+        let hold_first = source(fx.pool.clone()).await;
+        // What an attempt that stored its findings and then failed leaves.
+        sqlx::query(
+            "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
+             VALUES ($1, $2, 'low', 'CVE-2026-5942 in libretry')",
+        )
+        .bind(row_id)
+        .bind(artifact_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed finding");
+        sqlx::query(
+            "INSERT INTO scan_packages (scan_result_id, artifact_id, name, version) \
+             VALUES ($1, $2, 'libretry', '1.0.0')",
+        )
+        .bind(row_id)
+        .bind(artifact_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed package");
+        let started_first: DateTime<Utc> =
+            sqlx::query_scalar("SELECT started_at FROM scan_results WHERE id = $1")
+                .bind(row_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("read started_at");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (db_before_retry,): (DateTime<Utc>,) = sqlx::query_as("SELECT now()")
+            .fetch_one(&fx.pool)
+            .await
+            .expect("db clock");
+        // The retry is in progress: its row is reopened (`running`). The
+        // recorded failure must keep blocking, and a quarantine update from
+        // another scanner in this window must not release the hold.
+        assert!(scanner
+            .scan_result_service
+            .reopen_failed_scan(row_id)
+            .await
+            .expect("reopen"));
+        let policy_during = crate::services::policy_service::PolicyService::new(fx.pool.clone())
+            .evaluate_artifact(artifact_id, fx.repo_id)
+            .await
+            .expect("evaluate during the retry");
+        let gate_during =
+            crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
+        scanner
+            .update_quarantine_status_of(artifact_id, None, 0)
+            .await
+            .expect("quarantine update during the retry");
+        let hold_during = source(fx.pool.clone()).await;
+        let (second, retry_timed_out) = attempt(30).await;
+        let gate_after =
+            crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
+        let after_second = row(fx.pool.clone()).await;
+        let hold_second = source(fx.pool.clone()).await;
+        // The #5153 release path audits QUARANTINE_RELEASED with
+        // released_by=scan, from a detached task: wait for it.
+        let mut releases = 0i64;
+        for _ in 0..50 {
+            releases = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE action = 'QUARANTINE_RELEASED' \
+                 AND resource_id = $1 AND details->>'released_by' = 'scan'",
+            )
+            .bind(artifact_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read audit");
+            if releases > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let (findings, packages, findings_count, started_second): (i64, i64, i32, DateTime<Utc>) =
+            sqlx::query_as(
+                "SELECT (SELECT count(*) FROM scan_findings WHERE scan_result_id = $1), \
+                        (SELECT count(*) FROM scan_packages WHERE scan_result_id = $1), \
+                        findings_count, started_at FROM scan_results WHERE id = $1",
+            )
+            .bind(row_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read retried row");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM scan_results WHERE artifact_id = $1")
+                .bind(artifact_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("count rows");
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        first.expect("first attempt orchestration succeeds");
+        assert!(timed_out, "the first attempt must report its timeout");
+        assert_eq!(after_first.0, "failed", "{after_first:?}");
+        assert!(after_first.1.is_some_and(|e| e.contains("was stopped")));
+        assert_eq!(after_first.2, "failed");
+        assert_eq!(
+            (hold_first.0.as_deref(), hold_first.1.as_deref()),
+            (Some("quarantined"), Some("scan_policy")),
+            "block_on_fail holds the artifact after the failed attempt"
+        );
+
+        second.expect("retry orchestration succeeds");
+        assert!(!retry_timed_out);
+        assert_eq!(rows, 1, "the retry reuses the trigger's row");
+        assert_eq!(
+            after_second,
+            ("completed".to_string(), None, "complete".to_string(), true),
+            "the retried row must not keep the timed-out attempt's leftovers"
+        );
+        assert_eq!(
+            (findings, packages, findings_count),
+            (1, 1, 1),
+            "the retry holds one attempt's findings and packages, not two"
+        );
+        assert!(
+            started_second >= db_before_retry && started_second > started_first,
+            "started_at must be the retry's own start: first {started_first}, \
+             retry began after {db_before_retry}, row says {started_second}"
+        );
+        // Released by the retry through the #5153 path
+        // (`release_cleared_scan_policy_hold_bound`): its audit row, and the
+        // scan_policy source it clears. The status then follows the retry's
+        // own verdict (`flagged`: one low finding the policy allows).
+        assert!(
+            !policy_during.allowed,
+            "block_on_fail must still refuse while the retry runs: {:?}",
+            policy_during.violations
+        );
+        assert!(
+            gate_during.is_err(),
+            "a download must stay blocked while the retry runs"
+        );
+        assert_eq!(
+            (hold_during.0.as_deref(), hold_during.1.as_deref()),
+            (Some("quarantined"), Some("scan_policy")),
+            "a quarantine update during the retry must not release the hold"
+        );
+        assert!(
+            gate_after.is_ok(),
+            "the successful retry opens the download: {gate_after:?}"
+        );
+        assert_eq!(releases, 1, "the retry must release the hold via #5153");
+        assert_eq!(
+            (hold_second.0.as_deref(), hold_second.1.as_deref()),
+            (Some("flagged"), None),
+            "no longer held; the source the release cleared stays cleared"
+        );
+    }
+
+    /// A queued on-demand scan whose grype attempt timed out, and whose retry
+    /// finds that a byte-identical artifact's scan completed during the
+    /// backoff. The retry takes the dedup path (`convert_to_reused`), which
+    /// only converts a `running` row: before the row was reopened ahead of it,
+    /// the conversion was a no-op, the job "succeeded", and the artifact's
+    /// latest grype row stayed `failed` with attempt 1's partial findings and
+    /// the `block_on_fail` hold in place. Now the row ends `completed` as a
+    /// reuse of that source, holding the source's findings and not attempt
+    /// 1's, and the retry releases the hold through the #5153 path.
+    #[tokio::test]
+    async fn a_retry_that_reuses_a_byte_identical_scan_completes_the_failed_row() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = Uuid::new_v4();
+        insert_test_artifact(&fx, artifact_id, "scanner-retry-reuse", None, None).await;
+        seed_enabled_policy(&fx.pool, fx.repo_id, &format!("retry-reuse-{artifact_id}")).await;
+        let mut scanner = scanner_for_fixture(&fx);
+        scanner.scanners = vec![Arc::new(HungScannerForReuse)];
+        let prepared = prepared_pairs_to_map(
+            scanner
+                .prepare_artifact_scan(artifact_id, true, false)
+                .await
+                .expect("prepare"),
+        );
+        let row_id = prepared["grype"];
+
+        // Attempt 1 hits the job deadline.
+        let budget = std::time::Duration::from_secs(1);
+        let (first, timed_out) = crate::services::scan_queue::with_job_deadline(
+            tokio::time::Instant::now() + budget,
+            budget,
+            scanner.scan_artifact_with_prepared(artifact_id, prepared.clone(), true, false),
+        )
+        .await;
+        first.expect("first attempt orchestration succeeds");
+        assert!(timed_out);
+        // Attempt 1 had stored a finding before failing (#5564).
+        sqlx::query(
+            "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
+             VALUES ($1, $2, 'low', 'attempt-1 partial finding')",
+        )
+        .bind(row_id)
+        .bind(artifact_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed partial finding");
+        let (status, source): (String, Option<String>) = sqlx::query_as(
+            "SELECT s.status, a.quarantine_source FROM scan_results s \
+             JOIN artifacts a ON a.id = s.artifact_id WHERE s.id = $1",
+        )
+        .bind(row_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("read attempt 1");
+
+        // During the backoff, a byte-identical artifact's grype scan completes.
+        let twin = Uuid::new_v4();
+        let source_scan = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, is_deleted) \
+             SELECT $1, repository_id, 'twin.bin', 'twin.bin', size_bytes, checksum_sha256, \
+                    content_type, storage_key, false FROM artifacts WHERE id = $2",
+        )
+        .bind(twin)
+        .bind(artifact_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert twin");
+        sqlx::query(
+            "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                                       findings_count, low_count, checksum_sha256, \
+                                       scan_completeness, started_at, completed_at) \
+             SELECT $1, $2, repository_id, 'grype', 'completed', 1, 1, checksum_sha256, \
+                    'complete', NOW(), NOW() FROM artifacts WHERE id = $2",
+        )
+        .bind(source_scan)
+        .bind(twin)
+        .execute(&fx.pool)
+        .await
+        .expect("insert source scan");
+        sqlx::query(
+            "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
+             VALUES ($1, $2, 'low', 'source finding')",
+        )
+        .bind(source_scan)
+        .bind(twin)
+        .execute(&fx.pool)
+        .await
+        .expect("seed source finding");
+
+        // The retry: no deadline pressure, and the dedup lookup finds the twin.
+        let budget = std::time::Duration::from_secs(30);
+        let (second, retry_timed_out) = crate::services::scan_queue::with_job_deadline(
+            tokio::time::Instant::now() + budget,
+            budget,
+            scanner.scan_artifact_with_prepared(artifact_id, prepared, true, false),
+        )
+        .await;
+        let (after, reused, from, error): (String, bool, Option<Uuid>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, is_reused, source_scan_id, error_message \
+                 FROM scan_results WHERE id = $1",
+            )
+            .bind(row_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read retried row");
+        let titles: Vec<String> = sqlx::query_scalar(
+            "SELECT title FROM scan_findings WHERE scan_result_id = $1 ORDER BY title",
+        )
+        .bind(row_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("read findings");
+        let mut releases = 0i64;
+        for _ in 0..50 {
+            releases = sqlx::query_scalar(
+                "SELECT count(*) FROM audit_log WHERE action = 'QUARANTINE_RELEASED' \
+                 AND resource_id = $1 AND details->>'released_by' = 'scan'",
+            )
+            .bind(artifact_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read audit");
+            if releases > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let hold: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT quarantine_status, quarantine_source FROM artifacts WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("read hold");
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (status.as_str(), source.as_deref()),
+            ("failed", Some("scan_policy")),
+            "attempt 1 leaves the row failed and the artifact held"
+        );
+        second.expect("retry orchestration succeeds");
+        assert!(!retry_timed_out, "the retry reused, it did not scan");
+        assert_eq!(
+            (after.as_str(), reused, from, error),
+            ("completed", true, Some(source_scan), None),
+            "the retried row must become a completed reuse of the twin's scan"
+        );
+        assert_eq!(
+            titles,
+            vec!["source finding".to_string()],
+            "the row carries the source's findings, not attempt 1's"
+        );
+        assert_eq!(releases, 1, "the retry must release the hold via #5153");
+        assert_ne!(hold.0.as_deref(), Some("quarantined"), "{hold:?}");
+        assert_eq!(hold.1, None, "{hold:?}");
+    }
+
+    /// #6282 review: the retry of a RESCAN. The artifact already has an
+    /// older completed grype row, so the reopened row has to keep outranking
+    /// it in the per-scanner "latest row" pick (`completed_at DESC NULLS
+    /// LAST`). Were its completion time cleared, the old clean row would win,
+    /// `block_on_fail` would let the artifact through while the retry runs,
+    /// and a quarantine update in that window would release the hold.
+    #[tokio::test]
+    async fn a_retried_rescan_keeps_its_failure_over_an_older_completed_scan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct HangsOnce(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl Scanner for HangsOnce {
+            fn name(&self) -> &str {
+                "grype"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(ScanOutput::default())
+            }
+        }
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = Uuid::new_v4();
+        insert_test_artifact(&fx, artifact_id, "scanner-rescan-retry", None, None).await;
+        // Yesterday's clean grype scan of these bytes.
+        sqlx::query(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                       findings_count, checksum_sha256, scan_completeness, \
+                                       started_at, completed_at, created_at) \
+             SELECT id, repository_id, 'grype', 'completed', 0, checksum_sha256, 'complete', \
+                    NOW() - interval '1 day', NOW() - interval '1 day', NOW() - interval '1 day' \
+             FROM artifacts WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed the older completed scan");
+        seed_enabled_policy(&fx.pool, fx.repo_id, &format!("rescan-retry-{artifact_id}")).await;
+        let mut scanner = scanner_for_fixture(&fx);
+        scanner.scanners = vec![Arc::new(HangsOnce(Arc::new(AtomicUsize::new(0))))];
+        // A rescan: bypass_dedup, so the old row is not simply reused.
+        let prepared = prepared_pairs_to_map(
+            scanner
+                .prepare_artifact_scan(artifact_id, true, true)
+                .await
+                .expect("prepare"),
+        );
+        let row_id = prepared["grype"];
+        let attempt = |secs: u64| {
+            let budget = std::time::Duration::from_secs(secs);
+            crate::services::scan_queue::with_job_deadline(
+                tokio::time::Instant::now() + budget,
+                budget,
+                scanner.scan_artifact_with_prepared(artifact_id, prepared.clone(), true, true),
+            )
+        };
+        let hold = |pool: PgPool| async move {
+            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+                "SELECT quarantine_status, quarantine_source FROM artifacts WHERE id = $1",
+            )
+            .bind(artifact_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read hold")
+        };
+        let policy = |pool: PgPool, repo: Uuid| async move {
+            crate::services::policy_service::PolicyService::new(pool)
+                .evaluate_artifact(artifact_id, repo)
+                .await
+                .expect("evaluate")
+                .allowed
+        };
+
+        let (first, timed_out) = attempt(1).await;
+        let hold_first = hold(fx.pool.clone()).await;
+        let allowed_first = policy(fx.pool.clone(), fx.repo_id).await;
+        // The retry is in progress.
+        let reopened = scanner
+            .scan_result_service
+            .reopen_failed_scan(row_id)
+            .await
+            .expect("reopen");
+        let allowed_during = policy(fx.pool.clone(), fx.repo_id).await;
+        let gate_during =
+            crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
+        scanner
+            .update_quarantine_status_of(artifact_id, None, 0)
+            .await
+            .expect("quarantine update during the retry");
+        let hold_during = hold(fx.pool.clone()).await;
+        let (second, _) = attempt(30).await;
+        let allowed_after = policy(fx.pool.clone(), fx.repo_id).await;
+        let gate_after =
+            crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
+        let hold_after = hold(fx.pool.clone()).await;
+        let status: String = sqlx::query_scalar("SELECT status FROM scan_results WHERE id = $1")
+            .bind(row_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read row");
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        first.expect("first attempt orchestration succeeds");
+        assert!(timed_out);
+        assert_eq!(
+            (hold_first.0.as_deref(), hold_first.1.as_deref()),
+            (Some("quarantined"), Some("scan_policy")),
+            "the failed attempt holds the artifact"
+        );
+        assert!(!allowed_first, "the failed attempt refuses the artifact");
+        assert!(reopened);
+        assert!(
+            !allowed_during,
+            "the reopened row must outrank the older completed scan, so its \
+             failure keeps refusing while the retry runs"
+        );
+        assert!(
+            gate_during.is_err(),
+            "downloads stay blocked during the retry"
+        );
+        assert_eq!(
+            (hold_during.0.as_deref(), hold_during.1.as_deref()),
+            (Some("quarantined"), Some("scan_policy")),
+            "a quarantine update during the retry must not release the hold"
+        );
+        second.expect("retry orchestration succeeds");
+        assert_eq!(status, "completed");
+        assert!(allowed_after, "the successful retry clears the refusal");
+        assert!(gate_after.is_ok(), "{gate_after:?}");
+        assert_ne!(
+            hold_after.0.as_deref(),
+            Some("quarantined"),
+            "{hold_after:?}"
+        );
+    }
+
+    /// A grype stand-in that never returns, so only the dedup path can
+    /// complete its row.
+    struct HungScannerForReuse;
+    #[async_trait::async_trait]
+    impl Scanner for HungScannerForReuse {
+        fn name(&self) -> &str {
+            "grype"
+        }
+        fn scan_type(&self) -> &str {
+            "grype"
+        }
+        async fn scan(
+            &self,
+            _: &Artifact,
+            _: Option<&ArtifactMetadata>,
+            _: &Bytes,
+        ) -> Result<ScanOutput> {
+            std::future::pending().await
+        }
+    }
+
+    /// #5942 review: reopening a failed row for a retry moves it to `running`
+    /// with `started_at` now, so the stuck-scan janitor times the retry from
+    /// its own start (a row queued 25 minutes ago would otherwise be reaped
+    /// mid-retry), and clears its `failed` inventory. It keeps its completion
+    /// time so it still outranks an older completed row of the scanner. Its
+    /// recorded failure (under the retry marker) and its findings stay until
+    /// the retry writes its own result, so the gates keep seeing them. A row
+    /// that is not `failed` is left exactly as it was.
+    #[tokio::test]
+    async fn reopening_a_failed_row_resets_it_for_the_retry() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = Uuid::new_v4();
+        insert_test_artifact(&fx, artifact_id, "scanner-reopen", None, None).await;
+        let (failed_id, completed_id) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, status) in [(failed_id, "failed"), (completed_id, "completed")] {
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                                           findings_count, low_count, error_message, \
+                                           inventory_status, started_at, completed_at) \
+                 VALUES ($1, $2, $3, 'grype', $4, 1, 1, 'attempt 1 timed out', 'failed', \
+                         NOW() - interval '25 minutes', NOW())",
+            )
+            .bind(id)
+            .bind(artifact_id)
+            .bind(fx.repo_id)
+            .bind(status)
+            .execute(&fx.pool)
+            .await
+            .expect("insert row");
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
+                 VALUES ($1, $2, 'low', 'CVE-2026-5942 in libretry')",
+            )
+            .bind(id)
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert finding");
+            sqlx::query(
+                "INSERT INTO scan_packages (scan_result_id, artifact_id, name) \
+                 VALUES ($1, $2, 'libretry')",
+            )
+            .bind(id)
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert package");
+        }
+        let svc = ScanResultService::new(fx.pool.clone());
+        let reopened = svc.reopen_failed_scan(failed_id).await.expect("reopen");
+        let untouched = svc
+            .reopen_failed_scan(completed_id)
+            .await
+            .expect("reopen completed");
+        type Row = (String, Option<String>, bool, String, i32, i64, i64, bool);
+        let read = |id: Uuid| {
+            let pool = fx.pool.clone();
+            async move {
+                sqlx::query_as::<_, Row>(
+                    "SELECT status, error_message, completed_at IS NOT NULL, inventory_status, \
+                            findings_count, \
+                            (SELECT count(*) FROM scan_findings WHERE scan_result_id = $1), \
+                            (SELECT count(*) FROM scan_packages WHERE scan_result_id = $1), \
+                            started_at > NOW() - interval '1 minute' \
+                     FROM scan_results WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read row")
+            }
+        };
+        let failed = read(failed_id).await;
+        let completed = read(completed_id).await;
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert!(reopened);
+        assert_eq!(
+            failed,
+            (
+                "running".to_string(),
+                Some(format!(
+                    "{}attempt 1 timed out",
+                    crate::services::scan_state::RETRYING_AFTER_FAILURE_PREFIX
+                )),
+                true,
+                "complete".to_string(),
+                1,
+                1,
+                1,
+                true
+            ),
+            "the row runs again from now, still carrying its recorded failure and \
+             its findings until the retry writes its own"
+        );
+        assert!(!untouched, "only a failed row is reopened");
+        assert_eq!(
+            completed,
+            (
+                "completed".to_string(),
+                Some("attempt 1 timed out".to_string()),
+                true,
+                "failed".to_string(),
+                1,
+                1,
+                1,
+                false
+            ),
+            "a row that is not failed is left exactly as it was"
+        );
     }
 
     /// Records the [`ScanTarget::expected_component`] the orchestration hands
@@ -28890,6 +32690,7 @@ tonic-build = "0.12"
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         }
     }
 
@@ -29249,6 +33050,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         // Three catalog entries for the uploaded component (pin + shipped
         // lockfile + staged shrinkwrap) plus one genuine transitive at a
@@ -29333,6 +33135,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
 
         let scanner = Arc::new(PinRecordingScanner::new(vec![dup(), dup(), dup()]));
@@ -29465,6 +33268,7 @@ tonic-build = "0.12"
             source: Some("grype".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         })
         .collect();
 
@@ -29632,6 +33436,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                cvss: None,
             }],
         });
         let service = scanner_service_with(&fx, scanner.clone());
@@ -29777,6 +33582,7 @@ tonic-build = "0.12"
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         };
 
         scanner
@@ -29868,6 +33674,7 @@ tonic-build = "0.12"
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         };
 
         let mut prepared = HashMap::new();
@@ -29896,6 +33703,149 @@ tonic-build = "0.12"
                 .await
                 .expect("count rows");
         assert_eq!(count, 1);
+
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+    }
+
+    /// A `ScannerService` over the fixture with one never-applicable scanner,
+    /// for the #5830 early-return tests: they return before any scanner runs.
+    fn early_return_scanner(fx: &crate::api::handlers::test_db_helpers::Fixture) -> ScannerService {
+        ScannerService {
+            db: fx.pool.clone(),
+            scanners: vec![Arc::new(NeverApplicableScanner)],
+            scan_result_service: Arc::new(ScanResultService::new(fx.pool.clone())),
+            scan_config_service: Arc::new(ScanConfigService::new(fx.pool.clone())),
+            storage: fx.state.storage.clone(),
+            storage_registry: fx.state.storage_registry.clone(),
+            storage_base_path: fx.storage_dir.to_string_lossy().into_owned(),
+            scan_workspace_path: fx
+                .storage_dir
+                .join("scan-workspace")
+                .to_string_lossy()
+                .into_owned(),
+            dependency_track: None,
+            scan_queue_enabled: Default::default(),
+        }
+    }
+
+    async fn scan_row_state(
+        pool: &PgPool,
+        scan_id: Uuid,
+    ) -> (String, Option<String>, bool, String) {
+        sqlx::query_as(
+            "SELECT status, error_message, completed_at IS NOT NULL, inventory_status \
+             FROM scan_results WHERE id = $1",
+        )
+        .bind(scan_id)
+        .fetch_one(pool)
+        .await
+        .expect("read scan row")
+    }
+
+    /// #5830: a manual scan whose blob is gone from storage returns before any
+    /// scanner runs. Its pre-allocated rows must end `failed` with the storage
+    /// error at once, not stay `running` until the stuck-scan janitor; a row
+    /// already terminal is left alone, and the artifact is flagged as for any
+    /// failed scan.
+    #[tokio::test]
+    async fn test_scan_with_prepared_fails_rows_when_blob_is_missing() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        // No blob is written under this key.
+        let artifact_id = insert_minimal_artifact(&fx.pool, fx.repo_id, &fresh_checksum()).await;
+        let scanner = early_return_scanner(&fx);
+        let grype = scanner
+            .scan_result_service
+            .create_scan_result(artifact_id, fx.repo_id, "grype")
+            .await
+            .expect("pre-allocate running scan");
+        let finished = scanner
+            .scan_result_service
+            .create_scan_result(artifact_id, fx.repo_id, "openscap")
+            .await
+            .expect("pre-allocate second scan");
+        sqlx::query(
+            "UPDATE scan_results SET status = 'completed', completed_at = NOW() WHERE id = $1",
+        )
+        .bind(finished.id)
+        .execute(&fx.pool)
+        .await
+        .expect("complete second scan");
+
+        let mut prepared = HashMap::new();
+        prepared.insert("grype".to_string(), grype.id);
+        prepared.insert("openscap".to_string(), finished.id);
+        let err = scanner
+            .scan_artifact_with_prepared(artifact_id, prepared, true, true)
+            .await
+            .expect_err("a missing blob fails the scan");
+
+        let (status, message, completed, inventory) = scan_row_state(&fx.pool, grype.id).await;
+        assert_eq!(status, "failed", "the row must not be left running");
+        assert!(completed, "a failed row is terminal");
+        assert_eq!(inventory, "failed");
+        assert_eq!(
+            message.as_deref(),
+            Some(format!("scan stopped before the grype scanner finished: {err}").as_str()),
+            "error_message carries the real error"
+        );
+
+        let (status, message, _, _) = scan_row_state(&fx.pool, finished.id).await;
+        assert_eq!(status, "completed", "a finished row is not touched");
+        assert_eq!(message, None);
+
+        let quarantine: Option<String> =
+            sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+                .bind(artifact_id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("read artifact");
+        assert_eq!(
+            quarantine.as_deref(),
+            Some("flagged"),
+            "fail-closed as a scanner error"
+        );
+
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+    }
+
+    /// #5830: the artifact was deleted between the trigger and the task, so
+    /// the scan returns `NotFound` before loading anything. The prepared row
+    /// ends `failed` with that reason.
+    #[tokio::test]
+    async fn test_scan_with_prepared_fails_rows_when_artifact_was_deleted() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = insert_minimal_artifact(&fx.pool, fx.repo_id, &fresh_checksum()).await;
+        let scanner = early_return_scanner(&fx);
+        let row = scanner
+            .scan_result_service
+            .create_scan_result(artifact_id, fx.repo_id, "grype")
+            .await
+            .expect("pre-allocate running scan");
+        soft_delete_artifact(&fx.pool, artifact_id).await;
+
+        let mut prepared = HashMap::new();
+        prepared.insert("grype".to_string(), row.id);
+        let err = scanner
+            .scan_artifact_with_prepared(artifact_id, prepared, true, true)
+            .await
+            .expect_err("a deleted artifact fails the scan");
+        assert!(matches!(err, AppError::NotFound(_)), "{err}");
+
+        let (status, message, completed, _) = scan_row_state(&fx.pool, row.id).await;
+        assert_eq!(status, "failed");
+        assert!(completed);
+        assert_eq!(
+            message.as_deref(),
+            Some(format!("scan stopped before the grype scanner finished: {err}").as_str())
+        );
 
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
@@ -29958,6 +33908,7 @@ tonic-build = "0.12"
                 .to_string_lossy()
                 .into_owned(),
             dependency_track: None,
+            scan_queue_enabled: Default::default(),
         };
 
         scanner
@@ -30037,9 +33988,10 @@ tonic-build = "0.12"
             advisory_client,
             scan_result_service,
             scan_config_service,
-            None, // trivy_url: skip fs / incus scanners
-            None, // trivy_adapter_url: skip image scanner
-            true, // incus_scanner_enabled (irrelevant without a Trivy URL)
+            None,  // trivy_url: skip fs / incus scanners
+            None,  // trivy_adapter_url: skip image scanner
+            true,  // incus_scanner_enabled (irrelevant without a Trivy URL)
+            false, // trivy_ignore_embedded_pom_declarations (likewise)
             storage,
             storage_registry,
             storage_base_path,
@@ -30183,6 +34135,177 @@ tonic-build = "0.12"
         );
         cleanup_scan_state(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
+    }
+
+    /// #4324: the same bytes scanned first as a plain file (no catalog
+    /// expected, an empty catalog is a complete clean) and then as an archive
+    /// in a generic repository (a catalog expected). The archive must get its
+    /// own verdict, not the plain file's clean one
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_does_not_reuse_a_clean_without_catalog_4324() {
+        struct EmptyCatalogCve;
+        #[async_trait::async_trait]
+        impl Scanner for EmptyCatalogCve {
+            fn name(&self) -> &str {
+                "empty-catalog-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(Vec::new()),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(EmptyCatalogCve));
+        let bytes = npm_tarball_bytes("shared4324", "1.0.0");
+        let checksum = fresh_checksum();
+
+        let plain = insert_artifact_named(
+            &fx,
+            "shared4324",
+            Some("1.0.0"),
+            "plain",
+            "shared4324.bin",
+            &checksum,
+            bytes.clone(),
+        )
+        .await;
+        service
+            .scan_artifact_with_options(plain, true, false)
+            .await
+            .expect("scan orchestration must succeed");
+        let archive = insert_artifact_named(
+            &fx,
+            "shared4324",
+            Some("1.0.0"),
+            "archive",
+            "shared4324.tar.gz",
+            &checksum,
+            bytes,
+        )
+        .await;
+        service
+            .scan_artifact_with_options(archive, true, false)
+            .await
+            .expect("scan orchestration must succeed");
+
+        let (_, _, plain_reused, _, plain_complete) = read_reuse_row(&fx.pool, plain).await;
+        let (_, _, archive_reused, _, archive_complete) = read_reuse_row(&fx.pool, archive).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (plain_reused, plain_complete.as_deref()),
+            (false, Some("complete")),
+            "a plain file expects no catalog, its empty one is a complete clean"
+        );
+        assert!(
+            !archive_reused,
+            "the archive expects a catalog and must not be handed the plain file's clean"
+        );
+        assert_eq!(
+            archive_complete.as_deref(),
+            Some("not_cataloged"),
+            "its own scan found nothing to catalog"
+        );
+    }
+
+    /// #4324: a clean graded with a catalog (an archive that cataloged a
+    /// component and found nothing) stays reusable by another archive with
+    /// the same bytes, the reuse that keeps 1.13.0 from rescanning everything
+    #[tokio::test]
+    async fn test_catalog_expecting_upload_reuses_a_clean_graded_with_a_catalog_4324() {
+        struct CatalogedCleanCve;
+        #[async_trait::async_trait]
+        impl Scanner for CatalogedCleanCve {
+            fn name(&self) -> &str {
+                "cataloged-clean-cve-4324"
+            }
+            fn scan_type(&self) -> &str {
+                "grype"
+            }
+            fn is_cve_authoritative(&self) -> bool {
+                true
+            }
+            async fn scan(
+                &self,
+                _: &Artifact,
+                _: Option<&ArtifactMetadata>,
+                _: &Bytes,
+            ) -> Result<ScanOutput> {
+                Ok(ScanOutput {
+                    findings: Vec::new(),
+                    packages: Vec::new(),
+                    scan_completeness: ScanCompleteness::Complete,
+                    cataloged: Some(vec![CatalogedComponent {
+                        name: "left-pad".to_string(),
+                        version: "1.3.0".to_string(),
+                    }]),
+                    vuln_db: None,
+                })
+            }
+        }
+
+        let _serial = crate::api::handlers::test_db_helpers::scan_dedup_serial_lock().await;
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "generic").await
+        else {
+            return;
+        };
+        let service = scanner_service_with(&fx, Arc::new(CatalogedCleanCve));
+        let bytes = npm_tarball_bytes("cataloged4324", "1.0.0");
+        let checksum = fresh_checksum();
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let id = insert_artifact_named(
+                &fx,
+                "cataloged4324",
+                Some("1.0.0"),
+                name,
+                &format!("{name}-cataloged4324.tar.gz"),
+                &checksum,
+                bytes.clone(),
+            )
+            .await;
+            service
+                .scan_artifact_with_options(id, true, false)
+                .await
+                .expect("scan orchestration must succeed");
+            ids.push(id);
+        }
+
+        let (_, _, first_reused, _, first_complete) = read_reuse_row(&fx.pool, ids[0]).await;
+        let (_, _, second_reused, _, _) = read_reuse_row(&fx.pool, ids[1]).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (first_reused, first_complete.as_deref()),
+            (false, Some("complete"))
+        );
+        assert!(
+            second_reused,
+            "the second archive reuses the cataloged clean"
+        );
     }
 
     /// 64-hex checksum (unique per call so two parallel tests don't share a
@@ -30713,6 +34836,8 @@ tonic-build = "0.12"
             scanner_name: String,
             scan_type: &'static str,
             outcome: FakeOutcome,
+            version: Option<String>,
+            vuln_db: Option<VulnDbProvenance>,
         }
 
         impl FakeScanner {
@@ -30721,10 +34846,24 @@ tonic-build = "0.12"
                 findings: Vec<RawFinding>,
                 packages: Vec<RawPackage>,
             ) -> Arc<dyn Scanner> {
+                Self::completed_with_provenance(scan_type, findings, packages, None, None)
+            }
+
+            /// A completed scan that also reports the provenance the
+            /// orchestrator persists on `scan_results` (#5564).
+            fn completed_with_provenance(
+                scan_type: &'static str,
+                findings: Vec<RawFinding>,
+                packages: Vec<RawPackage>,
+                version: Option<String>,
+                vuln_db: Option<VulnDbProvenance>,
+            ) -> Arc<dyn Scanner> {
                 Arc::new(FakeScanner {
                     scanner_name: format!("fake-{scan_type}"),
                     scan_type,
                     outcome: FakeOutcome::Complete { findings, packages },
+                    version,
+                    vuln_db,
                 })
             }
 
@@ -30745,6 +34884,8 @@ tonic-build = "0.12"
                         packages,
                         cataloged,
                     },
+                    version: None,
+                    vuln_db: None,
                 })
             }
 
@@ -30753,6 +34894,8 @@ tonic-build = "0.12"
                     scanner_name: format!("fake-{scan_type}"),
                     scan_type,
                     outcome: FakeOutcome::Fail(reason.to_string()),
+                    version: None,
+                    vuln_db: None,
                 })
             }
         }
@@ -30765,6 +34908,14 @@ tonic-build = "0.12"
 
             fn scan_type(&self) -> &str {
                 self.scan_type
+            }
+
+            async fn version(&self) -> Option<String> {
+                self.version.clone()
+            }
+
+            async fn vuln_db(&self) -> Option<VulnDbProvenance> {
+                self.vuln_db.clone()
             }
 
             async fn scan(
@@ -30813,6 +34964,7 @@ tonic-build = "0.12"
                 source: Some("test".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                cvss: None,
             }
         }
 
@@ -30875,6 +35027,7 @@ tonic-build = "0.12"
                     .to_string_lossy()
                     .into_owned(),
                 dependency_track,
+                scan_queue_enabled: Default::default(),
             }
         }
 
@@ -31065,9 +35218,79 @@ tonic-build = "0.12"
                 api_key: Some("matrix-test-key".to_string()),
                 api_key_file: None,
                 enabled: true,
+                auto_collections: false,
+                maven_excluded_classifiers: Default::default(),
             })
             .expect("construct DT service");
             Arc::new(dt)
+        }
+
+        /// Run the actual forced/manual scan pipeline. Filtering is confined
+        /// to DT submission, after both scanners persist inventory/findings.
+        #[tokio::test]
+        async fn test_dt_maven_exclusion_preserves_local_and_manual_scans() {
+            for auto_collections in [false, true] {
+                let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+                    return;
+                };
+                let server = MockServer::start().await;
+                let dt = DependencyTrackService::new(DependencyTrackConfig {
+                    base_url: server.uri(),
+                    api_key: Some("test-key".into()),
+                    api_key_file: None,
+                    enabled: true,
+                    auto_collections,
+                    maven_excluded_classifiers: DependencyTrackConfig::parse_excluded_classifiers(
+                        "Javadoc",
+                    ),
+                })
+                .unwrap();
+                let artifact_id = seed_versioned_scannable_artifact(
+                    &fx,
+                    "core",
+                    "1.0",
+                    "ru/molnet/core/1.0/core-1.0-javadoc.jar",
+                    Bytes::from_static(b"scan-me"),
+                )
+                .await;
+                let scanner = make_scanner_service_with(
+                    &fx,
+                    vec![
+                        grype_completed(),
+                        FakeScanner::completed("dependency", two_cve_findings(), two_packages()),
+                    ],
+                    Some(Arc::new(dt)),
+                );
+                scanner
+                    .scan_artifact_with_options(artifact_id, true, true)
+                    .await
+                    .unwrap();
+                for scan_type in ["grype", "dependency"] {
+                    let row = latest_scan_row(&fx.pool, artifact_id, scan_type).await;
+                    assert_eq!(row.status, "completed");
+                    assert_eq!(row.findings_count, 2);
+                    let scan_id = latest_scan_id(&fx.pool, artifact_id, scan_type).await;
+                    assert_eq!(scan_package_count(&fx.pool, scan_id).await, 2);
+                }
+                let sboms: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM sbom_documents WHERE artifact_id = $1",
+                )
+                .bind(artifact_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+                assert_eq!(sboms, 0, "filter runs before SBOM generation");
+                assert!(server.received_requests().await.unwrap().is_empty());
+                assert_eq!(
+                    fx.state
+                        .storage
+                        .get(&format!("catalog/{artifact_id}/blob"))
+                        .await
+                        .unwrap(),
+                    Bytes::from_static(b"scan-me")
+                );
+                finish(fx).await;
+            }
         }
 
         // ===================================================================
@@ -31224,6 +35447,102 @@ tonic-build = "0.12"
             assert!(
                 message.contains("`cve_id` is 46 characters") && message.contains(&overlong_id),
                 "the error must name the column and the finding, got: {message}"
+            );
+            assert_eq!(
+                grype_row.status, "completed",
+                "the next scanner in the set must still run"
+            );
+            assert_eq!(grype_row.findings_count, 2);
+        }
+
+        /// #5564: both provenance columns were bounded (`scanner_version`
+        /// `VARCHAR(50)`, `vuln_db_version` `VARCHAR(100)`). A longer
+        /// scanner-supplied value made `complete_scan` fail, which stranded
+        /// the scan `running` until the janitor failed it and skipped every
+        /// later scanner. Both are `TEXT` now: the values must persist whole
+        /// and the scan must complete with its real counts.
+        #[tokio::test]
+        async fn test_long_scanner_and_vuln_db_versions_complete_and_persist_whole() {
+            let scanner_version = format!("scanner-adapter/trivy:{}", "a".repeat(80));
+            let vuln_db_version = format!("grype-db-v6.1.10+{}", "b".repeat(200));
+            assert!(scanner_version.len() > 50);
+            assert!(vuln_db_version.len() > 100);
+            let scanner = FakeScanner::completed_with_provenance(
+                "image",
+                two_cve_findings(),
+                two_packages(),
+                Some(scanner_version.clone()),
+                Some(
+                    VulnDbProvenance::new(vuln_db_version.clone(), None)
+                        .expect("non-empty db identity"),
+                ),
+            );
+            let Some((fx, artifact_id)) =
+                setup_and_scan("image-long-provenance", vec![scanner], None).await
+            else {
+                return;
+            };
+
+            let row = latest_scan_row(&fx.pool, artifact_id, "image").await;
+            let scan_id = latest_scan_id(&fx.pool, artifact_id, "image").await;
+            let stored: (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT scanner_version, vuln_db_version FROM scan_results WHERE id = $1",
+            )
+            .bind(scan_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read the provenance back");
+            finish(fx).await;
+
+            assert_eq!(
+                row.status, "completed",
+                "a long provenance string must not fail the scan: {:?}",
+                row.error_message
+            );
+            assert_eq!(row.findings_count, 2);
+            assert_eq!(
+                stored,
+                (Some(scanner_version), Some(vuln_db_version)),
+                "both provenance values are stored whole, never truncated"
+            );
+        }
+
+        /// #5564: a `complete_scan` the schema still refuses must fail THIS
+        /// scan, named, and the set moves on. A NUL cannot be stored in a
+        /// PostgreSQL text column, so it stands in for any remaining refusal
+        /// now that the width limits are gone. The `?` used to abandon the row
+        /// `running` and skip every later scanner.
+        #[tokio::test]
+        async fn test_unstorable_provenance_fails_its_scan_by_name_and_set_continues() {
+            let image = FakeScanner::completed_with_provenance(
+                "image",
+                two_cve_findings(),
+                Vec::new(),
+                Some("image-1.0.0".to_string()),
+                Some(
+                    VulnDbProvenance::new("grype-db\u{0}corrupt", None)
+                        .expect("non-empty db identity"),
+                ),
+            );
+            let Some((fx, artifact_id)) = setup_and_scan(
+                "image-unstorable-provenance",
+                vec![image, grype_completed()],
+                None,
+            )
+            .await
+            else {
+                return;
+            };
+
+            let image_row = latest_scan_row(&fx.pool, artifact_id, "image").await;
+            let grype_row = latest_scan_row(&fx.pool, artifact_id, "grype").await;
+            finish(fx).await;
+
+            assert_failed_closed(&image_row, "could not record its scan result");
+            let message = image_row.error_message.unwrap_or_default();
+            assert!(
+                message.contains("fake-image"),
+                "the error must name the scanner, got: {message}"
             );
             assert_eq!(
                 grype_row.status, "completed",
@@ -32598,6 +36917,7 @@ tonic-build = "0.12"
                 source: Some("osv (conda alias)".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                cvss: None,
             }
         }
 
@@ -32615,6 +36935,7 @@ tonic-build = "0.12"
                 source: Some("grype".to_string()),
                 source_url: None,
                 finding_class: crate::models::security::FindingClass::Vulnerability,
+                cvss: None,
             }
         }
 
@@ -32858,6 +37179,7 @@ tonic-build = "0.12"
                 cache_ttl: Duration::from_secs(3600),
                 delta_sink: None,
                 osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+                exclusions: AdvisoryExclusions::default(),
             })
         }
 
@@ -33707,6 +38029,7 @@ tonic-build = "0.12"
                 cache_ttl: Duration::from_secs(3600),
                 delta_sink: None,
                 osv_hydrate_budget: OSV_HYDRATE_BUDGET,
+                exclusions: AdvisoryExclusions::default(),
             })
         }
 
@@ -33823,6 +38146,45 @@ tonic-build = "0.12"
                 .as_object()
                 .expect("package object")
                 .clone()
+        }
+
+        /// #5691 review: a `pkg:conda/...` pattern is matched on the conda name
+        /// BEFORE planning rewrites it into a PyPI alias (`numpy`) or leaves it
+        /// unidentified (`acme-internal-tool`). Neither reaches the feed, the
+        /// exclusion is not a coverage gap (the scan stays `complete`), and the
+        /// inventory still names the package.
+        #[tokio::test]
+        async fn test_excluded_conda_package_is_never_sent_whatever_its_alias() {
+            for name in ["numpy", "acme-internal-tool"] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answered_clean()))
+                    .expect(0)
+                    .mount(&server)
+                    .await;
+                let mut client = Arc::try_unwrap(advisory_client_at(&format!(
+                    "{}/v1/querybatch",
+                    server.uri()
+                )))
+                .unwrap_or_else(|_| unreachable!("a fresh Arc has one owner"));
+                client.exclusions =
+                    AdvisoryExclusions::parse("pkg:conda/numpy,pkg:conda/acme-internal-*");
+                let scanner = DependencyScanner::new(Arc::new(client));
+
+                let out = scan_conda(&scanner, name, "1.0.0", &Bytes::new()).await;
+
+                assert_eq!(
+                    out.scan_completeness,
+                    ScanCompleteness::Complete,
+                    "{name}: a deliberate exclusion is not a coverage gap"
+                );
+                assert!(
+                    out.packages.iter().any(|p| p.name == name),
+                    "{name}: the inventory still names the package: {:?}",
+                    out.packages
+                );
+                // `expect(0)` is verified when `server` drops.
+            }
         }
 
         // -------------------------------------------------------------------

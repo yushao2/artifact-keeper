@@ -161,7 +161,7 @@ async fn health_impl(
     ))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,6 +542,7 @@ mod tests {
             source: Some("test".into()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            cvss: None,
         };
         svc.create_completed_scan_with_findings(
             npm_id,

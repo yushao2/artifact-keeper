@@ -1,6 +1,19 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::env::var("OUT_DIR").unwrap();
 
+    // Declaring any rerun-if-changed at all turns off cargo's default of
+    // rerunning on every change in the package. That default must stay off:
+    // a rerun regenerates the protos and recompiles the whole crate (#6181).
+    // So the schemas name themselves, or an edited .proto regenerates nothing
+    // and the build fails against the previous generation -- or, worse, keeps
+    // compiling against it.
+    for entry in std::fs::read_dir("proto")? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "proto") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+
     // Generate file descriptor set for gRPC reflection
     let descriptor_path = format!("{}/sbom_descriptor.bin", out_dir);
 
@@ -26,47 +39,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["proto"],
         )?;
 
-    let git_sha = std::env::var("GIT_SHA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "unknown".to_string())
-        });
-    println!("cargo:rustc-env=GIT_SHA={git_sha}");
-    println!("cargo:rerun-if-changed=../.git/HEAD");
-    println!("cargo:rerun-if-env-changed=GIT_SHA");
+    // The hosted BSR endpoints answer the buf CLI, which speaks Connect with
+    // the binary protobuf codec, so the messages it sends and expects need real
+    // generated types rather than hand-written serde structs. Only the subset
+    // the endpoints exchange is vendored; see proto/bsr_module_v1.proto.
+    prost_build::Config::new()
+        .out_dir(&out_dir)
+        .compile_protos(
+            &[
+                "proto/bsr_owner_v1.proto",
+                "proto/bsr_module_v1.proto",
+                "proto/bsr_module_v1beta1.proto",
+            ],
+            &["proto"],
+        )?;
 
-    // Compile-time floor for the Debian `Release` `Date:` field, in seconds
-    // since the Unix epoch (see `release_date_floor` in
-    // src/api/handlers/debian.rs for why it must exist and why it must be a
-    // build-time constant rather than a process-start or per-request value).
-    // `SOURCE_DATE_EPOCH` wins when set — the reproducible-builds convention —
-    // otherwise the build machine's clock at compile time. Validated here so
-    // the baked string is always a parseable integer.
-    let release_date_floor = std::env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        });
-    println!("cargo:rustc-env=RELEASE_DATE_FLOOR_EPOCH={release_date_floor}");
-    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    // The commit, version and Debian `Release` `Date:` floor are not baked
+    // here: crates/ak-build-info's build script owns them, so this script
+    // reads no build environment and reruns only for a .proto (#6181).
 
     emit_test_shard_cfg();
 
@@ -79,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 const TEST_SHARDS: &[&str] = &[
     "handlers-1",
     "handlers-2",
+    "handlers-3",
     "services-1",
     "services-2",
     "router",

@@ -142,6 +142,18 @@ pub fn create_router(state: SharedState) -> Router {
         // URLs; making those URLs prefix-aware is tracked as a follow-up.
         .nest("/lxc", handlers::incus::router())
         .merge(wasm_proxy_routes)
+        // Instance quotas (storage, upload size, download transfer): an
+        // upload is refused before its body is read, a download is counted
+        // and refused at the transfer limit. Inside the visibility
+        // middleware, so an unauthenticated caller still gets its 401 first.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::services::quota::http::upload_admission,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.transfer_meter.clone(),
+            crate::services::quota::http::transfer_meter,
+        ))
         // Per-principal in-flight upload cap (GHSA-9f9r-c4w8-rjv9). Layered
         // inside the visibility middleware so it sees the caller's identity.
         .layer(middleware::from_fn_with_state(
@@ -222,6 +234,12 @@ pub fn create_router(state: SharedState) -> Router {
     let token_exchange_rate_limit_state =
         build_token_exchange_rate_limit_state(&login_rate_limit_state, &state.config);
     crate::services::ldap_basic_auth::install_rate_limit(token_exchange_rate_limit_state.clone());
+    // HTTP Basic `username:password` on the format routes and the management
+    // API (#5485): failed verifications are budgeted per (username, IP), and
+    // the timing pad draws on the login endpoint's per-IP failure budget.
+    crate::api::middleware::rate_limit::install_basic_password_budget(
+        build_basic_password_rate_limit_state(&login_rate_limit_state, &state.config),
+    );
 
     let mut router = router
         // API v1 routes
@@ -252,7 +270,15 @@ pub fn create_router(state: SharedState) -> Router {
         // interactive logins the login bucket allows.
         .nest(
             "/v2",
-            handlers::oci_v2::router(Some(token_exchange_rate_limit_state)),
+            handlers::oci_v2::router(Some(token_exchange_rate_limit_state))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::services::quota::http::upload_admission,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    state.transfer_meter.clone(),
+                    crate::services::quota::http::transfer_meter,
+                )),
         )
         // #5253: the MCP registry's credential exchange (`/mcp/{repo}/v0/auth/*`);
         // the OIDC assertion in the body is the credential, so it sits outside
@@ -266,6 +292,14 @@ pub fn create_router(state: SharedState) -> Router {
     // uploads on routes that lack an explicit limit. Individual format handlers
     // set their own limits where appropriate (e.g. 512 MB for most formats).
     router = router.layer(DefaultBodyLimit::disable());
+
+    // Quota refusals in the route's native envelope (OCI on `/v2`, npm's
+    // `error` on `/npm`), and a body limit's plain-text 413 as the JSON
+    // upload-size refusal.
+    router = router.layer(middleware::from_fn_with_state(
+        state.config.max_upload_size_bytes,
+        crate::services::quota::http::quota_envelope,
+    ));
 
     // Apply guest-access guard (issue #850). When guest access is disabled,
     // unauthenticated requests are rejected with 401 (with an allowlist for
@@ -317,6 +351,29 @@ pub fn create_router(state: SharedState) -> Router {
     // covers every surface at once.
     router = router.layer(middleware::from_fn(nul_path_guard));
 
+    // #5941: replay a bodiless GET/HEAD once when it answered 5xx after
+    // losing its database connection (a switchover or failover). Outside the
+    // setup, guest-access and auth layers, so a credential lookup that lost
+    // its connection is replayed too; inside correlation-id and client-IP, so
+    // the replay keeps the request's id and address. DATABASE_READ_RETRY=false
+    // leaves it out.
+    //
+    // It is inside the database admission gate (#4182), so a replayed request
+    // keeps its admission slot through the 250-500 ms pause and the replay.
+    // Deliberately: it bounds a request to one slot for at most one replay,
+    // and the gate's permit is held by the outer layer's future, so handing
+    // it back would mean moving the admission gate inside correlation-id and
+    // client-IP, which changes what a shed request has done. Re-acquiring
+    // after the pause would also put the replay behind the burst of new
+    // requests a failover causes, where it would most likely be shed with
+    // 503 POOL_EXHAUSTED. The slot sits idle for the pause only during a
+    // failover, when the pool itself is reconnecting.
+    if crate::api::middleware::db_read_retry::enabled_from_env() {
+        router = router.layer(middleware::from_fn(
+            crate::api::middleware::db_read_retry::db_read_retry,
+        ));
+    }
+
     // Correlation ID middleware (runs first on every request after the global
     // backstop below). Extracts or generates a correlation ID and sets the
     // X-Correlation-ID response header. A gateway's `x-request-id` becomes the
@@ -341,6 +398,33 @@ pub fn create_router(state: SharedState) -> Router {
         client_ip_config,
         client_ip_context_middleware,
     ));
+
+    // Database admission gate (#4182). At most DATABASE_REQUEST_CONCURRENCY
+    // requests run their handler phase while the pool is busy; past it a
+    // request waits at most DATABASE_REQUEST_ACQUIRE_WAIT_MS for a permit
+    // and is otherwise answered 503 POOL_EXHAUSTED + Retry-After at once,
+    // instead of queueing on the pool with the whole burst. Outside every
+    // middleware that reads the database (setup, guest access, visibility,
+    // auth), so a shed request has done no work; probes are never gated.
+    // Fairness (#6344): a share of the slots is kept for requests presenting
+    // a credential, and a client at its share yields to a waiting one.
+    if let Some(gate) = crate::api::middleware::db_admission::DbAdmission::new(
+        state.db.clone(),
+        state.config.database_request_wait_ms(),
+        state.config.database_request_slots(),
+        crate::api::middleware::db_admission::Fairness {
+            credentialed_reserve_percent: state
+                .config
+                .database_request_credentialed_reserve_percent,
+            client_share_percent: state.config.database_request_client_share_percent,
+            trusted_proxies: state.config.rate_limit_trusted_proxy_cidrs.clone(),
+        },
+    ) {
+        router = router.layer(middleware::from_fn_with_state(
+            gate,
+            crate::api::middleware::db_admission::db_admission_gate,
+        ));
+    }
 
     // Defense-in-depth backstop (outermost layer). A router-wide load-shed +
     // concurrency limit (+ optional request timeout) so that NO request path —
@@ -392,7 +476,7 @@ fn overloaded_response() -> Response {
 /// global concurrency backstop (GHSA-9f9r-c4w8-rjv9).
 const PROBE_PATHS: &[&str] = &["/health", "/healthz", "/ready", "/readyz", "/livez"];
 
-fn is_probe_path(path: &str) -> bool {
+pub(crate) fn is_probe_path(path: &str) -> bool {
     PROBE_PATHS.contains(&path)
 }
 
@@ -413,8 +497,21 @@ async fn global_concurrency_backstop(
     }
     match permits.try_acquire_owned() {
         Ok(_permit) => next.run(req).await,
-        Err(_) => overloaded_response(),
+        Err(_) => {
+            record_backstop_shed("global_concurrency");
+            overloaded_response()
+        }
     }
+}
+
+/// Counter of requests the router-wide backstop answered `503` itself, by
+/// `reason` (`global_concurrency`, `request_timeout`). Before #4182 these
+/// sheds were the one kind of 503 no metric counted, so a fleet shed by
+/// `GLOBAL_MAX_CONCURRENCY` looked like an unexplained 5xx rate.
+pub(crate) const BACKSTOP_SHED_METRIC: &str = "ak_http_requests_shed_total";
+
+fn record_backstop_shed(reason: &'static str) {
+    metrics::counter!(BACKSTOP_SHED_METRIC, "reason" => reason).increment(1);
 }
 
 /// Native-protocol path prefixes whose own routers already declare that they
@@ -524,7 +621,10 @@ async fn conditional_request_timeout(
         .scope(answer_by, next.run(req));
     match tokio::time::timeout(timeout, request).await {
         Ok(response) => response,
-        Err(_) => request_timed_out_response(),
+        Err(_) => {
+            record_backstop_shed("request_timeout");
+            request_timed_out_response()
+        }
     }
 }
 
@@ -653,12 +753,31 @@ fn build_token_exchange_rate_limit_state(
     login: &LoginRateLimitState,
     config: &crate::config::Config,
 ) -> LoginRateLimitState {
+    let mut state = login_state_with_own_bucket(login, config, "token");
+    // Its own once-per-window audit memory (#4677), so a `/v2/token` refusal
+    // is not swallowed by a login refusal from the same address.
+    state.audit = login
+        .audit
+        .as_ref()
+        .map(|audit| Arc::new(audit.for_another_surface()));
+    state
+}
+
+/// `login` with its per-(username, IP) bucket replaced by a fresh one named
+/// `name`, holding [`TOKEN_EXCHANGE_PER_WINDOW_ENV`] units per
+/// `rate_limit_login_window_secs`, with its expired entries swept every
+/// minute. The global backstop and the per-IP failed-login budget stay shared.
+fn login_state_with_own_bucket(
+    login: &LoginRateLimitState,
+    config: &crate::config::Config,
+    name: &'static str,
+) -> LoginRateLimitState {
     let limiter = Arc::new(
         RateLimiter::new(
             token_exchange_per_window(std::env::var(TOKEN_EXCHANGE_PER_WINDOW_ENV).ok().as_deref()),
             config.rate_limit_login_window_secs,
         )
-        .named("token"),
+        .named(name),
     );
     {
         let cleanup = Arc::clone(&limiter);
@@ -672,12 +791,28 @@ fn build_token_exchange_rate_limit_state(
     }
     let mut state = login.clone();
     state.inner.limiter = limiter;
-    // Its own once-per-window audit memory (#4677), so a `/v2/token` refusal
-    // is not swallowed by a login refusal from the same address.
-    state.audit = login
-        .audit
-        .as_ref()
-        .map(|audit| Arc::new(audit.for_another_surface()));
+    state
+}
+
+/// The Basic-password budget (#5485, see
+/// `rate_limit::BasicPasswordBudget`): the login state with its
+/// per-(username, IP) bucket swapped for one that counts only FAILED Basic
+/// password verifications, sized like the `/v2/token` bucket
+/// ([`TOKEN_EXCHANGE_PER_WINDOW_ENV`]) over `rate_limit_login_window_secs`.
+///
+/// A separate bucket, not the login one: package managers retry a rejected
+/// credential many times per build, and ten failures per fifteen minutes would
+/// keep a user who fixed a stale password in `.netrc` locked out of the web
+/// login too. The per-IP failed-login budget that gates the timing pad stays
+/// SHARED with `/api/v1/auth/login` and `/v2/token`.
+fn build_basic_password_rate_limit_state(
+    login: &LoginRateLimitState,
+    config: &crate::config::Config,
+) -> LoginRateLimitState {
+    let mut state = login_state_with_own_bucket(login, config, "basic_password");
+    // Refusals here are not login-endpoint refusals; they are counted in
+    // `ak_rate_limit_rejections_total{limiter="basic_password"}` instead.
+    state.audit = None;
     state
 }
 
@@ -959,6 +1094,16 @@ fn api_v1_routes(
         .nest(
             "/auth",
             handlers::auth::login_router().layer(middleware::from_fn_with_state(
+                login_rate_limit_state.clone(),
+                login_rate_limit_middleware,
+            )),
+        )
+        // LDAP password login (#5485): the same login limiter as /auth/login
+        // (per-(username, IP) bucket, global backstop, per-IP failed-login
+        // budget), so a guess against either spends the other's budget.
+        .nest(
+            "/auth/sso",
+            handlers::sso::ldap_login_router().layer(middleware::from_fn_with_state(
                 login_rate_limit_state,
                 login_rate_limit_middleware,
             )),
@@ -1127,6 +1272,12 @@ fn api_v1_routes(
                 // `GET /repositories/{key}/download/{path}` is NOT merged
                 // here: it is nested separately below with its own
                 // authentication layer (#4654).
+                // Artifact uploads are refused over a quota or the size
+                // limit before the body is read.
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::services::quota::http::upload_admission,
+                ))
                 // Inside the auth layer below, so it sees the caller
                 // (GHSA-9f9r-c4w8-rjv9).
                 .layer(middleware::from_fn_with_state(
@@ -1164,6 +1315,10 @@ fn api_v1_routes(
         .nest(
             "/repositories",
             handlers::repositories::download_router()
+                .layer(middleware::from_fn_with_state(
+                    state.transfer_meter.clone(),
+                    crate::services::quota::http::transfer_meter,
+                ))
                 .layer(middleware::from_fn_with_state(
                     presign_rate_limit_state,
                     rate_limit_by_ip_middleware,
@@ -1398,6 +1553,8 @@ fn api_v1_routes(
                 let admin = admin
                     .route("/memory-stats", get(handlers::health::memory_stats))
                     .route("/heap-profile", get(handlers::health::heap_profile));
+                #[cfg(all(feature = "profiling", not(target_os = "windows")))]
+                let admin = admin.route("/cpu-profile", get(handlers::health::cpu_profile));
                 admin
             }
             .nest("/analytics", handlers::analytics::router())
@@ -1483,6 +1640,16 @@ fn api_v1_routes(
         .nest(
             "/sbom",
             handlers::sbom::router().layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                auth_middleware,
+            )),
+        )
+        // Warm a conda Remote's proxy cache from a stored environment
+        // (#4184): POST/GET /conda/{repo}/warm, GET/DELETE
+        // /conda/{repo}/warm/{id}. Repository write (or admin) on {repo}.
+        .nest(
+            "/conda",
+            handlers::conda_warm::router().layer(middleware::from_fn_with_state(
                 auth_service.clone(),
                 auth_middleware,
             )),
@@ -1664,6 +1831,10 @@ fn api_v1_routes(
         .nest(
             "/uploads",
             handlers::upload::router()
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::services::quota::http::upload_admission,
+                ))
                 // Inside the auth layer, so it sees the caller
                 // (GHSA-9f9r-c4w8-rjv9).
                 .layer(middleware::from_fn_with_state(
@@ -1675,6 +1846,7 @@ fn api_v1_routes(
                     auth_middleware,
                 )),
         )
+        .fallback(api_v1_not_found)
         // Web-UI CSRF contract (#3065): a state-changing request authenticated
         // by the session cookie must carry the `X-Requested-With` header the
         // web UI sends. Applied to the whole nest so it also covers the
@@ -1687,6 +1859,12 @@ fn api_v1_routes(
             api_rate_limit_state,
             rate_limit_middleware,
         ))
+}
+
+/// Unknown `/api/v1` paths. Without it they fell through to the format
+/// routes and answered `Repository not found` (#5656)
+async fn api_v1_not_found() -> AppError {
+    AppError::NotFound("Not found".to_string())
 }
 
 #[cfg(ak_test_shard = "router")]
@@ -1844,6 +2022,54 @@ mod tests {
             incus_count >= 2,
             "expected handlers::incus::router() to be referenced at least \
              twice (once for /incus, once for /lxc); found {incus_count}"
+        );
+    }
+
+    /// #5485: `POST /api/v1/auth/sso/ldap/:id/login` verifies a directory
+    /// password, so it sits behind the same per-(username, IP) login limiter
+    /// as `/api/v1/auth/login`. Before the fix it had only the API-wide
+    /// limiter, and the eleventh guess in a window still reached the
+    /// directory. Driven through the production router.
+    #[tokio::test]
+    async fn ldap_login_is_behind_the_login_rate_limiter_5485() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool, "/tmp/ldap-login-limiter-5485");
+        let per_window = state.config.rate_limit_login_per_window;
+        assert!(state.config.rate_limit_enabled && per_window > 0);
+        let app = super::create_router(state);
+        // An unknown provider: the handler answers 404 before any bind, so
+        // the test needs no directory.
+        let uri = format!("/api/v1/auth/sso/ldap/{}/login", uuid::Uuid::new_v4());
+        let username = format!("ldap-5485-{}", uuid::Uuid::new_v4().simple());
+        let attempt = || {
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri.as_str())
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.55")
+                .body(Body::from(format!(
+                    r#"{{"username":"{username}","password":"guess"}}"#
+                )))
+                .unwrap()
+        };
+
+        for n in 0..per_window {
+            let (status, _) = tdh::send(app.clone(), attempt()).await;
+            assert_ne!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "attempt {n} is inside the login budget"
+            );
+        }
+        let (status, _) = tdh::send(app.clone(), attempt()).await;
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the LDAP login must be refused once the per-(username, IP) login budget is spent"
         );
     }
 
@@ -2379,6 +2605,88 @@ mod tests {
         assert_eq!(after.status(), StatusCode::OK, "the permit is released");
     }
 
+    /// #4182: every 503 the backstop answers itself is counted by reason, so
+    /// a fleet shed by `GLOBAL_MAX_CONCURRENCY` (or cut by the request
+    /// timeout) shows up in metrics instead of as an unexplained 5xx rate.
+    #[tokio::test]
+    async fn backstop_sheds_are_counted_by_reason() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use tower::ServiceExt;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (hold, held) = (release.clone(), entered.clone());
+        let router = axum::Router::new()
+            .route("/other", get(|| async { "other" }))
+            .route(
+                "/slow",
+                get(move || {
+                    let (hold, held) = (hold.clone(), held.clone());
+                    async move {
+                        held.notify_one();
+                        hold.notified().await;
+                        "slow"
+                    }
+                }),
+            )
+            .route(
+                "/stuck",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    "late"
+                }),
+            );
+        let get_req = |p: &str| {
+            axum::http::Request::builder()
+                .uri(p)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        // One permit, held: the next two requests are shed.
+        let app = super::apply_global_backstop(router.clone(), 1, 120);
+        let holder = tokio::spawn(app.clone().oneshot(get_req("/slow")));
+        entered.notified().await;
+        for _ in 0..2 {
+            let shed = app.clone().oneshot(get_req("/other")).await.unwrap();
+            assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        release.notify_one();
+        assert_eq!(holder.await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // A one-second request timeout cuts the five-second handler.
+        let timed = super::apply_global_backstop(router, 0, 1);
+        let cut = timed.oneshot(get_req("/stuck")).await.unwrap();
+        assert_eq!(cut.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // A snapshot drains every counter, so take exactly one.
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counted = |reason: &str| {
+            snapshot
+                .iter()
+                .find(|(key, ..)| {
+                    key.key().name() == super::BACKSTOP_SHED_METRIC
+                        && key
+                            .key()
+                            .labels()
+                            .any(|l| l.key() == "reason" && l.value() == reason)
+                })
+                .map(|(.., value)| match value {
+                    DebugValue::Counter(n) => *n,
+                    other => panic!("expected a counter, got {other:?}"),
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(counted("global_concurrency"), 2);
+        assert_eq!(counted("request_timeout"), 1);
+    }
+
     /// GHSA-9f9r-c4w8-rjv9 end to end, through the production router and a
     /// real database: a repository writer opens Git LFS uploads that send one
     /// byte and then nothing, the advisory's attack.
@@ -2818,5 +3126,40 @@ mod tests {
         );
         let (list_status, _) = tdh::send(app, tdh::get("/api/v1/webhooks".to_string())).await;
         assert_eq!(list_status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// #5656: an unknown `/api/v1` path answers a plain `Not found`, not the
+    /// format routes' `Repository not found`, for a signed-in caller and an
+    /// anonymous one
+    #[tokio::test]
+    async fn unknown_api_v1_path_is_not_found_without_repository_5656() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp/api-not-found-5656");
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let bearer = tdh::bearer_for(&state, user_id).await;
+        let app = super::create_router(state);
+
+        let mut signed_in = tdh::get("/api/v1/nonexistent".to_string());
+        signed_in.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            bearer.parse().expect("header value"),
+        );
+        let anonymous = tdh::get("/api/v1/nonexistent".to_string());
+        for (who, request) in [("signed in", signed_in), ("anonymous", anonymous)] {
+            let (status, body) = tdh::send(app.clone(), request).await;
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{who}: {body}");
+            assert!(!body.contains("Repository"), "{who}: {body}");
+            assert!(body.contains("Not found"), "{who}: {body}");
+        }
+
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("delete user");
     }
 }

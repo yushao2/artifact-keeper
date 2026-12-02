@@ -117,8 +117,22 @@ pub struct CreateRuleRequest {
     #[serde(default = "default_rule_type")]
     pub rule_type: String,
     /// Engine-specific parameters (JSON object). `{}` for `pattern` rules.
+    ///
+    /// `popularity` keys used on Remote and Virtual downloads (#5274, #5840):
+    /// `download_name_checks` (bool, default `false`) opts the rule into the
+    /// download-path name checks; `block_typosquat` (bool) refuses a
+    /// lookalike of a popular name; `ascii_lookalikes` (`"block"` or `"flag"`,
+    /// default `"flag"`; any other value is a 400) decides an all-ASCII
+    /// lookalike such as `paypa1` under `block_typosquat`. A lookalike with a
+    /// non-ASCII character is refused either way. On update, a config that
+    /// leaves out `ascii_lookalikes` keeps the rule's stored value.
     #[serde(default = "default_config")]
-    #[schema(value_type = Object)]
+    #[schema(value_type = Object, example = json!({
+        "download_name_checks": true,
+        "block_typosquat": true,
+        "ascii_lookalikes": "block",
+        "popular_packages": ["paypal", "click"]
+    }))]
     pub config: serde_json::Value,
     /// `repository` (default when `staging_repo_id` is set) or `global`.
     /// When present it must be consistent with `staging_repo_id`: `global`
@@ -161,8 +175,22 @@ pub struct UpdateRuleRequest {
     #[serde(default = "default_rule_type")]
     pub rule_type: String,
     /// Engine-specific parameters (JSON object). `{}` for `pattern` rules.
+    ///
+    /// `popularity` keys used on Remote and Virtual downloads (#5274, #5840):
+    /// `download_name_checks` (bool, default `false`) opts the rule into the
+    /// download-path name checks; `block_typosquat` (bool) refuses a
+    /// lookalike of a popular name; `ascii_lookalikes` (`"block"` or `"flag"`,
+    /// default `"flag"`; any other value is a 400) decides an all-ASCII
+    /// lookalike such as `paypa1` under `block_typosquat`. A lookalike with a
+    /// non-ASCII character is refused either way. On update, a config that
+    /// leaves out `ascii_lookalikes` keeps the rule's stored value.
     #[serde(default = "default_config")]
-    #[schema(value_type = Object)]
+    #[schema(value_type = Object, example = json!({
+        "download_name_checks": true,
+        "block_typosquat": true,
+        "ascii_lookalikes": "block",
+        "popular_packages": ["paypal", "click"]
+    }))]
     pub config: serde_json::Value,
 }
 
@@ -188,6 +216,143 @@ pub struct RuleResponse {
     pub created_by: Option<Uuid>,
     pub created_at: String,
     pub updated_at: String,
+    /// Notes about the rule as written that do not stop it from being saved.
+    /// Only create and update return them, and the field is omitted when
+    /// empty. Today the only warning is that part of a typed rule does
+    /// nothing on Remote and Virtual downloads (#5159): a `publisher_trust`
+    /// rule, a `popularity` rule without `download_name_checks: true`, or
+    /// the `min_downloads` threshold of a `popularity` rule, when the rule
+    /// is global or attached to a Remote or Virtual repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Copy the stored `ascii_lookalikes` into an updated `popularity` config
+/// that leaves the key out (#5840). An explicit value in the update wins.
+fn keep_ascii_lookalikes(new: &mut serde_json::Value, stored: &serde_json::Value) {
+    use crate::services::curation::popularity::ASCII_LOOKALIKES_KEY;
+    let Some(stored_value) = stored.get(ASCII_LOOKALIKES_KEY) else {
+        return;
+    };
+    if let Some(obj) = new.as_object_mut() {
+        obj.entry(ASCII_LOOKALIKES_KEY)
+            .or_insert_with(|| stored_value.clone());
+    }
+}
+
+/// Where a curation rule applies, as far as the proxy-download warning is
+/// concerned (#5159).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleReach {
+    /// `scope = 'global'`: the staging sync AND every curated Remote/Virtual.
+    Global,
+    /// Attached to a Remote or Virtual repository: downloads only.
+    ProxyRepo,
+    /// Attached to any other repository (a staging repository's sync).
+    OtherRepo,
+}
+
+/// The part of a typed rule that Remote and Virtual downloads never
+/// evaluate, or `None` when the whole rule runs there (#5159).
+///
+/// The proxy path runs `pattern` rules and the name checks of `popularity`
+/// rules that opt in with `download_name_checks: true` (#5274). A
+/// `popularity` rule without that key is not evaluated on downloads at all.
+/// A `publisher_trust` rule needs the registry metadata (and for
+/// attestations a Rekor round-trip), and the `min_downloads` threshold
+/// needs a download-count lookup, so both run only in the staging sync.
+/// `min_downloads` is read the way the evaluator reads it: anything but a
+/// positive integer leaves the threshold off.
+fn proxy_inert_part(rule_type: &str, config: &serde_json::Value) -> Option<&'static str> {
+    match rule_type {
+        "publisher_trust" => {
+            Some("publisher_trust rules are not evaluated on Remote or Virtual downloads")
+        }
+        "popularity" if !crate::services::curation::popularity::checks_downloads(config) => Some(
+            "a popularity rule runs its name checks on Remote or Virtual downloads only with \
+                 \"download_name_checks\": true; without it the rule is not evaluated there",
+        ),
+        "popularity"
+            if config
+                .get("min_downloads")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0) =>
+        {
+            Some(
+                "the min_downloads threshold of a popularity rule is not evaluated on Remote or \
+                 Virtual downloads; only its typo-squat, homoglyph and affix name checks run there",
+            )
+        }
+        _ => None,
+    }
+}
+
+/// The create/update warning for a rule that is partly inert on downloads,
+/// worded for where the rule applies. A disabled rule, a rule for another
+/// repository type, and a rule that runs fully on downloads get none.
+fn proxy_inert_warning(
+    rule_type: &str,
+    config: &serde_json::Value,
+    enabled: bool,
+    reach: RuleReach,
+) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let part = proxy_inert_part(rule_type, config)?;
+    let consequence = match reach {
+        RuleReach::Global => {
+            "as a global rule it is enforced only by the staging-repository curation sync"
+        }
+        RuleReach::ProxyRepo => {
+            "this rule is attached to a Remote or Virtual repository, so that part has no effect"
+        }
+        RuleReach::OtherRepo => return None,
+    };
+    Some(format!("{part}; {consequence} (#5159)"))
+}
+
+/// Compute the [`proxy_inert_warning`] for a saved rule and log it, so an
+/// operator who scripts the API without reading responses still sees it.
+///
+/// The repository type is looked up only when the rule could warn, and a
+/// lookup failure yields no warning: the warning is advice, so it never
+/// fails the request.
+async fn inert_rule_warnings(
+    state: &SharedState,
+    rule: &crate::models::curation::CurationRule,
+) -> Vec<String> {
+    if !rule.enabled || proxy_inert_part(&rule.rule_type, &rule.config).is_none() {
+        return Vec::new();
+    }
+    let reach = match rule.staging_repo_id {
+        None => RuleReach::Global,
+        Some(repo_id) => match RepositoryService::new(state.db.clone())
+            .get_by_id(repo_id)
+            .await
+        {
+            Ok(repo) => match repo.repo_type {
+                crate::models::repository::RepositoryType::Remote
+                | crate::models::repository::RepositoryType::Virtual => RuleReach::ProxyRepo,
+                _ => RuleReach::OtherRepo,
+            },
+            Err(err) => {
+                tracing::debug!(rule_id = %rule.id, %repo_id, error = %err, "curation rule repository lookup failed; no warning");
+                RuleReach::OtherRepo
+            }
+        },
+    };
+    let warning = proxy_inert_warning(&rule.rule_type, &rule.config, rule.enabled, reach);
+    if let Some(warning) = &warning {
+        tracing::warn!(
+            rule_id = %rule.id,
+            rule_type = %rule.rule_type,
+            scope = %rule.scope,
+            staging_repo_id = ?rule.staging_repo_id,
+            "{warning}"
+        );
+    }
+    warning.into_iter().collect()
 }
 
 /// Validate the #2947 typed-rule fields shared by create/update.
@@ -226,6 +391,16 @@ fn validate_typed_rule_fields(
         crate::services::curation::publisher_trust::parse_config(config).map_err(|err| {
             AppError::Validation(format!("Invalid publisher_trust config: {err}"))
         })?;
+    }
+    // #5840: a typo of the value must not silently mean "flag".
+    if rule_type == "popularity"
+        && crate::services::curation::popularity::invalid_ascii_lookalikes(config)
+    {
+        return Err(AppError::Validation(format!(
+            "Invalid popularity config: \"{}\" must be one of {:?}",
+            crate::services::curation::popularity::ASCII_LOOKALIKES_KEY,
+            crate::services::curation::popularity::ASCII_LOOKALIKES_VALUES
+        )));
     }
     if let Some(scope) = declared_scope {
         if !crate::models::curation::CURATION_RULE_SCOPES.contains(&scope) {
@@ -463,7 +638,14 @@ async fn create_rule(
             auth.user_id,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(rule_to_response(rule))))
+    let warnings = inert_rule_warnings(&state, &rule).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(RuleResponse {
+            warnings,
+            ..rule_to_response(rule)
+        }),
+    ))
 }
 
 #[utoipa::path(
@@ -521,6 +703,14 @@ async fn update_rule(
     auth.require_admin()?;
     validate_typed_rule_fields(&req.action, &req.rule_type, &req.config, None, None)?;
     let svc = CurationService::new(state.db.clone());
+    let mut req = req;
+    // #5840: an update that leaves `ascii_lookalikes` out keeps the stored
+    // value, so a rule migration 421 stamped "block" does not silently fall
+    // back to the "flag" default (fail closed on a partial config).
+    if req.rule_type == "popularity" {
+        let existing = svc.get_rule(id).await?;
+        keep_ascii_lookalikes(&mut req.config, &existing.config);
+    }
     let rule = svc
         .update_rule(
             id,
@@ -535,7 +725,11 @@ async fn update_rule(
             &req.config,
         )
         .await?;
-    Ok(Json(rule_to_response(rule)))
+    let warnings = inert_rule_warnings(&state, &rule).await;
+    Ok(Json(RuleResponse {
+        warnings,
+        ..rule_to_response(rule)
+    }))
 }
 
 #[utoipa::path(
@@ -792,6 +986,84 @@ fn sync_tenant_access_allowed(repo_is_public: bool, has_repo_grant: bool) -> boo
     repo_is_public || has_repo_grant
 }
 
+/// Why `run_curation_sync_cycle` would skip this repository without doing
+/// anything (#5207), or `None` when a pass can run. Pure. Mirrors the sync's
+/// repository query (staging, curation enabled, a source with an upstream
+/// URL) and its format dispatch.
+fn curation_sync_unconfigured(
+    repo: &crate::models::repository::Repository,
+    source: Option<&crate::models::repository::Repository>,
+) -> Option<String> {
+    sync_refusal(
+        &repo.key,
+        repo.repo_type == crate::models::repository::RepositoryType::Staging,
+        repo.format.as_key(),
+        repo.curation_enabled,
+        source.map(|s| (s.key.as_str(), s.upstream_url.as_deref())),
+    )
+}
+
+/// [`curation_sync_unconfigured`] over the fields it reads. `source` is the
+/// linked repository's key and upstream URL.
+fn sync_refusal(
+    key: &str,
+    is_staging: bool,
+    format: &str,
+    curation_enabled: bool,
+    source: Option<(&str, Option<&str>)>,
+) -> Option<String> {
+    if !is_staging {
+        return Some(format!(
+            "'{key}' is not a staging repository; curation sync runs on staging repositories"
+        ));
+    }
+    if !crate::services::scheduler_service::curation_sync_supported(format) {
+        return Some(format!(
+            "curation sync is not available for {format} repositories"
+        ));
+    }
+    if !curation_enabled {
+        return Some(format!(
+            "curation is not enabled on '{key}'; set curation_enabled with \
+             PATCH /api/v1/repositories/{key}"
+        ));
+    }
+    let Some((source_key, upstream_url)) = source else {
+        return Some(format!(
+            "'{key}' has no curation source; set curation_source_repository_key with \
+             PATCH /api/v1/repositories/{key}"
+        ));
+    };
+    if upstream_url.is_none_or(str::is_empty) {
+        return Some(format!(
+            "curation source '{source_key}' has no upstream URL"
+        ));
+    }
+    None
+}
+
+/// Why the sync would skip `source` because its upstream URL is refused by
+/// the upstream URL validation (#5207), the same check the sync's client
+/// builder (`curation_client_for`) applies before any request.
+async fn source_upstream_url_refusal(
+    source: Option<&crate::models::repository::Repository>,
+) -> Result<Option<String>, AppError> {
+    let Some((key, url)) =
+        source.and_then(|s| s.upstream_url.as_ref().map(|u| (s.key.clone(), u.clone())))
+    else {
+        return Ok(None);
+    };
+    // Off the async worker: the validation may resolve the host.
+    let validation = tokio::task::spawn_blocking(move || {
+        crate::api::validation::validate_outbound_url(&url, "Upstream URL")
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("upstream URL validation task failed: {e}")))?;
+    Ok(validation
+        .err()
+        .map(|e| format!("the upstream URL of curation source '{key}' is not allowed: {e}")))
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/curation/repos/{repo_key}/sync",
@@ -800,7 +1072,7 @@ fn sync_tenant_access_allowed(repo_is_public: bool, has_repo_grant: bool) -> boo
     responses(
         (status = 200, body = SyncTriggerResponse, description = "Staging repository: the pass ran"),
         (status = 202, body = SyncTriggerResponse, description = "Remote MCP registry: the pass started in the background; poll `status_url` (#5422)"),
-        (status = 409, description = "Remote MCP registry: a pass is already running, or scheduled upstream jobs are paused"),
+        (status = 409, description = "Nothing to sync (#5207): not a staging repository, a format without a curation sync, curation not enabled, no curation source with an upstream URL, or an upstream URL the upstream URL validation refuses; the message says which. Remote MCP registry: a pass is already running, or scheduled upstream jobs are paused"),
         (status = 403, description = "Not authorized to trigger a sync for this repo"),
         (status = 404, description = "Repository not found"),
     ),
@@ -886,6 +1158,26 @@ async fn trigger_sync(
                 succeeded: true,
             }),
         ));
+    }
+
+    // #5207: a repository the sync would skip is refused (409) with the
+    // reason, instead of answering `succeeded: true` for a pass that did
+    // nothing. The same conditions as the sync's own repository query.
+    let source = match repo.curation_source_repo_id {
+        Some(id) => match repo_service.get_by_id(id).await {
+            Ok(source) => Some(source),
+            Err(AppError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    if let Some(reason) = curation_sync_unconfigured(&repo, source.as_ref()) {
+        return Err(AppError::Conflict(reason));
+    }
+    // The sync skips a source whose upstream URL the upstream URL validation
+    // refuses, without a request, so that is a pass with nothing to do too.
+    if let Some(reason) = source_upstream_url_refusal(source.as_ref()).await? {
+        return Err(AppError::Conflict(reason));
     }
 
     // Run one sync pass for this repo. The pass applies the bounded-decompress
@@ -1227,6 +1519,7 @@ fn rule_to_response(rule: crate::models::curation::CurationRule) -> RuleResponse
         created_by: rule.created_by,
         created_at: rule.created_at.to_rfc3339(),
         updated_at: rule.updated_at.to_rfc3339(),
+        warnings: Vec::new(),
     }
 }
 
@@ -1487,6 +1780,56 @@ mod tests {
         );
     }
 
+    /// #5840: an update without `ascii_lookalikes` keeps the stored value (a
+    /// stamped "block" is not lost); an explicit value wins; a rule that never
+    /// had one stays without it.
+    #[test]
+    fn test_update_keeps_stored_ascii_lookalikes_5840() {
+        let stored = serde_json::json!({"block_typosquat": true, "ascii_lookalikes": "block"});
+        let mut partial =
+            serde_json::json!({"block_typosquat": true, "download_name_checks": true});
+        keep_ascii_lookalikes(&mut partial, &stored);
+        assert_eq!(partial["ascii_lookalikes"], "block", "{partial}");
+        assert_eq!(partial["download_name_checks"], true);
+
+        let mut explicit = serde_json::json!({"block_typosquat": true, "ascii_lookalikes": "flag"});
+        keep_ascii_lookalikes(&mut explicit, &stored);
+        assert_eq!(
+            explicit["ascii_lookalikes"], "flag",
+            "an explicit value wins"
+        );
+
+        let mut never = serde_json::json!({"block_typosquat": true});
+        keep_ascii_lookalikes(&mut never, &serde_json::json!({"block_typosquat": true}));
+        assert!(never.get("ascii_lookalikes").is_none(), "{never}");
+    }
+
+    /// #5840: `ascii_lookalikes` takes "block" or "flag"; anything else is a
+    /// 400, so a typo never silently means "flag".
+    #[test]
+    fn test_validate_typed_rule_fields_checks_ascii_lookalikes_5840() {
+        for ok in [
+            serde_json::json!({}),
+            serde_json::json!({"ascii_lookalikes": "block"}),
+            serde_json::json!({"ascii_lookalikes": "flag"}),
+        ] {
+            validate_typed_rule_fields("block", "popularity", &ok, None, None)
+                .unwrap_or_else(|e| panic!("{ok} must be accepted: {e:?}"));
+        }
+        for bad in [
+            serde_json::json!({"ascii_lookalikes": "Block"}),
+            serde_json::json!({"ascii_lookalikes": true}),
+            serde_json::json!({"ascii_lookalikes": null}),
+        ] {
+            let err =
+                validate_typed_rule_fields("block", "popularity", &bad, None, None).unwrap_err();
+            assert!(
+                matches!(err, AppError::Validation(ref m) if m.contains("ascii_lookalikes")),
+                "{bad} must be rejected: {err:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_typed_rule_fields_rejects_non_object_config() {
         for bad in [
@@ -1644,12 +1987,252 @@ mod tests {
     fn test_openapi_curation_rule_response_has_typed_fields() {
         let spec = curation_spec_json();
         let props = &spec["components"]["schemas"]["RuleResponse"]["properties"];
-        for field in ["rule_type", "config", "scope"] {
+        for field in ["rule_type", "config", "scope", "warnings"] {
             assert!(
                 props.get(field).is_some(),
                 "RuleResponse must document {field}"
             );
         }
+        // #5159: omitted when empty, so it must not be listed as required.
+        let required = spec["components"]["schemas"]["RuleResponse"]["required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !required.iter().any(|f| f == "warnings"),
+            "warnings is optional: {required:?}"
+        );
+    }
+
+    // -- proxy-download warnings (#5159) ------------------------------------
+
+    #[test]
+    fn test_proxy_inert_part_matches_what_downloads_skip() {
+        assert!(proxy_inert_part("publisher_trust", &serde_json::json!({})).is_some());
+        assert!(
+            proxy_inert_part("popularity", &serde_json::json!({"min_downloads": 500})).is_some()
+        );
+        // Name checks only (or a threshold the evaluator reads as off): the
+        // whole rule runs on downloads.
+        for config in [
+            serde_json::json!({"download_name_checks": true}),
+            serde_json::json!({"min_downloads": 0, "block_typosquat": true, "download_name_checks": true}),
+            serde_json::json!({"min_downloads": "500", "download_name_checks": true}),
+        ] {
+            assert!(
+                proxy_inert_part("popularity", &config).is_none(),
+                "{config}"
+            );
+        }
+        // #5274: without the opt-in the whole rule is inert on downloads.
+        for config in [
+            serde_json::json!({}),
+            serde_json::json!({"block_typosquat": true}),
+            serde_json::json!({"download_name_checks": false}),
+        ] {
+            let part = proxy_inert_part("popularity", &config).expect("not opted in");
+            assert!(part.contains("download_name_checks"), "{config}: {part}");
+        }
+        assert!(proxy_inert_part("pattern", &serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn test_proxy_inert_warning_by_reach_and_enabled() {
+        let pt = serde_json::json!({"trusted_publishers": ["acme"]});
+        let global = proxy_inert_warning("publisher_trust", &pt, true, RuleReach::Global)
+            .expect("a global publisher_trust rule warns");
+        assert!(global.contains("publisher_trust"), "{global}");
+        assert!(
+            global.contains("staging-repository curation sync"),
+            "{global}"
+        );
+        assert!(global.contains("#5159"), "{global}");
+
+        let threshold = serde_json::json!({"min_downloads": 500, "download_name_checks": true});
+        let proxy = proxy_inert_warning("popularity", &threshold, true, RuleReach::ProxyRepo)
+            .expect("a threshold on a Remote/Virtual rule warns");
+        assert!(proxy.contains("min_downloads"), "{proxy}");
+        assert!(proxy.contains("has no effect"), "{proxy}");
+
+        assert_eq!(
+            proxy_inert_warning("popularity", &threshold, true, RuleReach::OtherRepo),
+            None,
+            "a staging repository's rule runs in full on its sync"
+        );
+        assert_eq!(
+            proxy_inert_warning("publisher_trust", &pt, false, RuleReach::Global),
+            None,
+            "a disabled rule does nothing anywhere"
+        );
+        assert_eq!(
+            proxy_inert_warning(
+                "popularity",
+                &serde_json::json!({"block_typosquat": true, "download_name_checks": true}),
+                true,
+                RuleReach::ProxyRepo
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rule_response_omits_empty_warnings() {
+        let rule = crate::models::curation::CurationRule {
+            id: Uuid::new_v4(),
+            staging_repo_id: None,
+            package_pattern: "*".to_string(),
+            version_constraint: "*".to_string(),
+            architecture: "*".to_string(),
+            action: "allow".to_string(),
+            priority: 1,
+            reason: "r".to_string(),
+            enabled: true,
+            rule_type: "pattern".to_string(),
+            config: serde_json::json!({}),
+            scope: "global".to_string(),
+            created_by: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let plain = serde_json::to_value(rule_to_response(rule.clone())).unwrap();
+        assert!(plain.get("warnings").is_none(), "{plain}");
+        let warned = serde_json::to_value(RuleResponse {
+            warnings: vec!["w".to_string()],
+            ..rule_to_response(rule)
+        })
+        .unwrap();
+        assert_eq!(warned["warnings"], serde_json::json!(["w"]));
+    }
+
+    // #5159 through the HANDLERS: create and update return the warning for a
+    // rule whose download-side part is inert, and nothing otherwise.
+    #[tokio::test]
+    async fn test_create_update_rule_warn_when_inert_on_downloads_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // One case below creates a global rule: hold the global-rule lock so
+        // it cannot decide a peer test's evaluation.
+        let _guard = tdh::curation_global_serial_lock().await;
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (remote, _rk, _rd) = tdh::create_repo(&pool, "remote", "npm").await;
+        let (staging, _sk, _sd) = tdh::create_repo(&pool, "staging", "npm").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let reason = format!("qa5159-{}", Uuid::new_v4());
+
+        let create = |repo: Option<Uuid>, rule_type: &str, config: serde_json::Value| {
+            let state = state.clone();
+            let auth = tdh::admin_auth(admin, &aname);
+            let req = CreateRuleRequest {
+                staging_repo_id: repo,
+                package_pattern: "*".to_string(),
+                version_constraint: "*".to_string(),
+                architecture: "*".to_string(),
+                action: "block".to_string(),
+                priority: 42,
+                reason: reason.clone(),
+                rule_type: rule_type.to_string(),
+                config,
+                scope: None,
+            };
+            async move {
+                super::create_rule(State(state), Extension(auth), Json(req))
+                    .await
+                    .expect("create succeeds; a warning never rejects")
+                    .1
+                     .0
+            }
+        };
+        let threshold = serde_json::json!({"min_downloads": 500, "download_name_checks": true});
+        let name_only = serde_json::json!({"block_typosquat": true, "download_name_checks": true});
+
+        let on_remote = create(Some(remote), "popularity", threshold.clone()).await;
+        let name_checks = create(Some(remote), "popularity", name_only.clone()).await;
+        let on_staging = create(Some(staging), "popularity", threshold.clone()).await;
+        let not_opted_in = create(
+            Some(remote),
+            "popularity",
+            serde_json::json!({"block_typosquat": true}),
+        )
+        .await;
+        let global_pt = create(
+            None,
+            "publisher_trust",
+            serde_json::json!({"trusted_publishers": ["acme"], "action": "flag"}),
+        )
+        .await;
+        // Delete the global rule straight away; only its response matters.
+        CurationService::new(pool.clone())
+            .delete_rule(global_pt.id)
+            .await
+            .expect("delete global rule");
+
+        assert_eq!(on_remote.warnings.len(), 1, "{:?}", on_remote.warnings);
+        assert!(on_remote.warnings[0].contains("min_downloads"));
+        assert!(
+            name_checks.warnings.is_empty(),
+            "{:?}",
+            name_checks.warnings
+        );
+        assert!(on_staging.warnings.is_empty(), "{:?}", on_staging.warnings);
+        assert_eq!(
+            not_opted_in.warnings.len(),
+            1,
+            "{:?}",
+            not_opted_in.warnings
+        );
+        assert!(not_opted_in.warnings[0].contains("download_name_checks"));
+        assert_eq!(global_pt.warnings.len(), 1, "{:?}", global_pt.warnings);
+        assert!(global_pt.warnings[0].contains("publisher_trust"));
+
+        // Update: adding a threshold to the name-only rule warns; disabling
+        // the rule clears it.
+        let update = |enabled: bool, config: serde_json::Value| UpdateRuleRequest {
+            package_pattern: "*".to_string(),
+            version_constraint: "*".to_string(),
+            architecture: "*".to_string(),
+            action: "block".to_string(),
+            priority: 42,
+            reason: reason.clone(),
+            enabled,
+            rule_type: "popularity".to_string(),
+            config,
+        };
+        let updated = super::update_rule(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(name_checks.id),
+            Json(update(true, threshold.clone())),
+        )
+        .await
+        .expect("update succeeds")
+        .0;
+        assert_eq!(updated.warnings.len(), 1, "{:?}", updated.warnings);
+        let disabled = super::update_rule(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(name_checks.id),
+            Json(update(false, threshold)),
+        )
+        .await
+        .expect("update succeeds")
+        .0;
+        assert!(disabled.warnings.is_empty(), "{:?}", disabled.warnings);
+
+        // A read never carries warnings.
+        let read = super::get_rule(
+            State(state),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(on_remote.id),
+        )
+        .await
+        .expect("get rule")
+        .0;
+        assert!(read.warnings.is_empty());
+
+        tdh::cleanup(&pool, remote, admin).await;
+        tdh::cleanup(&pool, staging, admin).await;
     }
 
     // #2947 DB round-trip through the HANDLERS: an admin creates a global
@@ -2231,6 +2814,114 @@ mod tests {
         assert!(!super::sync_tenant_access_allowed(false, false));
     }
 
+    #[test]
+    fn test_sync_refusal_pure() {
+        let remote = Some(("src", Some("https://u")));
+        assert_eq!(super::sync_refusal("k", true, "rpm", true, remote), None);
+        assert_eq!(super::sync_refusal("k", true, "yarn", true, remote), None);
+        let cases = [
+            ((true, "rpm", true, None), "no curation source"),
+            (
+                (true, "rpm", true, Some(("src", None))),
+                "has no upstream URL",
+            ),
+            ((true, "rpm", false, remote), "curation is not enabled"),
+            ((true, "maven", true, remote), "not available for maven"),
+            ((false, "rpm", true, remote), "is not a staging repository"),
+        ];
+        for ((staging, format, enabled, source), want) in cases {
+            let reason = super::sync_refusal("k", staging, format, enabled, source)
+                .unwrap_or_else(|| panic!("{want}: expected a refusal"));
+            assert!(reason.contains(want), "{reason}");
+        }
+    }
+
+    // #5207: a staging repository with no curation source answered 200
+    // `succeeded: true` for a pass that did nothing. It is a 409 naming the
+    // missing source now, and linking the source through PATCH (the field
+    // #5207 adds) makes the same trigger run.
+    #[tokio::test]
+    async fn test_trigger_sync_without_source_refused_until_linked_db() {
+        use crate::api::handlers::repositories::{update_repository, UpdateRepositoryRequest};
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // PyPI: an on-demand family, so a linked pass evaluates the (empty)
+        // queue the proxy filled and sends no request.
+        let (staging, skey, _sd) = tdh::create_repo(&pool, "staging", "pypi").await;
+        let (remote, rkey, _rd) = tdh::create_repo(&pool, "remote", "pypi").await;
+        sqlx::query("UPDATE repositories SET curation_enabled = true WHERE id = $1")
+            .bind(staging)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Loopback upstream, which the upstream URL validation refuses.
+        sqlx::query("UPDATE repositories SET upstream_url = 'http://127.0.0.1:1' WHERE id = $1")
+            .bind(remote)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (admin, aname) = tdh::create_user(&pool).await;
+        tdh::grant_repo_access(&pool, staging, admin).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let trigger = || {
+            super::trigger_sync(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Path(skey.clone()),
+            )
+        };
+
+        match trigger().await {
+            Err(AppError::Conflict(reason)) => {
+                assert!(reason.contains("no curation source"), "{reason}")
+            }
+            other => panic!("a sync with no curation source must be a 409: {other:?}"),
+        }
+        assert_eq!(
+            tdh::audit_count(&pool, staging, "CURATION_SYNC_TRIGGERED").await,
+            0,
+            "a refused trigger ran nothing"
+        );
+
+        let patch: UpdateRepositoryRequest =
+            serde_json::from_value(serde_json::json!({ "curation_source_repository_key": rkey }))
+                .unwrap();
+        let crate::api::extractors::Json(updated) = update_repository(
+            State(state.clone()),
+            Extension(Some(tdh::admin_auth(admin, &aname))),
+            Path(skey.clone()),
+            crate::api::extractors::Json(patch),
+        )
+        .await
+        .expect("link the curation source");
+        assert_eq!(updated.curation_source_repo_id, Some(remote));
+
+        // The sync would skip a source whose upstream URL is refused, so that
+        // is a 409 too, not a pass that did nothing and succeeded.
+        match trigger().await {
+            Err(AppError::Conflict(reason)) => {
+                assert!(reason.contains("is not allowed"), "{reason}")
+            }
+            other => panic!("a refused upstream URL must be a 409: {other:?}"),
+        }
+
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            .bind(remote)
+            .bind(server.uri())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, Json(ran)) = trigger().await.expect("a linked sync runs");
+        assert_eq!(status, StatusCode::OK);
+        assert!(ran.triggered && ran.succeeded, "{ran:?}");
+
+        tdh::cleanup(&pool, staging, admin).await;
+        tdh::cleanup(&pool, remote, admin).await;
+    }
+
     /// An API-token principal carrying the admin-mintable `trigger:sync` scope.
     fn sync_scope_token(user_id: Uuid, username: &str) -> AuthExtension {
         AuthExtension {
@@ -2254,11 +2945,11 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        // A curation staging repo whose remote points at an unreachable upstream,
-        // so the sync pass runs and safely no-ops (no network) — the trigger's
+        // A PyPI curation staging repo (an on-demand family): the sync pass
+        // evaluates the empty queue and sends no request — the trigger's
         // authz + audit behavior is what we assert.
-        let (staging, skey, _sd) = tdh::create_repo(&pool, "staging", "rpm").await;
-        let (remote, _rk, _rd) = tdh::create_repo(&pool, "remote", "rpm").await;
+        let (staging, skey, _sd) = tdh::create_repo(&pool, "staging", "pypi").await;
+        let (remote, _rk, _rd) = tdh::create_repo(&pool, "remote", "pypi").await;
         sqlx::query(
             "UPDATE repositories SET curation_enabled = true, curation_source_repo_id = $2 WHERE id = $1",
         )
@@ -2267,12 +2958,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        // Point the remote at a loopback address: the sync pass skips it
-        // without a request (the upstream URL validation refuses loopback), so
-        // it never waits on a DNS/HTTP timeout. The trigger's authz + audit
-        // behavior is what this asserts.
-        sqlx::query("UPDATE repositories SET upstream_url = 'http://127.0.0.1:1' WHERE id = $1")
+        // An allowlisted upstream the trigger accepts (#5207 refuses one the
+        // upstream URL validation would skip); nothing is fetched from it.
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
             .bind(remote)
+            .bind(server.uri())
             .execute(&pool)
             .await
             .unwrap();

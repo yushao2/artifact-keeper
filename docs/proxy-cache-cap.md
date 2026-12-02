@@ -26,9 +26,23 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 ```
 
 Reading and changing the cap need the repository `admin` action, like the
-upstream filter and the cache TTL. The cap is stored per repository, so it
+upstream filter and the cache TTL. A caller who cannot read the repository
+gets `404 Repository not found`, the same answer as for a key that names no
+repository, on every method and whatever the repository's type (#5610); a
+caller who can read it but lacks `admin` gets `403`, and a key that is not a
+Remote gets `400`. The cap is stored per repository, so it
 applies on every replica; a change made on one replica reaches the others
 within 30 seconds.
+
+## In the storage view
+
+`GET /api/v1/repositories/{key}/storage` shows the configured cap next to the
+usage it limits: for a Remote, the response carries `proxy_cache_cap_bytes`
+when the caller could read the cap endpoint (a repository admin or a global
+admin). Viewers and anonymous callers still see the storage figures, but the
+cap key is absent entirely, and an uncapped Remote has no key either (#5226).
+The field is omitted rather than returned as `null` so the view cannot be used
+to distinguish an unset cap from one the caller may not read.
 
 ## What happens at the cap
 

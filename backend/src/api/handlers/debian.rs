@@ -798,7 +798,7 @@ pub(crate) async fn render_packages_index(
     component: &str,
     arch: &str,
 ) -> Result<String, StatusCode> {
-    let entries = fetch_package_entries(db, repo_id, component, arch)
+    let entries = fetch_package_entries(db, &[repo_id], component, arch)
         .await
         .map_err(|r| r.status())?;
     Ok(build_packages_text(&entries))
@@ -807,23 +807,30 @@ pub(crate) async fn render_packages_index(
 /// Fetch all package entries for a given repo, component, and architecture.
 async fn fetch_package_entries(
     db: &PgPool,
-    repo_id: uuid::Uuid,
+    repo_ids: &[uuid::Uuid],
     component: &str,
     arch: &str,
 ) -> Result<Vec<PackageEntry>, Response> {
+    // `repo_ids` is in priority order: a pool path two members share lists the
+    // first member's copy, the one the virtual download walk serves
     let artifacts: Vec<DebianArtifactRow> = sqlx::query_as(
         r#"
-        SELECT a.path, a.size_bytes, a.checksum_sha256,
-               a.checksum_sha1, a.checksum_md5, am.metadata
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND a.path LIKE 'pool/' || $2 || '/%' ESCAPE '\'
-        ORDER BY a.name, a.version, a.path
+        SELECT path, size_bytes, checksum_sha256, checksum_sha1, checksum_md5, metadata
+        FROM (
+            SELECT DISTINCT ON (a.path)
+                   a.name, a.version, a.path, a.size_bytes, a.checksum_sha256,
+                   a.checksum_sha1, a.checksum_md5, am.metadata
+            FROM artifacts a
+            JOIN unnest($1::uuid[]) WITH ORDINALITY AS src(id, ord) ON src.id = a.repository_id
+            LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
+            WHERE a.is_deleted = false
+              AND a.path LIKE 'pool/' || $2 || '/%' ESCAPE '\'
+            ORDER BY a.path, src.ord
+        ) first_copy
+        ORDER BY name, version, path
         "#,
     )
-    .bind(repo_id)
+    .bind(repo_ids)
     .bind(super::escape_like_literal(component))
     .fetch_all(db)
     .await
@@ -1054,18 +1061,25 @@ fn take_first_line(s: &str) -> String {
 async fn release_publish_timestamp(
     db: &PgPool,
     repo_id: uuid::Uuid,
+    source_repo_ids: &[uuid::Uuid],
 ) -> Result<chrono::DateTime<chrono::Utc>, Response> {
+    // A Virtual's index is built from its members, so their artifacts and the
+    // moment each joined move its `Date:` too
     let stamp: Option<(Option<chrono::DateTime<chrono::Utc>>,)> = sqlx::query_as(
         r#"
         SELECT GREATEST(
                  (SELECT MAX(GREATEST(a.created_at, a.updated_at))
                     FROM artifacts a
-                   WHERE a.repository_id = $1),
+                   WHERE a.repository_id = ANY($2)),
+                 (SELECT MAX(r.created_at) FROM repositories r WHERE r.id = ANY($2)),
+                 (SELECT MAX(m.created_at) FROM virtual_repo_members m
+                   WHERE m.virtual_repo_id = $1),
                  (SELECT r.created_at FROM repositories r WHERE r.id = $1)
                )
         "#,
     )
     .bind(repo_id)
+    .bind(source_repo_ids)
     .fetch_optional(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -1087,8 +1101,10 @@ async fn release_publish_timestamp(
 }
 
 /// Monotonic floor for the `Release` `Date:` field: the moment this binary was
-/// built (`RELEASE_DATE_FLOOR_EPOCH`, baked by `build.rs`; honors
-/// `SOURCE_DATE_EPOCH` so reproducible builds stay reproducible).
+/// built (`ak_build_info::RELEASE_DATE_FLOOR_EPOCH`, baked by that crate's
+/// build script; honors `SOURCE_DATE_EPOCH` so reproducible builds stay
+/// reproducible, and is a fixed 2026-01-01 in dev and test builds so they do
+/// not depend on the clock).
 ///
 /// Why a floor exists: [`release_publish_timestamp`] replaced a `Utc::now()`
 /// stamp with a state-derived one, so at deploy every pre-existing repo steps
@@ -1115,12 +1131,9 @@ async fn release_publish_timestamp(
 /// render different bytes on different replicas and the detached-signature
 /// invariant this file exists to hold would break again.
 fn release_date_floor() -> chrono::DateTime<chrono::Utc> {
-    // Compile-time constant; build.rs validates it parses, but degrade to
-    // "no floor" (epoch 0) rather than panic inside a request handler.
-    env!("RELEASE_DATE_FLOOR_EPOCH")
-        .parse::<i64>()
-        .ok()
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+    // Compile-time constant; degrade to "no floor" (epoch 0) rather than
+    // panic inside a request handler should it ever be out of range.
+    chrono::DateTime::from_timestamp(ak_build_info::RELEASE_DATE_FLOOR_EPOCH, 0)
         .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
 }
 
@@ -1185,16 +1198,18 @@ fn render_release_document(input: &ReleaseRenderInput<'_>) -> String {
 async fn generate_release_content(
     state: &SharedState,
     repo_id: uuid::Uuid,
+    source_repo_ids: &[uuid::Uuid],
     distribution: &str,
 ) -> Result<String, Response> {
-    let (components, architectures) = discover_release_layout(&state.db, repo_id).await?;
+    let (components, architectures) = discover_release_layout(&state.db, source_repo_ids).await?;
     let component_str = components.iter().cloned().collect::<Vec<_>>().join(" ");
     let arch_str = architectures.iter().cloned().collect::<Vec<_>>().join(" ");
 
     let mut release_files = Vec::new();
     for component in &components {
         for arch in &architectures {
-            let entries = fetch_package_entries(&state.db, repo_id, component, arch).await?;
+            let entries =
+                fetch_package_entries(&state.db, source_repo_ids, component, arch).await?;
             let packages_text = build_packages_text(&entries);
             let packages_bytes = packages_text.into_bytes();
             let packages_path = format!("{}/binary-{}/Packages", component, arch);
@@ -1230,7 +1245,7 @@ async fn generate_release_content(
     // `release_publish_timestamp`. Both reads propagate their errors so a
     // transient DB fault fails this request instead of silently rendering a
     // document that differs from the sibling `Release`/`Release.gpg` render.
-    let published_at = release_publish_timestamp(&state.db, repo_id).await?;
+    let published_at = release_publish_timestamp(&state.db, repo_id, source_repo_ids).await?;
 
     let (origin, label, version, description) =
         fetch_apt_release_metadata(&state.db, repo_id).await?;
@@ -1250,19 +1265,19 @@ async fn generate_release_content(
 
 async fn discover_release_layout(
     db: &PgPool,
-    repo_id: uuid::Uuid,
+    repo_ids: &[uuid::Uuid],
 ) -> Result<(BTreeSet<String>, BTreeSet<String>), Response> {
     let artifacts: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
         r#"
         SELECT a.path, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
+        WHERE a.repository_id = ANY($1)
           AND a.is_deleted = false
           AND a.path LIKE 'pool/%'
         "#,
     )
-    .bind(repo_id)
+    .bind(repo_ids)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -1850,16 +1865,59 @@ fn packages_index_distribution(cache_path: &str, component: &str) -> Option<Stri
     (!distribution.is_empty()).then(|| distribution.to_string())
 }
 
+/// A cached Packages index to look a pool file up in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexCandidate {
+    /// Where it is cached.
+    cache_path: String,
+    /// The path it is decoded as (its compression suffix).
+    name: String,
+    /// The SHA-256 the suite's `Release` names it by (#5695). When set, the
+    /// cached bytes are read only if they hash to it.
+    sha256: Option<String>,
+    /// The release that same `Release` names (#5695): read from the text the
+    /// digest was checked against, never re-read after the check.
+    release: Option<crate::services::scanner_service::OsRelease>,
+}
+
+/// What a cached Packages index records for a pool file.
+struct PoolIndexEntry {
+    /// The file's SHA-256.
+    sha256: String,
+    /// The index's distribution.
+    distribution: String,
+    /// The release of the `Release` the index was checked against.
+    release: Option<crate::services::scanner_service::OsRelease>,
+}
+
+impl IndexCandidate {
+    /// An index trusted as cached (the client-path Tier B resolver).
+    fn unchecked(cache_path: String) -> Self {
+        Self {
+            name: cache_path.clone(),
+            cache_path,
+            sha256: None,
+            release: None,
+        }
+    }
+}
+
 /// The cached Packages index, at `cache_path` and decoded as `name` says, that
 /// lists `artifact_path`: its SHA-256 for the file and its distribution.
 async fn pool_entry_in_indexes(
     proxy: &ProxyService,
     repo_key: &str,
     (component, artifact_path): (&str, &str),
-    indexes: impl IntoIterator<Item = (String, String)>,
+    indexes: impl IntoIterator<Item = IndexCandidate>,
     ignore_expiry: bool,
-) -> crate::error::Result<Option<(String, String)>> {
-    for (cache_path, name) in indexes {
+) -> crate::error::Result<Option<PoolIndexEntry>> {
+    for IndexCandidate {
+        cache_path,
+        name,
+        sha256,
+        release,
+    } in indexes
+    {
         let cached = if ignore_expiry {
             proxy
                 .get_cached_artifact_by_path_ignoring_expiry(repo_key, &cache_path)
@@ -1872,26 +1930,36 @@ async fn pool_entry_in_indexes(
         let Ok(Some(proxy_helpers::CachedBody { content: bytes, .. })) = cached else {
             continue;
         };
-        // A `by-hash/` entry says what it must hash to.
-        if by_hash_sha256(&cache_path).is_some_and(|want| {
-            crate::services::storage_service::StorageService::calculate_hash(&bytes) != want
-        }) {
+        // A `by-hash/` entry says what it must hash to, and so does an index
+        // the suite's `Release` names (#5695): bytes that are not the ones
+        // named decide nothing, however they got into the cache.
+        let actual = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+        let mismatch = |want: &str| !actual.eq_ignore_ascii_case(want);
+        if by_hash_sha256(&cache_path).is_some_and(mismatch)
+            || sha256.as_deref().is_some_and(mismatch)
+        {
             continue;
         }
         // #2561: permit-scoped decode on this serve path (each cached index
-        // inflates up to the 128 MiB budget), fast-fail 503 on saturation; the
+        // inflates up to the 128 MiB budget); on saturation it waits briefly for
+        // a slot, then sheds 503 (#6230); the
         // permit is released before the next cache read.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction(|| {
+        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
             decompress_packages_index(&name, &bytes)
-        })?
+        })
+        .await?
         else {
             continue;
         };
         let map = crate::formats::debian::parse_packages_index(&text);
-        if let Some(sha) = resolve_pool_deb_checksum(&map, artifact_path) {
+        if let Some(sha256) = resolve_pool_deb_checksum(&map, artifact_path) {
             let distribution =
                 packages_index_distribution(&cache_path, component).unwrap_or_default();
-            return Ok(Some((sha, distribution)));
+            return Ok(Some(PoolIndexEntry {
+                sha256,
+                distribution,
+                release,
+            }));
         }
     }
     Ok(None)
@@ -1914,8 +1982,12 @@ async fn resolve_pool_index_entry(
         .await
         .into_iter()
         .filter(|path| is_matching_packages_index(path, component, &arch))
-        .map(|path| (path.clone(), path));
-    pool_entry_in_indexes(proxy, repo_key, (component, artifact_path), indexes, false).await
+        .map(IndexCandidate::unchecked);
+    Ok(
+        pool_entry_in_indexes(proxy, repo_key, (component, artifact_path), indexes, false)
+            .await?
+            .map(|entry| (entry.sha256, entry.distribution)),
+    )
 }
 
 /// The architecture a pool file's name names.
@@ -2003,14 +2075,17 @@ fn release_packages_indexes(
 /// Fetch the one index a pull needs of those a suite's `Release` names: the
 /// first architecture's, smallest encoding first, by hash when the archive
 /// serves it that way. `None` unless the bytes are the ones the `Release`
-/// names. Cached like a client's fetch, so this happens once per index.
+/// names. Cached like a client's fetch, so this happens once per index, but
+/// only once verified (#5695): bytes the `Release` does not name are never
+/// committed to the proxy cache, and a cached copy that no longer matches is
+/// evicted and fetched again.
 async fn fetch_named_packages_index(
     proxy: &ProxyService,
     repo: &crate::models::repository::Repository,
     suite_dir: &str,
     release_text: &str,
     named: &[NamedPackagesIndex],
-) -> Option<(String, String)> {
+) -> Option<IndexCandidate> {
     let dir = &named.first()?.dir;
     let index = [".xz", ".gz", ""].iter().find_map(|encoding| {
         let path = format!("{dir}/Packages{encoding}");
@@ -2024,12 +2099,35 @@ async fn fetch_named_packages_index(
     } else {
         format!("{suite_dir}/{}", index.path)
     };
-    let (bytes, _) = proxy
-        .fetch_artifact_capped(repo, &cache_path, proxy_helpers::LARGE_METADATA_MAX_BYTES)
+    let want = index.sha256.clone();
+    let check: Box<crate::services::proxy_service::CachedBodyCheck> =
+        Box::new(move |bytes: Bytes, _encoding: Option<String>| {
+            let matches = crate::services::storage_service::StorageService::calculate_hash(&bytes)
+                .eq_ignore_ascii_case(&want);
+            Box::pin(async move { matches })
+        });
+    let body = proxy
+        .fetch_artifact_with_cache_path_capped_checked(
+            repo,
+            &cache_path,
+            &cache_path,
+            proxy_helpers::LARGE_METADATA_MAX_BYTES,
+            &*check,
+        )
         .await
         .ok()?;
-    let actual = crate::services::storage_service::StorageService::calculate_hash(&bytes);
-    (actual == index.sha256).then(|| (cache_path, index.path.clone()))
+    // A fresh body that fails the check is returned uncached: still refuse it.
+    let actual = crate::services::storage_service::StorageService::calculate_hash(&body.content);
+    actual
+        .eq_ignore_ascii_case(&index.sha256)
+        .then(|| IndexCandidate {
+            cache_path,
+            name: index.path.clone(),
+            sha256: Some(index.sha256.clone()),
+            release: crate::api::handlers::proxy_scan_archive::os_release_from_apt_release(
+                release_text,
+            ),
+        })
 }
 
 /// [`is_matching_packages_index`], with an `_all` file in any architecture's.
@@ -2050,13 +2148,15 @@ fn is_gated_packages_index(cache_path: &str, component: &str, arch: &str) -> boo
 /// lists it is still right about it). A client whose lists are current fetches
 /// no index at all, so a suite whose `Release` is cached and whose index is not
 /// has the index the `Release` names fetched, verified against that `Release`.
+/// The file's SHA-256 and the release named by the very `Release` text its
+/// index was checked against (#5695).
 async fn resolve_gated_pool_index_entry(
     db: &PgPool,
     proxy: &ProxyService,
     (repo_id, repo_key, upstream_url): (uuid::Uuid, &str, &str),
     component: &str,
     artifact_path: &str,
-) -> crate::error::Result<Option<(String, String)>> {
+) -> crate::error::Result<Option<(String, Option<crate::services::scanner_service::OsRelease>)>> {
     let Some(arch) = pool_file_arch(artifact_path) else {
         return Ok(None);
     };
@@ -2065,37 +2165,51 @@ async fn resolve_gated_pool_index_entry(
     let cached_paths = cached_dists_paths(db, proxy, repo_id, repo_key).await;
     let cached_set: std::collections::HashSet<&str> =
         cached_paths.iter().map(String::as_str).collect();
-    let mut indexes: Vec<(String, String)> = cached_paths
+    let mut releases = HashMap::new();
+    let mut indexes: Vec<IndexCandidate> = Vec::new();
+    for path in cached_paths
         .iter()
         .filter(|path| is_gated_packages_index(path, component, &arch))
-        .map(|path| (path.clone(), path.clone()))
-        .collect();
+    {
+        if let Some(index) =
+            release_checked_index(proxy, repo_key, component, path, &mut releases).await
+        {
+            indexes.push(index);
+        }
+    }
     let mut without_an_index = Vec::new();
     for dir in cached_suite_dirs(&cached_paths) {
         let Some(text) = cached_apt_release_text(proxy, repo_key, dir).await else {
             continue;
         };
         let named = release_packages_indexes(&text, component, &arch);
-        let by_hash: Vec<(String, String)> = named
+        let suite_release =
+            crate::api::handlers::proxy_scan_archive::os_release_from_apt_release(&text);
+        let by_hash: Vec<IndexCandidate> = named
             .iter()
-            .map(|index| (index.by_hash_path(dir), index.path.clone()))
-            .filter(|(path, _)| cached_set.contains(path.as_str()))
+            .map(|index| IndexCandidate {
+                cache_path: index.by_hash_path(dir),
+                name: index.path.clone(),
+                sha256: Some(index.sha256.clone()),
+                release: suite_release.clone(),
+            })
+            .filter(|index| cached_set.contains(index.cache_path.as_str()))
             .collect();
         let suite_prefix = format!("{dir}/");
         // Worth a fetch only if listing the file would name a release: a
         // derivative's `Release` names none the scanner grades.
-        let names_a_release =
-            crate::api::handlers::proxy_scan_archive::os_release_from_apt_release(&text).is_some();
-        if names_a_release
+        if suite_release.is_some()
             && by_hash.is_empty()
-            && !indexes.iter().any(|(p, _)| p.starts_with(&suite_prefix))
+            && !indexes
+                .iter()
+                .any(|index| index.cache_path.starts_with(&suite_prefix))
         {
             without_an_index.push((dir, text, named));
         }
         indexes.extend(by_hash);
     }
     if let Some(entry) = pool_entry_in_indexes(proxy, repo_key, target, indexes, true).await? {
-        return Ok(Some(entry));
+        return Ok(Some((entry.sha256, entry.release)));
     }
     let repo = proxy_helpers::build_remote_repo_with_format(
         repo_id,
@@ -2108,10 +2222,75 @@ async fn resolve_gated_pool_index_entry(
             continue;
         };
         if let Some(entry) = pool_entry_in_indexes(proxy, repo_key, target, [index], true).await? {
-            return Ok(Some(entry));
+            return Ok(Some((entry.sha256, entry.release)));
         }
     }
     Ok(None)
+}
+
+/// A suite `Release`'s SHA256 table (path -> (digest, size)) and the release
+/// it names, both read from one cached `Release` text.
+type CheckedRelease = (
+    HashMap<String, (String, u64)>,
+    Option<crate::services::scanner_service::OsRelease>,
+);
+
+/// A cached `Packages` index at `cache_path` as the gate may read it (#5695):
+/// held to the digest its own suite's cached `Release` names it by, so bytes
+/// cached before they were checked, or an index a later `Release` no longer
+/// names, never decide a pull, and carrying the release that same `Release`
+/// text names. `None` when that `Release` carries no SHA256 table (every
+/// Debian and Ubuntu `Release` does), a table that does not name the index,
+/// or one that names other bytes than those cached. A suite whose `Release`
+/// is not cached has nothing to check the index against, and the index names
+/// no release for the file.
+async fn release_checked_index(
+    proxy: &ProxyService,
+    repo_key: &str,
+    component: &str,
+    cache_path: &str,
+    releases: &mut HashMap<String, Option<CheckedRelease>>,
+) -> Option<IndexCandidate> {
+    let unchecked = IndexCandidate::unchecked(cache_path.to_string());
+    let Some(distribution) = packages_index_distribution(cache_path, component) else {
+        return Some(unchecked);
+    };
+    let dir = format!("dists/{distribution}");
+    if !releases.contains_key(&dir) {
+        let release = cached_apt_release_text(proxy, repo_key, &dir)
+            .await
+            .map(|text| {
+                (
+                    crate::formats::debian::parse_release_checksums(&text),
+                    crate::api::handlers::proxy_scan_archive::os_release_from_apt_release(&text),
+                )
+            });
+        releases.insert(dir.clone(), release);
+    }
+    let Some((table, release)) = releases.get(&dir).and_then(Option::as_ref) else {
+        return Some(unchecked);
+    };
+    let release_relative = cache_path.strip_prefix(&format!("{dir}/"))?;
+    // An empty table names nothing, so nothing here is vouched for.
+    let (sha256, _) = table.get(release_relative)?;
+    // Checked here as well as when it is read, so a suite whose only cached
+    // index is not the one named counts as having none, and has the named
+    // one fetched (which evicts the stale copy).
+    let cached = proxy
+        .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
+        .await
+        .ok()
+        .flatten()?;
+    if !crate::services::storage_service::StorageService::calculate_hash(&cached.content)
+        .eq_ignore_ascii_case(sha256)
+    {
+        return None;
+    }
+    Some(IndexCandidate {
+        sha256: Some(sha256.clone()),
+        release: release.clone(),
+        ..unchecked
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2599,12 +2778,41 @@ fn proxy_err_status_and_message(e: &crate::error::AppError) -> (StatusCode, Stri
 /// and Release.gpg handlers). Returns the text and the repo for signing.
 async fn local_release_content(
     state: &SharedState,
+    auth: Option<&AuthExtension>,
     repo_key: &str,
     distribution: &str,
 ) -> Result<(String, RepoInfo), Response> {
     let repo = resolve_debian_repo(&state.db, repo_key).await?;
-    let release = generate_release_content(state, repo.id, distribution).await?;
+    let sources = index_source_repos(state, auth, &repo).await?;
+    let release = generate_release_content(state, repo.id, &sources, distribution).await?;
     Ok((release, repo))
+}
+
+/// The repositories a locally generated index is built from. A Virtual holds
+/// no artifacts of its own, so its index is the union of the Local and Staging
+/// members the caller may read, in priority order (#6548). A Virtual with none
+/// answers 404 rather than signing an empty index
+async fn index_source_repos(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+) -> Result<Vec<uuid::Uuid>, Response> {
+    if repo.repo_type != RepositoryType::Virtual {
+        return Ok(vec![repo.id]);
+    }
+    let members = proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id).await?;
+    if members.is_empty() {
+        return Err(proxy_helpers::no_accessible_members_response());
+    }
+    let hosted: Vec<uuid::Uuid> = members
+        .into_iter()
+        .filter(|m| m.repo_type != RepositoryType::Remote)
+        .map(|m| m.id)
+        .collect();
+    if hosted.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "Not found").into_response());
+    }
+    Ok(hosted)
 }
 
 async fn release_file(
@@ -2632,7 +2840,8 @@ async fn release_file(
         return Err(suggest_flat_layout_on_failure(&state, &repo, &repo_key, resp).await);
     }
 
-    let (release, _) = local_release_content(&state, &repo_key, &distribution).await?;
+    let (release, _) =
+        local_release_content(&state, auth.as_ref(), &repo_key, &distribution).await?;
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2668,7 +2877,8 @@ async fn in_release_file(
         return Err(suggest_flat_layout_on_failure(&state, &repo, &repo_key, resp).await);
     }
 
-    let (release, repo) = local_release_content(&state, &repo_key, &distribution).await?;
+    let (release, repo) =
+        local_release_content(&state, auth.as_ref(), &repo_key, &distribution).await?;
 
     let signing_svc = SigningService::new(state.db.clone(), &state.config.jwt_secret)
         .with_signature_expiry(state.config.signature_expiry_seconds);
@@ -2734,7 +2944,8 @@ async fn release_gpg(
         .dists("Release.gpg", "application/pgp-signature", &repo)
         .await?;
 
-    let (release, repo) = local_release_content(&state, &repo_key, &distribution).await?;
+    let (release, repo) =
+        local_release_content(&state, auth.as_ref(), &repo_key, &distribution).await?;
 
     let signing_svc = SigningService::new(state.db.clone(), &state.config.jwt_secret)
         .with_signature_expiry(state.config.signature_expiry_seconds);
@@ -2857,7 +3068,8 @@ async fn packages_index(
 
     let arch = strip_binary_arch_prefix(&binary_arch);
 
-    let entries = fetch_package_entries(&state.db, repo.id, &component, arch).await?;
+    let sources = index_source_repos(&state, auth.as_ref(), &repo).await?;
+    let entries = fetch_package_entries(&state.db, &sources, &component, arch).await?;
     let text = build_packages_text(&entries);
 
     Ok(Response::builder()
@@ -2886,7 +3098,8 @@ async fn packages_index_gz(
 
     let arch = strip_binary_arch_prefix(&binary_arch);
 
-    let entries = fetch_package_entries(&state.db, repo.id, &component, arch).await?;
+    let sources = index_source_repos(&state, auth.as_ref(), &repo).await?;
+    let entries = fetch_package_entries(&state.db, &sources, &component, arch).await?;
     let text = build_packages_text(&entries);
 
     let compressed = gzip_compress(text.as_bytes()).map_err(|e| {
@@ -2923,7 +3136,8 @@ async fn packages_index_xz(
 
     let arch = strip_binary_arch_prefix(&binary_arch);
 
-    let entries = fetch_package_entries(&state.db, repo.id, &component, arch).await?;
+    let sources = index_source_repos(&state, auth.as_ref(), &repo).await?;
+    let entries = fetch_package_entries(&state.db, &sources, &component, arch).await?;
 
     let compressed = build_packages_xz(&entries).map_err(|e| {
         (
@@ -3568,9 +3782,10 @@ async fn resolve_flat_expected_checksum(
             continue;
         };
         // #2561: permit-scoped decode, same as the pool resolver.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction(|| {
+        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
             decompress_packages_index(&cache_path, &bytes)
-        })?
+        })
+        .await?
         else {
             continue;
         };
@@ -3794,8 +4009,11 @@ async fn flat_virtual(
             return served;
         }
         let members = allowed.into_iter().map(|(m, _, _)| m).collect();
+        // #5810: no member scans; the virtual's member-fallback policy.
+        let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
         let result = proxy_helpers::resolve_virtual_download_from_members(
             members,
+            fallback,
             Some(proxy),
             &path,
             Some(ctx),
@@ -3902,7 +4120,13 @@ async fn pool_download(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row nothing vouches for is no row (the proxy path
+    // below resolves it); a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Package not found").into_response());
 
     let artifact = match artifact {
@@ -4029,8 +4253,10 @@ async fn pool_download(
                 let db = state.db.clone();
                 let upstream_path = format!("pool/{}/{}", component, path);
                 let artifact_path_clone = artifact_path.clone();
+                let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
                 let result = proxy_helpers::resolve_virtual_download_from_members(
                     allowed_members,
+                    fallback,
                     state.proxy_service.as_deref(),
                     &upstream_path,
                     Some(&ctx),
@@ -4068,33 +4294,87 @@ async fn pool_download(
         .await
         .map_err(|e| e.into_response())?;
 
-    let stream = storage
-        .get_stream(&artifact.storage_key)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate::api::handlers::storage_err_message(&e),
+    let filename = path.rsplit('/').next().unwrap_or(&path);
+    let route = DebPackageRoute::Pool {
+        component: &component,
+        path: &path,
+    };
+    // #5076: a row a scanning Remote holds goes through the scan gate,
+    // graded as the proxied file would be. Pool metadata (`.dsc`, ...) is
+    // not gated there either.
+    let proxy_helpers::StoredRowBody { body: stream, scan } =
+        if deb_serve_key(&route.upstream_path()).scannable {
+            let release = stored_deb_release(&state, &repo, route).await?;
+            proxy_helpers::open_stored_row(
+                &state,
+                storage.as_ref(),
+                &proxy_helpers::StoredRow {
+                    repo: &repo,
+                    filename,
+                    storage_key: &artifact.storage_key,
+                    size_bytes: artifact.size_bytes,
+                },
+                DebPackage {
+                    release,
+                    expected_sha256: None,
+                },
             )
-                .into_response()
-        })?;
+            .await?
+        } else {
+            proxy_helpers::StoredRowBody {
+                body: storage
+                    .get_stream(&artifact.storage_key)
+                    .await
+                    .map_err(|e| crate::api::handlers::storage_err_plain(&e))?,
+                scan: None,
+            }
+        };
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
-    let filename = path.rsplit('/').next().unwrap_or(&path);
+    Ok(proxy_helpers::StoredRowBody::stamp(
+        scan,
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, DEBIAN_BINARY_CONTENT_TYPE)
+            .header(
+                "Content-Disposition",
+                format!("attachment; filename=\"{}\"", filename),
+            )
+            .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
+            .header("X-Checksum-SHA256", &artifact.checksum_sha256)
+            .body(Body::from_stream(stream))
+            .unwrap(),
+    ))
+}
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, DEBIAN_BINARY_CONTENT_TYPE)
-        .header(
-            "Content-Disposition",
-            format!("attachment; filename=\"{}\"", filename),
-        )
-        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
-        .header("X-Checksum-SHA256", &artifact.checksum_sha256)
-        .body(Body::from_stream(stream))
-        .unwrap())
+/// The release a stored package row of `repo` is graded under (#5076): the
+/// one the proxied file would be graded under ([`deb_member_digest_and_release`])
+/// when the repository is a Remote that scans on proxy and can reach its
+/// upstream, else `None` (the version's own marker, else inconclusive, as for
+/// a proxied file whose suite names no release). Only looked up for a
+/// repository that gates its rows, so a hosted pull does no extra work.
+async fn stored_deb_release(
+    state: &SharedState,
+    repo: &RepoInfo,
+    route: DebPackageRoute<'_>,
+) -> Result<Option<crate::services::scanner_service::OsRelease>, Response> {
+    if proxy_helpers::stored_row_scan_policy(state, repo)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let (Some(upstream_url), Some(proxy)) =
+        (repo.upstream_url.as_deref(), state.proxy_service.as_deref())
+    else {
+        return Ok(None);
+    };
+    let (_, release) =
+        deb_member_digest_and_release(state, proxy, (repo.id, &repo.key, upstream_url), route)
+            .await?;
+    Ok(release)
 }
 
 // ---------------------------------------------------------------------------
@@ -4324,11 +4604,7 @@ async fn deb_member_digest_and_release(
             .await
             .map_err(IntoResponse::into_response)?
             {
-                Some((sha, distribution)) => {
-                    let release =
-                        cached_apt_release(proxy, repo_key, &format!("dists/{distribution}")).await;
-                    (Some(sha), release)
-                }
+                Some((sha, release)) => (Some(sha), release),
                 None => (None, None),
             }
         }
@@ -4658,8 +4934,12 @@ async fn persist_debian_upload(
     // `Bytes` is refcounted: this keeps the upload body readable for the
     // maintainer-script pass below without copying it.
     let analysis_body = body.clone();
+    // #6317: the control document `Packages` renders from commits in the same
+    // transaction as the artifact row. Written as a separate step after the
+    // commit, a pool timeout there answered 503 for a stored package (whose
+    // retry then got 409) and left it out of the index.
     let artifact = artifact_service
-        .upload_with_sync_options(
+        .upload_with_commit_metadata(
             repo.id,
             &upload.artifact_path,
             &upload.control.package,
@@ -4667,16 +4947,21 @@ async fn persist_debian_upload(
             DEBIAN_BINARY_CONTENT_TYPE,
             body,
             user_id,
-            // #4889: queue after the control document is written below, not
-            // before it.
+            // #4889: queue below, once the upload has committed.
             false,
+            // #6346: `record_debian_package_extras` registers the catalog row
+            // once, with the control file's description.
+            crate::services::artifact_service::CatalogRegistration::Caller,
+            Some(crate::services::artifact_service::CommitMetadata {
+                format: "debian",
+                metadata: upload.metadata.clone(),
+            }),
         )
         .await
         .map_err(|e| e.into_response())?;
 
-    record_debian_package(
-        state,
-        &artifact_service,
+    record_debian_package_extras(
+        &state.db,
         repo.id,
         artifact.id,
         artifact.size_bytes,
@@ -4684,8 +4969,7 @@ async fn persist_debian_upload(
         upload,
         &analysis_body,
     )
-    .await
-    .map_err(|e| e.into_response())?;
+    .await;
 
     if enqueue_sync_tasks {
         super::queue_push_sync_tasks_now(
@@ -4701,54 +4985,13 @@ async fn persist_debian_upload(
     Ok(artifact)
 }
 
-/// Everything a Debian upload records once its `artifacts` row exists: the
-/// `artifact_metadata` control document (which `Packages` renders from), the
-/// maintainer-script analysis (#4033), the package catalog row, and the
-/// repository's `updated_at` bump. Shared by the native upload routes and the
-/// generic chunked completion (#1846, via [`StagedDebianPackage::parts`]), so
-/// a `.deb` gets the same records whichever way it arrived. `deb_head` must reach the end of the
-/// `control.tar` member. Only the metadata write is fatal; the rest is
-/// best-effort, as on the native path (see [`record_debian_package_extras`],
-/// which the migration importer calls after writing the control document in
-/// its own transaction, #4657).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_debian_package(
-    state: &SharedState,
-    artifact_service: &ArtifactService,
-    repo_id: uuid::Uuid,
-    artifact_id: uuid::Uuid,
-    size_bytes: i64,
-    checksum_sha256: &str,
-    upload: &DebianPackageUpload,
-    deb_head: &[u8],
-) -> crate::error::Result<()> {
-    artifact_service
-        .set_metadata(
-            artifact_id,
-            "debian",
-            upload.metadata.clone(),
-            serde_json::json!({}),
-        )
-        .await?;
-
-    record_debian_package_extras(
-        &state.db,
-        repo_id,
-        artifact_id,
-        size_bytes,
-        checksum_sha256,
-        upload,
-        deb_head,
-    )
-    .await;
-    Ok(())
-}
-
-/// The best-effort part of [`record_debian_package`]: maintainer-script
-/// analysis, the package catalog row and the repository `updated_at` bump.
-/// The migration importer (#4657) writes the control document inside its own
-/// transaction and calls this once it commits, so a migrated `.deb` ends up
-/// with exactly the records a native upload has.
+/// What a Debian upload records once its `artifacts` row and the `debian`
+/// control document (which `Packages` renders from) exist: maintainer-script
+/// analysis (#4033), the package catalog row and the repository `updated_at`
+/// bump, all best-effort. The native upload commits the control document with
+/// the row (#6317), as the generic chunked completion (#1846) and the
+/// migration importer (#4657) do, and calls this once it commits, so a `.deb`
+/// gets the same records whichever way it arrived.
 pub(crate) async fn record_debian_package_extras(
     db: &PgPool,
     repo_id: uuid::Uuid,
@@ -4760,7 +5003,8 @@ pub(crate) async fn record_debian_package_extras(
 ) {
     // `preinst`/`postinst`/`prerm`/`postrm` run as root on `apt install`
     // (#4033). Best-effort: the artifact row is already committed.
-    let (scripts, unanalyzed, completeness) = extract_deb_maintainer_scripts(deb_head);
+    let (scripts, unanalyzed, completeness) =
+        extract_deb_maintainer_scripts_waiting(deb_head).await;
     debug_assert!(
         scripts
             .iter()
@@ -4815,8 +5059,8 @@ const STAGED_DEB_MAX_MEMBERS: usize = 16;
 
 /// A `.deb` that arrived through the generic chunked upload flow
 /// (`/api/v1/uploads`), parsed and validated exactly as the native upload
-/// routes do, ready for [`record_debian_package`] once its `artifacts` row
-/// exists.
+/// routes do, ready for [`record_debian_package_extras`] once its `artifacts`
+/// row exists.
 pub(crate) struct StagedDebianPackage {
     upload: DebianPackageUpload,
     /// The package's head through the end of its `control.tar` member: all the
@@ -4825,7 +5069,7 @@ pub(crate) struct StagedDebianPackage {
 }
 
 impl StagedDebianPackage {
-    /// The parsed upload and the package head, as [`record_debian_package`]
+    /// The parsed upload and the package head, as [`record_debian_package_extras`]
     /// takes them once the artifact row exists.
     pub(crate) fn parts(&self) -> (&DebianPackageUpload, &[u8]) {
         (&self.upload, &self.deb_head)
@@ -4916,10 +5160,17 @@ async fn read_deb_head_from_storage(
 ) -> Result<Vec<u8>, String> {
     let invalid = |msg: &str| format!("Invalid Debian package metadata: {msg}");
     let read = |offset: u64, length: usize| storage.get_range(storage_key, offset, length);
+    // The reason lands in the admin backfill response and its audit row, so it
+    // names the failure's class in fixed words and logs the raw error, which
+    // quotes the object store and carries the storage-class marker (#5685).
+    let unreadable = |e: crate::error::AppError| {
+        format!(
+            "could not read stored .deb: {}",
+            crate::api::handlers::storage_err_message(&e)
+        )
+    };
 
-    let magic = read(0, 8)
-        .await
-        .map_err(|e| format!("could not read stored .deb: {e}"))?;
+    let magic = read(0, 8).await.map_err(unreadable)?;
     if magic.as_ref() != b"!<arch>\n" {
         return Err(invalid("not an ar archive"));
     }
@@ -4929,7 +5180,7 @@ async fn read_deb_head_from_storage(
         let header = match read(offset, 60).await {
             Ok(header) if header.len() == 60 => header,
             Ok(_) => break,
-            Err(e) => return Err(format!("could not read stored .deb: {e}")),
+            Err(e) => return Err(unreadable(e)),
         };
         let name = std::str::from_utf8(&header[..16])
             .unwrap_or("")
@@ -4949,9 +5200,7 @@ async fn read_deb_head_from_storage(
                 .ok_or_else(|| invalid("ar member offset overflow"))?;
             let body_len =
                 usize::try_from(size).map_err(|_| invalid("control.tar member is too large"))?;
-            let body = read(body_offset, body_len)
-                .await
-                .map_err(|e| format!("could not read stored .deb: {e}"))?;
+            let body = read(body_offset, body_len).await.map_err(unreadable)?;
             if body.len() != body_len {
                 return Err(invalid("truncated ar member"));
             }
@@ -5322,22 +5571,40 @@ fn collect_deb_maintainer_scripts<R: Read>(decoded: R) -> ExtractedScripts {
 ///
 /// Never fails: a package that cannot be opened yields no scripts and a
 /// `NotRead` completeness naming the reason, so the analysis row says "could
-/// not look" rather than "nothing found". The decode runs under the shared
-/// ingest-extraction permit; a saturated server is likewise `NotRead`, not a
-/// clean result.
+/// not look" rather than "nothing found". The caller holds the shared
+/// ingest-extraction permit across this decode (see
+/// [`extract_deb_maintainer_scripts_waiting`]).
 fn extract_deb_maintainer_scripts(body: &[u8]) -> ExtractedScripts {
     let not_read = |reason: String| (Vec::new(), Vec::new(), Completeness::NotRead { reason });
     let (member_name, data) = match DebianHandler::control_tar_member(body) {
         Ok(found) => found,
         Err(e) => return not_read(format!("control.tar could not be located: {e}")),
     };
-    match crate::util::bounded_archive::with_ingest_extraction(|| {
-        control_tar_decoder(member_name, data).map(collect_deb_maintainer_scripts)
-    }) {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => not_read(format!("{member_name} could not be decoded: {e}")),
-        Err(e) => not_read(format!("extraction slot unavailable: {e}")),
+    match control_tar_decoder(member_name, data).map(collect_deb_maintainer_scripts) {
+        Ok(result) => result,
+        Err(e) => not_read(format!("{member_name} could not be decoded: {e}")),
     }
+}
+
+/// [`extract_deb_maintainer_scripts`] under the shared ingest-extraction
+/// permit. On saturation it waits briefly for a slot (#6230): a fast-fail
+/// acquire always lost to queued uploads, so a burst recorded every package
+/// as unread. A server still saturated after the wait is `NotRead`, not a
+/// clean result.
+async fn extract_deb_maintainer_scripts_waiting(body: &[u8]) -> ExtractedScripts {
+    crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
+        extract_deb_maintainer_scripts(body)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            Vec::new(),
+            Vec::new(),
+            Completeness::NotRead {
+                reason: format!("extraction slot unavailable: {e}"),
+            },
+        )
+    })
 }
 
 #[cfg(ak_test_shard = "handlers-1")]
@@ -6961,6 +7228,66 @@ mod tests {
         let (state, _dir) = cache_test_state(604_800);
         assert!(signed_release_cache_get(&state, "absent").await.is_none());
     }
+
+    /// #5685: `pool_download`'s `get_stream` answered a hard-coded 500 on any
+    /// storage failure. A store that is down now answers `503` with
+    /// `Retry-After`, one that is full `507` without it, and neither body
+    /// carries the backend's text.
+    #[tokio::test]
+    async fn pool_download_maps_storage_outage_and_full_without_echoing_the_error_5685() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        let path = "pool/main/o/outage5685/outage5685_1.0_amd64.deb";
+        let repo = fx.repo_info("local", None);
+        tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &repo,
+            path,
+            path,
+            "outage5685",
+            "1.0",
+            DEBIAN_BINARY_CONTENT_TYPE,
+            Bytes::from_static(b"!<arch>\n5685"),
+            fx.user_id,
+        )
+        .await;
+
+        for (message, want, want_body) in [
+            (
+                tdh::minio_unreachable_error(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::error::STORAGE_UNAVAILABLE_MESSAGE,
+            ),
+            (
+                tdh::minio_quota_exceeded_error(),
+                StatusCode::INSUFFICIENT_STORAGE,
+                crate::error::STORAGE_FULL_MESSAGE,
+            ),
+        ] {
+            let state =
+                tdh::route_repo_to_failing_storage(&fx.pool, &fx.state, fx.repo_id, &message).await;
+            let app = tdh::router_with_auth(
+                super::router(),
+                state,
+                tdh::make_auth(fx.user_id, &fx.username),
+            );
+            let (status, body, headers) =
+                tdh::send_with_headers(app, tdh::get(format!("/{}/{path}", fx.repo_key))).await;
+            assert_eq!(status, want, "GET: {}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                headers.contains_key(axum::http::header::RETRY_AFTER),
+                want == StatusCode::SERVICE_UNAVAILABLE,
+                "Retry-After only on the 503"
+            );
+            assert_eq!(&body[..], want_body.as_bytes());
+            tdh::assert_no_storage_backend_text("debian pool download", &body);
+        }
+        fx.teardown().await;
+    }
 }
 
 #[cfg(test)]
@@ -7742,6 +8069,161 @@ mod virtual_dists_cap_tests {
 
     async fn cleanup(pool: &sqlx::PgPool, virtual_id: Uuid, member_id: Uuid) {
         cleanup_members(pool, virtual_id, &[member_id]).await;
+    }
+
+    async fn insert_local_debian_member(pool: &sqlx::PgPool, storage_path: &str) -> Uuid {
+        let member_id = Uuid::new_v4();
+        let member_key = format!("dbg-loc-{}", member_id.simple());
+        sqlx::query(
+            "INSERT INTO repositories (id, key, name, storage_path, repo_type, format) \
+             VALUES ($1, $2, $3, $4, 'local'::repository_type, 'debian'::repository_format)",
+        )
+        .bind(member_id)
+        .bind(&member_key)
+        .bind(&member_key)
+        .bind(storage_path)
+        .execute(pool)
+        .await
+        .expect("insert local member");
+        member_id
+    }
+
+    async fn insert_deb(pool: &sqlx::PgPool, repo_id: Uuid, path: &str, sha: char) {
+        let filename = path.rsplit('/').next().unwrap();
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key) \
+             VALUES ($1, $2, $3, '1.0', 10, repeat($4, 64), $5, $2)",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .bind(filename.split('_').next().unwrap())
+        .bind(sha.to_string())
+        .bind(DEBIAN_BINARY_CONTENT_TYPE)
+        .execute(pool)
+        .await
+        .expect("insert deb");
+    }
+
+    async fn anon_get(state: &SharedState, key: &str, path: &str) -> (StatusCode, String) {
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state.clone()),
+            tdh::get(format!("/{key}/dists/{DIST}/{path}")),
+        )
+        .await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// #6548: a Virtual whose members are all Local served an empty Packages
+    /// index (and a Release vouching for it), built from the Virtual's own
+    /// artifact rows. It now lists every readable Local member's packages, the
+    /// first member's copy of a shared pool path, and drops a member the caller
+    /// cannot read
+    #[tokio::test]
+    async fn local_only_virtual_serves_its_members_packages_6548() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("dbg-6548-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let state = tdh::build_state(pool.clone(), root);
+
+        let a = insert_local_debian_member(&pool, root).await;
+        let b = insert_local_debian_member(&pool, root).await;
+        let hidden = insert_local_debian_member(&pool, root).await;
+        insert_deb(
+            &pool,
+            a,
+            "pool/main/a/alpha6548/alpha6548_1.0_amd64.deb",
+            'a',
+        )
+        .await;
+        insert_deb(
+            &pool,
+            a,
+            "pool/main/s/shared6548/shared6548_1.0_amd64.deb",
+            'a',
+        )
+        .await;
+        insert_deb(&pool, b, "pool/main/b/beta6548/beta6548_1.0_amd64.deb", 'b').await;
+        insert_deb(
+            &pool,
+            b,
+            "pool/main/s/shared6548/shared6548_1.0_amd64.deb",
+            'b',
+        )
+        .await;
+        insert_deb(
+            &pool,
+            hidden,
+            "pool/main/h/hidden6548/hidden6548_1.0_amd64.deb",
+            'c',
+        )
+        .await;
+        let (virtual_id, virtual_key) =
+            insert_virtual_debian(&pool, root, &[(a, 1), (b, 2), (hidden, 3)]).await;
+        sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
+            .bind(hidden)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // B's copy of the shared path records no version: still one stanza
+        sqlx::query("UPDATE artifacts SET version = NULL WHERE repository_id = $1 AND path LIKE '%shared6548%'")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let packages_path = "main/binary-amd64/Packages";
+        let (status, packages) = anon_get(&state, &virtual_key, packages_path).await;
+        let (_, release) = anon_get(&state, &virtual_key, "Release").await;
+
+        let (empty_id, empty_key) = insert_virtual_debian(&pool, root, &[]).await;
+        let (empty_status, empty_body) = anon_get(&state, &empty_key, packages_path).await;
+
+        cleanup_members(&pool, virtual_id, &[a, b, hidden]).await;
+        cleanup_members(&pool, empty_id, &[]).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(packages.contains("Package: alpha6548"), "{packages}");
+        assert!(packages.contains("Package: beta6548"), "{packages}");
+        assert!(
+            !packages.contains("hidden6548"),
+            "unreadable member leaked: {packages}"
+        );
+        assert_eq!(
+            packages.matches("Package: shared6548").count(),
+            1,
+            "{packages}"
+        );
+        assert!(
+            packages.contains(&format!("SHA256: {}", "a".repeat(64))),
+            "{packages}"
+        );
+        assert_eq!(
+            packages.matches(&"b".repeat(64)).count(),
+            1,
+            "only beta is B's: {packages}"
+        );
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(packages.as_bytes()));
+        assert!(
+            release.contains(&format!(
+                "{digest} {} main/binary-amd64/Packages",
+                packages.len()
+            )),
+            "Release must vouch for the served index: {release}"
+        );
+        assert_eq!(
+            empty_status,
+            StatusCode::NOT_FOUND,
+            "no member must not sign an empty index"
+        );
+        assert!(
+            empty_body.contains(proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG),
+            "{empty_body}"
+        );
     }
 
     async fn cleanup_members(pool: &sqlx::PgPool, virtual_id: Uuid, members: &[Uuid]) {
@@ -8825,13 +9307,13 @@ mod apt_release_metadata_db_tests {
         let (repo_id, dir) = insert_hosted_debian(&pool).await;
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
 
-        let served = generate_release_content(&state, repo_id, "stable")
+        let served = generate_release_content(&state, repo_id, &[repo_id], "stable")
             .await
             .map_err(|_| "generate_release_content failed")
             .expect("render Release");
         // Cross a real second boundary between the served and signed renders.
         tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-        let signed = generate_release_content(&state, repo_id, "stable")
+        let signed = generate_release_content(&state, repo_id, &[repo_id], "stable")
             .await
             .map_err(|_| "generate_release_content failed")
             .expect("render Release");
@@ -8864,7 +9346,7 @@ mod apt_release_metadata_db_tests {
                 .await
                 .expect("read repo created_at");
 
-        let stamp = release_publish_timestamp(&pool, repo_id)
+        let stamp = release_publish_timestamp(&pool, repo_id, &[repo_id])
             .await
             .map_err(|_| "release_publish_timestamp failed")
             .expect("publish timestamp");
@@ -8896,7 +9378,7 @@ mod apt_release_metadata_db_tests {
             .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/none")
             .expect("lazy pool");
 
-        let result = release_publish_timestamp(&dead, Uuid::new_v4()).await;
+        let result = release_publish_timestamp(&dead, Uuid::new_v4(), &[]).await;
 
         assert!(
             result.is_err(),
@@ -8943,7 +9425,7 @@ mod apt_release_metadata_db_tests {
             "build-time floor must postdate the backdated fixture"
         );
 
-        let stamp = release_publish_timestamp(&pool, repo_id)
+        let stamp = release_publish_timestamp(&pool, repo_id, &[repo_id])
             .await
             .map_err(|_| "release_publish_timestamp failed")
             .expect("publish timestamp");
@@ -8959,12 +9441,12 @@ mod apt_release_metadata_db_tests {
         // compile-time constant, not a clock read, so two renders across a
         // second boundary are still byte-identical and stamp the floor.
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
-        let served = generate_release_content(&state, repo_id, "stable")
+        let served = generate_release_content(&state, repo_id, &[repo_id], "stable")
             .await
             .map_err(|_| "generate_release_content failed")
             .expect("render Release");
         tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-        let signed = generate_release_content(&state, repo_id, "stable")
+        let signed = generate_release_content(&state, repo_id, &[repo_id], "stable")
             .await
             .map_err(|_| "generate_release_content failed")
             .expect("render Release");
@@ -9427,6 +9909,25 @@ mod maintainer_script_tests {
             findings.iter().any(|f| f.severity >= ScriptSeverity::High),
             "curl | sh in a root-run postinst must be a high-severity finding: {findings:?}"
         );
+    }
+
+    /// #6230: with the repository's ingest bucket full, the maintainer-script
+    /// analysis waits for a permit and reads the package once one frees. The
+    /// fast-fail acquire it replaced always lost to queued uploads, so a burst
+    /// recorded every package as `NotRead`.
+    #[tokio::test]
+    async fn maintainer_script_analysis_waits_for_ingest_permit_6230() {
+        let tar = tar_with(&[("control", CONTROL), ("postinst", HOSTILE)]);
+        let body = deb("control.tar.gz", &gz(&tar));
+        let ((scripts, _unanalyzed, completeness), queued) =
+            crate::util::bounded_archive::test_support::run_queued_behind_full_tenant(
+                crate::util::bounded_archive::TenantKey::Repo(uuid::Uuid::new_v4()),
+                async move { extract_deb_maintainer_scripts_waiting(&body).await },
+            )
+            .await;
+        assert!(queued, "the analysis must wait for a permit");
+        assert_eq!(completeness, Completeness::Complete);
+        assert_eq!(scripts.len(), 1);
     }
 
     #[test]
@@ -10031,6 +10532,22 @@ mod scan_on_proxy_4111 {
 
     archive_scan_suite!(case);
 
+    /// #5076: a row the scanning Remote holds itself is served through the
+    /// gate, as the proxied file is. Fails on `main`: the row streamed
+    /// ungated (200, no `X-AK-Scan`) under every policy.
+    #[tokio::test]
+    async fn a_stored_row_of_a_scanning_remote_is_gated_5076() {
+        crate::api::handlers::proxy_scan_archive::test_support::stored_row_is_gated(
+            case,
+            crate::api::handlers::proxy_scan_archive::test_support::StoredRowSeed {
+                path: format!("{POOL}/{FILE}"),
+                name: "libdtf".to_string(),
+                version: "1.0-1+deb12u1".to_string(),
+            },
+        )
+        .await;
+    }
+
     /// A vendor layout keeping the binaries under `dists/` (#3596).
     fn dists_case(_mock: &str) -> ArchiveCase {
         let path = format!("dists/bookworm/main/binary-amd64/{FILE}");
@@ -10182,10 +10699,11 @@ mod scan_on_proxy_4111 {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/dists/bookworm/Release"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
-                "Origin: Debian\nLabel: Debian\nSuite: stable\nVersion: 12.7\n\
-                 Codename: bookworm\nComponents: main\nArchitectures: amd64\n",
-            ))
+            // #5695: the Release names the index by its SHA-256.
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(plain_release(packages_listing(&rig).as_bytes())),
+            )
             .mount(&rig.server)
             .await;
         let _ = tdh::send_with_headers(
@@ -10211,8 +10729,7 @@ mod scan_on_proxy_4111 {
     }
 
     /// The release a pool package is graded against comes from the `Release`
-    /// of the suite whose cached index lists it: with none cached, or none
-    /// listing it, from nothing.
+    /// of the suite whose cached index lists it: with none cached, from nothing.
     #[tokio::test]
     async fn the_release_comes_from_the_remotes_cached_release() {
         let Some(rig) = Rig::new(case, Some("fail_closed")).await else {
@@ -10235,10 +10752,11 @@ mod scan_on_proxy_4111 {
 
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/dists/bookworm/Release"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
-                "Origin: Debian\nLabel: Debian\nSuite: stable\nVersion: 12.7\n\
-                 Codename: bookworm\nComponents: main\nArchitectures: amd64\n",
-            ))
+            // #5695: the Release names the index by its SHA-256.
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(plain_release(packages_listing(&rig).as_bytes())),
+            )
             .mount(&rig.server)
             .await;
         let _ = tdh::send_with_headers(
@@ -10246,15 +10764,9 @@ mod scan_on_proxy_4111 {
             tdh::get(format!("/{}/dists/bookworm/Release", rig.fx.repo_key)),
         )
         .await;
-        let (_, release) = deb_member_digest_and_release(
-            &rig.state,
-            &proxy,
-            (rig.fx.repo_id, &rig.fx.repo_key, &rig.server.uri()),
-            route,
-        )
-        .await
-        .expect("lookup");
-        assert_eq!(release, None, "nothing says the file is this suite's");
+        // A `Release` alone now has the index it names fetched (#5170, see
+        // `an_index_no_client_fetched_is_read_from_what_the_release_names_5170`);
+        // here a client fetches it.
         let listing = packages_listing(&rig);
         pull_through(
             &rig,
@@ -11028,6 +11540,261 @@ mod scan_on_proxy_4111 {
         );
         rig.teardown().await;
     }
+    // #5695: a suite without `Acquire-By-Hash` keeps its index under its own
+    // name, which carries no digest of its own: only the suite's `Release`
+    // says what it must hash to, and the gate holds it to that before the
+    // bytes are cached or decide a pull.
+
+    const PLAIN_INDEX: &str = "dists/bookworm/main/binary-amd64/Packages";
+
+    /// A `Release` for `dists/bookworm` (no `Acquire-By-Hash`) naming `index`
+    /// as `main/binary-amd64/Packages`.
+    fn plain_release(index: &[u8]) -> String {
+        format!(
+            "{}SHA256:\n {} {} main/binary-amd64/Packages\n",
+            BOOKWORM_RELEASE.replace("Acquire-By-Hash: yes\n", ""),
+            crate::services::storage_service::StorageService::calculate_hash(index),
+            index.len()
+        )
+    }
+
+    /// The upstream serves `served` as the suite's index while its `Release`
+    /// (cached, as a client's `apt-get update` leaves it) names `named`. No
+    /// client fetches the index, so the gate fetches the one the `Release`
+    /// names.
+    async fn plain_suite(rig: &Rig, named: &[u8], served: Vec<u8>) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/{PLAIN_INDEX}")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(served))
+            .mount(&rig.server)
+            .await;
+        pull_through(
+            rig,
+            "dists/bookworm/Release",
+            plain_release(named).into_bytes(),
+        )
+        .await;
+    }
+
+    async fn cached_plain_index(rig: &Rig) -> Option<Bytes> {
+        let proxy = rig.state.proxy_service.clone().expect("proxy");
+        proxy
+            .get_cached_artifact_by_path_ignoring_expiry(&rig.fx.repo_key, PLAIN_INDEX)
+            .await
+            .expect("read")
+            .map(|body| body.content)
+    }
+
+    async fn plain_index_fetches(rig: &Rig) -> usize {
+        rig.server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == format!("/{PLAIN_INDEX}"))
+            .count()
+    }
+
+    /// The reproduction: an upstream index that is not the one its `Release`
+    /// names is refused on the first pull AND never cached, so no later pull
+    /// grades on it. Before the fix the first pull was 423 and every later
+    /// one 200, graded on the cached forgery.
+    #[tokio::test]
+    async fn a_tampered_index_is_never_cached_and_every_pull_stays_locked_5695() {
+        let Some(rig) = Rig::new(unmarked_case, Some("fail_closed")).await else {
+            return;
+        };
+        let listing = packages_listing(&rig);
+        let forged = listing.replace("Package: libdtf", "Package: libdtf\nX: y");
+        plain_suite(&rig, listing.as_bytes(), forged.into_bytes()).await;
+        seed_graded_on(&rig, "1.0-1", "debian:12", "clean").await;
+        for pull in ["first", "second", "third"] {
+            let (status, _, _) = rig.pull_remote().await;
+            assert_eq!(status, StatusCode::LOCKED, "{pull} pull");
+            assert_eq!(
+                cached_plain_index(&rig).await,
+                None,
+                "{pull} pull: the rejected index is not cached"
+            );
+        }
+        assert!(plain_index_fetches(&rig).await >= 1, "the gate fetched it");
+        let route = DebPackageRoute::Pool {
+            component: "main",
+            path: "d/dtf/libdtf_1.0-1_amd64.deb",
+        };
+        assert_eq!(member_release(&rig, route).await, (None, None));
+        rig.teardown().await;
+    }
+
+    /// The same under fail-open: every pull is served pending, never from the
+    /// verdict graded on the release the forged index would have named.
+    #[tokio::test]
+    async fn a_tampered_index_never_names_the_release_under_fail_open_5695() {
+        let Some(rig) = Rig::new(unmarked_case, Some("fail_open")).await else {
+            return;
+        };
+        let listing = packages_listing(&rig);
+        let forged = listing.replace("Package: libdtf", "Package: libdtf\nX: y");
+        plain_suite(&rig, listing.as_bytes(), forged.into_bytes()).await;
+        seed_graded_on(&rig, "1.0-1", "debian:12", "clean").await;
+        for pull in ["first", "second", "third"] {
+            let (status, _, headers) = rig.pull_remote().await;
+            assert_eq!(status, StatusCode::OK, "{pull} pull");
+            assert_eq!(
+                ts::scan_header(&headers).as_deref(),
+                Some("pending"),
+                "{pull} pull"
+            );
+            assert_eq!(cached_plain_index(&rig).await, None, "{pull} pull");
+        }
+        rig.teardown().await;
+    }
+
+    /// Bytes a client's fetch left in the cache before Tier A evicted them
+    /// (or before any check existed) decide nothing either: a cached index
+    /// is read only if its suite's `Release` names its digest.
+    #[tokio::test]
+    async fn a_cached_index_its_release_does_not_name_decides_nothing_5695() {
+        let Some(rig) = Rig::new(unmarked_case, Some("fail_closed")).await else {
+            return;
+        };
+        let listing = packages_listing(&rig);
+        let forged = listing.replace("Package: libdtf", "Package: libdtf\nX: y");
+        // The forgery is cached first (no `Release` to check it against yet),
+        // then the suite's `Release` naming the genuine index arrives.
+        pull_through(&rig, PLAIN_INDEX, forged.clone().into_bytes()).await;
+        assert_eq!(
+            cached_plain_index(&rig).await.as_deref(),
+            Some(forged.as_bytes())
+        );
+        pull_through(
+            &rig,
+            "dists/bookworm/Release",
+            plain_release(listing.as_bytes()).into_bytes(),
+        )
+        .await;
+        seed_graded_on(&rig, "1.0-1", "debian:12", "clean").await;
+        let route = DebPackageRoute::Pool {
+            component: "main",
+            path: "d/dtf/libdtf_1.0-1_amd64.deb",
+        };
+        assert_eq!(member_release(&rig, route).await, (None, None));
+        let (status, _, _) = rig.pull_remote().await;
+        assert_eq!(status, StatusCode::LOCKED);
+        rig.teardown().await;
+    }
+
+    /// Control: the index the `Release` names is fetched once, cached, and
+    /// names the suite the package is graded on (fail-open, so the stored
+    /// verdict decides without a live scanner).
+    #[tokio::test]
+    async fn a_matching_index_is_cached_and_decides_the_pull_5695() {
+        let Some(rig) = Rig::new(unmarked_case, Some("fail_open")).await else {
+            return;
+        };
+        let listing = packages_listing(&rig);
+        plain_suite(&rig, listing.as_bytes(), listing.clone().into_bytes()).await;
+        seed_graded_on(&rig, "1.0-1", "debian:12", "clean").await;
+        for pull in ["first", "second"] {
+            let (status, _, headers) = rig.pull_remote().await;
+            assert_eq!(status, StatusCode::OK, "{pull} pull");
+            assert_eq!(
+                ts::scan_header(&headers).as_deref(),
+                Some("clean"),
+                "{pull}"
+            );
+        }
+        assert_eq!(
+            cached_plain_index(&rig).await.as_deref(),
+            Some(listing.as_bytes())
+        );
+        assert_eq!(
+            plain_index_fetches(&rig).await,
+            1,
+            "fetched once, then cached"
+        );
+        rig.teardown().await;
+    }
+
+    /// A cached index is held to the `Release` cached now, not the one it was
+    /// verified against: once the suite's `InRelease` names another index the
+    /// old one decides nothing, and the stale copy is evicted when the gate
+    /// fetches the index named now.
+    #[tokio::test]
+    async fn a_cached_index_is_re_verified_when_the_release_changes_5695() {
+        let Some(rig) = Rig::new(unmarked_case, Some("fail_open")).await else {
+            return;
+        };
+        let listing = packages_listing(&rig);
+        plain_suite(&rig, listing.as_bytes(), listing.clone().into_bytes()).await;
+        seed_graded_on(&rig, "1.0-1", "debian:12", "clean").await;
+        let (status, _, headers) = rig.pull_remote().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            ts::scan_header(&headers).as_deref(),
+            Some("clean"),
+            "graded on the verified index"
+        );
+        assert!(cached_plain_index(&rig).await.is_some());
+
+        // The suite moves on: its `InRelease` (read before `Release`) names
+        // an index the upstream does not (yet) serve.
+        let newer = format!("{listing}Package: other\nFilename: pool/main/o/other/o_1_amd64.deb\n");
+        pull_through(
+            &rig,
+            "dists/bookworm/InRelease",
+            plain_release(newer.as_bytes()).into_bytes(),
+        )
+        .await;
+        let route = DebPackageRoute::Pool {
+            component: "main",
+            path: "d/dtf/libdtf_1.0-1_amd64.deb",
+        };
+        assert_eq!(member_release(&rig, route).await, (None, None));
+        let (status, _, headers) = rig.pull_remote().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            ts::scan_header(&headers).as_deref(),
+            Some("pending"),
+            "the old index no longer decides"
+        );
+        assert_eq!(
+            cached_plain_index(&rig).await,
+            None,
+            "the index the Release no longer names is evicted, not refilled"
+        );
+        rig.teardown().await;
+    }
+    /// A `Release` with no SHA256 table vouches for no index (every Debian
+    /// and Ubuntu `Release` carries one), so a cached index under it names no
+    /// release for the file and the verdict graded on Debian 12 is not used.
+    #[tokio::test]
+    async fn a_release_without_a_sha256_table_names_nothing_5695() {
+        let Some(rig) = Rig::new(unmarked_case, Some("fail_open")).await else {
+            return;
+        };
+        pull_through(
+            &rig,
+            "dists/bookworm/Release",
+            BOOKWORM_RELEASE
+                .replace("Acquire-By-Hash: yes\n", "")
+                .into_bytes(),
+        )
+        .await;
+        let listing = packages_listing(&rig);
+        pull_through(&rig, PLAIN_INDEX, listing.into_bytes()).await;
+        assert!(cached_plain_index(&rig).await.is_some());
+        seed_graded_on(&rig, "1.0-1", "debian:12", "clean").await;
+        let route = DebPackageRoute::Pool {
+            component: "main",
+            path: "d/dtf/libdtf_1.0-1_amd64.deb",
+        };
+        assert_eq!(member_release(&rig, route).await, (None, None));
+        let (status, _, headers) = rig.pull_remote().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ts::scan_header(&headers).as_deref(), Some("pending"));
+        rig.teardown().await;
+    }
 }
 
 /// #4365 item 1: Debian decides by path: every `pool/` file except the
@@ -11161,20 +11928,27 @@ mod signing_key_capability_tests {
         MARKER
     }
 
-    /// Insert a Remote Debian repository and return its id.
-    async fn insert_remote_member(f: &tdh::Fixture, upstream_url: &str) -> Uuid {
+    /// Insert a Debian member of the Virtual fixture, Remote with an upstream
+    /// or Local without, and return its id.
+    async fn insert_member(f: &tdh::Fixture, upstream_url: Option<&str>) -> Uuid {
         let id = Uuid::new_v4();
         let key = format!("deb-5198-mem-{}", id.simple());
+        let repo_type = if upstream_url.is_some() {
+            "remote"
+        } else {
+            "local"
+        };
         sqlx::query(
             "INSERT INTO repositories \
              (id, key, name, storage_path, repo_type, format, upstream_url, is_public) \
-             VALUES ($1, $2, $2, $3, 'remote'::repository_type, 'debian'::repository_format, \
+             VALUES ($1, $2, $2, $3, $5::repository_type, 'debian'::repository_format, \
              $4, true)",
         )
         .bind(id)
         .bind(&key)
         .bind(&*f.storage_dir.to_string_lossy())
         .bind(upstream_url)
+        .bind(repo_type)
         .execute(&f.pool)
         .await
         .expect("insert remote member");
@@ -11240,8 +12014,10 @@ mod signing_key_capability_tests {
         f.teardown().await;
     }
 
-    /// A Virtual repo with nothing upstream to serve signs its own `Release`
-    /// with its own key, so it reaches the same path as a hosted repo.
+    /// A Virtual repo with nothing upstream to serve signs the index of its
+    /// Local members with its own key, so it reaches the same path as a hosted
+    /// repo. With no member to build an index from it answers 404 and signs
+    /// nothing (#6548)
     #[tokio::test]
     async fn virtual_repo_signing_locally_with_rsa_key_is_conflict_5198() {
         let Some(f) = tdh::Fixture::setup("virtual", "debian").await else {
@@ -11249,17 +12025,23 @@ mod signing_key_capability_tests {
         };
         let key_id = bind_new_key(&f, f.repo_id, "rsa").await;
 
-        // No members at all, and no proxy service.
-        assert_all_conflict(&f.state, &f.repo_key).await;
+        // No members at all, and no proxy service: no index to sign
+        for path in &OPENPGP_ROUTES[..2] {
+            let (status, body) = anon_get(&f.state, &f.repo_key, path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+        }
 
-        // A Remote member that does not have the dist: the walk falls through.
+        // A Remote member that does not have the dist: the walk falls through
+        // to the Local member's index.
         let server = MockServer::start().await;
-        let member = insert_remote_member(&f, &server.uri()).await;
+        let remote = insert_member(&f, Some(&server.uri())).await;
+        let local = insert_member(&f, None).await;
         let (state, _cache) = tdh::rewire_remote_proxy(&f, &server.uri()).await;
         assert_all_conflict(&state, &f.repo_key).await;
 
         delete_key(&f, f.repo_id, key_id).await;
-        tdh::cleanup_member_repo(&f.pool, member, &f.storage_dir).await;
+        tdh::cleanup_member_repo(&f.pool, remote, &f.storage_dir).await;
+        tdh::cleanup_member_repo(&f.pool, local, &f.storage_dir).await;
         f.teardown().await;
     }
 
@@ -11274,7 +12056,7 @@ mod signing_key_capability_tests {
         let key_id = bind_new_key(&f, f.repo_id, "rsa").await;
         let server = MockServer::start().await;
         let marker = mount_upstream_release(&server).await;
-        let member = insert_remote_member(&f, &server.uri()).await;
+        let member = insert_member(&f, Some(&server.uri())).await;
         let (state, _cache) = tdh::rewire_remote_proxy(&f, &server.uri()).await;
 
         for path in ["dists/stable/InRelease", "dists/stable/Release.gpg"] {

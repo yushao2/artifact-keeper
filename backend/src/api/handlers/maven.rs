@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Extension;
@@ -142,26 +142,61 @@ pub async fn clear_stored_maven_metadata(
     group_id: &str,
     artifact_id: &str,
 ) {
+    let storage = match state.storage_for_repo(storage_location) {
+        Ok(storage) => Some(storage),
+        Err(e) => {
+            warn!(error = %e, "clear_stored_maven_metadata: storage unavailable");
+            None
+        }
+    };
+    clear_stored_maven_metadata_in(
+        storage.as_deref(),
+        repo_id,
+        storage_backend,
+        group_id,
+        artifact_id,
+    )
+    .await;
+}
+
+/// [`clear_stored_maven_metadata`] against an already-resolved storage
+/// backend, for callers without a [`SharedState`] such as the lifecycle
+/// sweep (#6469). `None` (storage unavailable) still drops the caches.
+pub async fn clear_stored_maven_metadata_in(
+    storage: Option<&dyn crate::storage::StorageBackend>,
+    repo_id: Uuid,
+    storage_backend: &str,
+    group_id: &str,
+    artifact_id: &str,
+) {
     // Always drop the generation cache, even if there is no stored object.
     invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
     // A deploy/delete can add or remove a groupId, so the repo's prefixes
     // file may now be stale too (#3382 review finding 6/9).
     invalidate_maven_prefixes_cache(repo_id).await;
 
-    let storage = match state.storage_for_repo(storage_location) {
-        Ok(storage) => storage,
-        Err(e) => {
-            warn!(error = %e, "clear_stored_maven_metadata: storage unavailable");
-            return;
-        }
+    let Some(storage) = storage else {
+        return;
     };
-
     let meta_path = maven_metadata_object_path(group_id, artifact_id);
+    delete_stored_metadata_document(storage, repo_id, storage_backend, &meta_path).await;
+}
+
+/// Remove one stored `maven-metadata.xml` (relative to the `maven/` prefix)
+/// and the checksum sidecars Maven stores beside it, under both the
+/// repo-scoped (#2624) and the legacy flat key. Best-effort: a miss or a
+/// storage error is logged at debug and otherwise ignored.
+async fn delete_stored_metadata_document(
+    storage: &dyn crate::storage::StorageBackend,
+    repo_id: Uuid,
+    storage_backend: &str,
+    meta_path: &str,
+) {
     let scheme = crate::storage::StorageKeyScheme::from_env();
 
     // Base keys: repo-scoped candidate (cloud RepoScoped) first, then legacy flat.
     let mut base_keys = Vec::with_capacity(2);
-    if let Some(scoped) = scheme.scoped_read_key(storage_backend, "maven", repo_id, &meta_path) {
+    if let Some(scoped) = scheme.scoped_read_key(storage_backend, "maven", repo_id, meta_path) {
         base_keys.push(scoped);
     }
     base_keys.push(format!("maven/{}", meta_path));
@@ -173,6 +208,7 @@ pub async fn clear_stored_maven_metadata(
             format!("{}.md5", base),
             format!("{}.sha1", base),
             format!("{}.sha256", base),
+            format!("{}.sha512", base),
         ] {
             if let Err(e) = storage.delete(&key).await {
                 // A missing object is the common case (never uploaded); log at
@@ -181,6 +217,81 @@ pub async fn clear_stored_maven_metadata(
             }
         }
     }
+}
+
+/// The version-level `maven-metadata.xml` path of a file deleted from a
+/// `-SNAPSHOT` version directory
+/// (`g/a/1.0-SNAPSHOT/a-1.0-20260101.120000-2.jar` ->
+/// `g/a/1.0-SNAPSHOT/maven-metadata.xml`), or `None` when the file is not in
+/// a `-SNAPSHOT` directory or is that metadata document itself.
+fn snapshot_version_metadata_path(artifact_path: &str) -> Option<String> {
+    let path = artifact_path.trim_start_matches('/');
+    let (dir, filename) = path.rsplit_once('/')?;
+    let version = dir.rsplit('/').next()?;
+    if !version.ends_with("-SNAPSHOT") || filename.starts_with("maven-metadata.xml") {
+        return None;
+    }
+    Some(format!("{dir}/maven-metadata.xml"))
+}
+
+/// Drop the stored version-level `…/<v>-SNAPSHOT/maven-metadata.xml` when a
+/// file of that SNAPSHOT version is deleted (#5667), the version-level
+/// counterpart of [`clear_stored_maven_metadata`] (#2845).
+///
+/// `mvn deploy` uploads that document verbatim, naming the newest
+/// timestamp/build, and the download path serves it in preference to
+/// generation. Deleting that build left the document pointing at it, so a
+/// client resolving `-SNAPSHOT` asked for a timestamped file that now 404s.
+/// With the stored document gone the next GET regenerates it from the live
+/// rows (`collect_snapshot_entries`), naming the newest remaining build, or
+/// answers 404 when no build is left. Best-effort, like the artifact-level
+/// clear: it never fails the delete.
+pub async fn clear_stored_snapshot_version_metadata(
+    state: &SharedState,
+    repo_id: Uuid,
+    storage_backend: &str,
+    storage_location: &crate::storage::StorageLocation,
+    artifact_path: &str,
+) {
+    if snapshot_version_metadata_path(artifact_path).is_none() {
+        return;
+    }
+    let storage = match state.storage_for_repo(storage_location) {
+        Ok(storage) => storage,
+        Err(e) => {
+            warn!(error = %e, "clear_stored_snapshot_version_metadata: storage unavailable");
+            return;
+        }
+    };
+    clear_stored_snapshot_version_metadata_in(
+        storage.as_ref(),
+        repo_id,
+        storage_backend,
+        artifact_path,
+    )
+    .await;
+}
+
+/// [`clear_stored_snapshot_version_metadata`] against an already-resolved
+/// storage backend (#6469), for the lifecycle sweep.
+pub async fn clear_stored_snapshot_version_metadata_in(
+    storage: &dyn crate::storage::StorageBackend,
+    repo_id: Uuid,
+    storage_backend: &str,
+    artifact_path: &str,
+) {
+    let Some(meta_path) = snapshot_version_metadata_path(artifact_path) else {
+        return;
+    };
+    delete_stored_metadata_document(storage, repo_id, storage_backend, &meta_path).await;
+}
+
+/// The version-level `maven-metadata.xml` a deleted file's SNAPSHOT
+/// directory holds, as [`clear_stored_snapshot_version_metadata_in`] would
+/// clear it, so a sweep that removes many builds of one SNAPSHOT clears its
+/// document once (#6469).
+pub fn snapshot_version_metadata_dir_key(artifact_path: &str) -> Option<String> {
+    snapshot_version_metadata_path(artifact_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +312,11 @@ pub async fn clear_stored_maven_metadata(
 // coordinates are immutable and clients already tolerate metadata propagation
 // delay), so the bounded staleness is the intended trade-off rather than active
 // cross-member invalidation.
+//
+// Age-gate review decisions and policy writes are the exception (#6345): they
+// change which versions a gated Remote member lists, so they drop the merges of
+// every Virtual that reaches that member, on every replica
+// (`forget_virtual_metadata_merges`).
 const VIRTUAL_MAVEN_METADATA_CACHE_CAPACITY: u64 = 4_000;
 const VIRTUAL_MAVEN_METADATA_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -211,8 +327,69 @@ static VIRTUAL_MAVEN_METADATA_CACHE: Lazy<MokaCache<VirtualMetadataCacheKey, Opt
         MokaCache::builder()
             .max_capacity(VIRTUAL_MAVEN_METADATA_CACHE_CAPACITY)
             .time_to_live(VIRTUAL_MAVEN_METADATA_CACHE_TTL)
+            .support_invalidation_closures()
             .build()
     });
+
+/// Bumped by every [`forget_virtual_metadata_merges`] (#6345). A merge reads
+/// the members' gate state while it fans out, so one that started before a
+/// review decision can finish after the decision dropped the cache. It notes
+/// the epoch before the fan-out and drops its own entry again if the epoch
+/// moved, so it cannot put the pre-decision document back for the TTL.
+static VIRTUAL_MAVEN_METADATA_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn virtual_metadata_epoch() -> u64 {
+    VIRTUAL_MAVEN_METADATA_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Keep a finished Virtual GA merge, unless a gate decision landed since
+/// `epoch` was read before its fan-out (#6345). Re-checked after the insert:
+/// a decision before the re-check is caught here, one after it bumped the
+/// epoch only after the insert, so its invalidation already covers the entry.
+async fn keep_virtual_metadata_merge(
+    key: VirtualMetadataCacheKey,
+    merged: Option<Bytes>,
+    epoch: u64,
+) {
+    VIRTUAL_MAVEN_METADATA_CACHE
+        .insert(key.clone(), merged)
+        .await;
+    if virtual_metadata_epoch() != epoch {
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
+    }
+}
+
+/// Move the merge epoch, so no merge whose fan-out is in flight is kept
+/// (#6345). Synchronous: a review decision calls it before its next await,
+/// ahead of the targeted drop in [`forget_virtual_metadata_merges`].
+pub fn begin_virtual_metadata_invalidation() {
+    VIRTUAL_MAVEN_METADATA_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Drop the cached Virtual GA merges of `virtual_ids`, or every cached merge
+/// when `None` (the reaching Virtuals could not be listed). Called on each
+/// age-gate policy write and review decision for a member, locally and on
+/// every other replica through the cache-invalidation channel (#6345).
+pub fn forget_virtual_metadata_merges(virtual_ids: Option<&[Uuid]>) {
+    // Bump first: a merge that inserts after this point sees the new epoch
+    // and drops its entry; one that inserted before it is matched below.
+    begin_virtual_metadata_invalidation();
+    match virtual_ids {
+        None => {
+            metrics::counter!("ak_maven_virtual_metadata_merge_flushes_total").increment(1);
+            tracing::debug!("dropping every Virtual Maven metadata merge");
+            VIRTUAL_MAVEN_METADATA_CACHE.invalidate_all();
+        }
+        Some([]) => {}
+        Some(ids) => {
+            let ids: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
+            // Only fails when the cache was built without closure support.
+            let _ = VIRTUAL_MAVEN_METADATA_CACHE
+                .invalidate_entries_if(move |key, _| ids.contains(&key.0));
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Router
@@ -385,9 +562,10 @@ pub fn snapshot_like_pattern(path: &str) -> Option<String> {
     Some(format!("{}/{}", dir, resolved_filename))
 }
 
-/// Look up the latest timestamped artifact path matching a SNAPSHOT pattern.
-/// Uses a SQL LIKE query to find artifacts stored under timestamp-resolved names
-/// when the client requests the `-SNAPSHOT` form.
+/// Look up the latest timestamped artifact path a `-SNAPSHOT` alias names.
+/// A SQL LIKE prefilter narrows the candidates to the version directory, and
+/// [`snapshot_alias_build`] then keeps only the files that are exactly the
+/// alias's `<artifact>-<base>-<timestamp>-<build><tail>` (#5664).
 async fn resolve_snapshot_artifact(
     db: &PgPool,
     repo_id: uuid::Uuid,
@@ -397,6 +575,53 @@ async fn resolve_snapshot_artifact(
         .await
         .ok()
         .flatten()
+}
+
+/// The `(timestamp, build number)` of `candidate` when it is a timestamped
+/// build of the `-SNAPSHOT` alias `alias`, else `None` (#5664).
+///
+/// `alias` is `<dir>/<base>-SNAPSHOT/<prefix><base>-SNAPSHOT<tail>`, where
+/// `<tail>` carries the classifier and extension (`.jar`, `-sources.jar`,
+/// `.jar.asc`, ...). `candidate` matches only when it sits in the same
+/// directory and is exactly `<prefix><base>-<YYYYMMDD.HHMMSS>-<N><tail>`.
+/// The old `<prefix><base>-%<tail>` LIKE pattern alone also matched
+/// `<prefix><base>-<ts>-<N>-sources.jar` for the main jar's alias, so the
+/// newest classifier file was served under the main jar's name.
+fn snapshot_alias_build(alias: &str, candidate: &str) -> Option<(String, u32)> {
+    let alias = alias.trim_start_matches('/');
+    let candidate = candidate.trim_start_matches('/');
+    let (dir, filename) = alias.rsplit_once('/')?;
+    let (cand_dir, cand_filename) = candidate.rsplit_once('/')?;
+    if dir != cand_dir {
+        return None;
+    }
+    let mut dir_segments = dir.rsplit('/');
+    let version_dir = dir_segments.next()?;
+    let artifact_id = dir_segments.next()?;
+    let base_version = version_dir.strip_suffix("-SNAPSHOT")?;
+    // The filename is `<artifactId>-<version><tail>`, with the artifactId
+    // taken from the directory. Splitting on the first `<version>` in the
+    // filename mis-split an artifactId that itself contains it (#5678).
+    let prefix = format!("{artifact_id}-");
+    let tail = filename.strip_prefix(&prefix)?.strip_prefix(version_dir)?;
+    let rest = cand_filename
+        .strip_prefix(prefix.as_str())?
+        .strip_prefix(base_version)?
+        .strip_prefix('-')?;
+    let rest = rest.strip_suffix(tail)?;
+    let (ts, build) = rest.split_once('-')?;
+    let ts_ok = ts.len() == 15
+        && ts.bytes().enumerate().all(|(i, b)| {
+            if i == 8 {
+                b == b'.'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+    if !ts_ok || build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((ts.to_string(), build.parse().ok()?))
 }
 
 /// [`resolve_snapshot_artifact`] that reports a failed query as an error
@@ -413,39 +638,56 @@ async fn fetch_snapshot_artifact(
     };
 
     // Use runtime sqlx::query (not the query! macro) to avoid needing an
-    // offline cache entry. The LIKE pattern matches timestamped filenames
-    // and we pick the latest one by created_at.
+    // offline cache entry.
     //
     // `pattern` is built by `snapshot_like_pattern`, which escapes any LIKE
     // metacharacters (`%`, `_`, `\`) coming from user input so only the
     // intentional `%` in place of `-SNAPSHOT` acts as a wildcard. The
     // `ESCAPE '\'` clause makes that contract explicit to PostgreSQL.
-    let row = sqlx::query(
+    //
+    // The pattern is only a prefilter: its `%` also spans a classifier
+    // (`-sources`, `-javadoc`), so each candidate is checked against the
+    // alias with `snapshot_alias_build` and the newest BUILD wins, not the
+    // newest row (#5664).
+    let rows = sqlx::query(
         r#"
-        SELECT id, storage_key, checksum_sha256, path
+        SELECT id, storage_key, checksum_sha256, path, size_bytes
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
           AND path LIKE $2 ESCAPE '\'
         ORDER BY created_at DESC
-        LIMIT 1
         "#,
     )
     .bind(repo_id)
     .bind(&pattern)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
 
     use sqlx::Row;
-    Ok(Some(ResolvedSnapshot {
-        id: row.get("id"),
-        storage_key: row.get("storage_key"),
-        checksum_sha256: row.get("checksum_sha256"),
-        path: row.get("path"),
-    }))
+    let mut best: Option<((String, u32), ResolvedSnapshot)> = None;
+    for row in rows {
+        let path: String = row.get("path");
+        let Some(build) = snapshot_alias_build(snapshot_path, &path) else {
+            continue;
+        };
+        // Rows arrive newest first, so a strictly greater build replaces the
+        // pick and a tie keeps the newest row.
+        if best.as_ref().is_some_and(|(b, _)| *b >= build) {
+            continue;
+        }
+        best = Some((
+            build,
+            ResolvedSnapshot {
+                id: row.get("id"),
+                storage_key: row.get("storage_key"),
+                checksum_sha256: row.get("checksum_sha256"),
+                path,
+                size_bytes: row.get("size_bytes"),
+            },
+        ));
+    }
+    Ok(best.map(|(_, resolved)| resolved))
 }
 
 struct ResolvedSnapshot {
@@ -453,6 +695,7 @@ struct ResolvedSnapshot {
     storage_key: String,
     checksum_sha256: String,
     path: String,
+    size_bytes: i64,
 }
 
 /// Collect all stored timestamped SNAPSHOT files in a specific version directory
@@ -570,6 +813,15 @@ async fn maven_local_fetch_snapshot(
         .get_stream(&resolved.storage_key)
         .await
         .map_err(map_storage_err)?;
+    // #4989: verified like the exact-path member serve (`local_fetch_by_path`).
+    let stream = crate::storage::verify::verify_stored_body(
+        stream,
+        &resolved.checksum_sha256,
+        &resolved.path,
+        resolved.size_bytes,
+        || resolved.path.clone(),
+    )
+    .await?;
 
     let ct = content_type_for_path(path).to_string();
     Ok(proxy_helpers::StreamingFetchResult {
@@ -1135,10 +1387,27 @@ async fn maven_remote_stream(
         };
         // #4573: the cached `.sha1` is read alongside the content open, not
         // after it (the #3982/#4289 rule), and from the cache only.
-        let (result, sha1) = tokio::join!(
-            content,
-            maven_remote_sha1(proxy, repo_id, repo_key, upstream_url, path, is_head),
-        );
+        //
+        // #6069: both reach the Remote's origin gate; inside this memo the
+        // sidecar read reuses the content fetch's pass instead of looking the
+        // Remote up and loading its policies again. The scope is this pair
+        // only: the sidecar decides nothing but the checksum header on a body
+        // the content fetch's own gate already decided. Boxed: the pair's
+        // future would otherwise sit inline in this handler's, which is already
+        // near the layout depth the proxy fetch boxes against.
+        let pair = Box::pin(async {
+            tokio::join!(
+                content,
+                maven_remote_sha1(proxy, repo_id, repo_key, upstream_url, path, is_head),
+            )
+        });
+        // GET only: a HEAD's fall-back GET and its cold `.sha1` fetch contact
+        // the upstream and commit to the cache, so a HEAD evaluates every time.
+        let (result, sha1) = if is_head {
+            pair.await
+        } else {
+            crate::services::proxy_service::ProxyService::with_origin_gate_memo(pair).await
+        };
         let result = result.map_err(IntoResponse::into_response)?;
         let mut response = proxy_helpers::build_streaming_response_with_disposition(
             result,
@@ -1585,12 +1854,67 @@ fn maven_virtual_age_gate_answer(
     }
 }
 
+/// The gate's retryable refusal for a GA-level document it cannot filter
+/// (#6382). Serving the upstream bytes here would let a lenient client see
+/// versions whose downloads the gate withholds; the fixed `reason` values keep
+/// the warning's label cardinality bounded.
+fn unfilterable_gated_metadata_response(
+    repo_key: &str,
+    package: &str,
+    reason: &'static str,
+) -> Response {
+    tracing::warn!(
+        repository = %repo_key,
+        package = %package,
+        reason = reason,
+        "age-gated Maven metadata could not be filtered; refusing the listing"
+    );
+    proxy_helpers::age_gate_unavailable_response(repo_key, package)
+}
+
+/// Whether a metadata document carries a version index the gate must filter.
+/// Group-level plugin-prefix metadata has neither block, so its missing GAV
+/// ids are not an unparseable version list (#6411).
+fn metadata_declares_versions(xml: &str) -> bool {
+    xml.contains("<versioning") || xml.contains("<versions")
+}
+
+/// Rewrite a gated listing, or refuse it when the rewrite cannot be produced.
+/// `None` means the document parsed for dating but the rewriter could not
+/// reproduce it (or a decision named a version it does not list): the gate
+/// cannot vouch for the unfiltered bytes, so they are never served (#6382).
+fn rewrite_gated_listing(
+    xml: &str,
+    blocked: &std::collections::HashSet<String>,
+    repo_key: &str,
+    package: &str,
+) -> Result<Bytes, Response> {
+    match crate::services::age_gate_maven::filter_metadata_versions(xml, blocked) {
+        Some(filtered) => Ok(Bytes::from(filtered)),
+        None => Err(unfilterable_gated_metadata_response(
+            repo_key,
+            package,
+            "rewrite_failed",
+        )),
+    }
+}
+
 /// Withhold versions younger than a gated Remote's minimum age from a GA-level
 /// `maven-metadata.xml` (#4702), so `LATEST`, `RELEASE` and version ranges
 /// never resolve to a version whose download would be refused. Returns the
 /// bytes unchanged when nothing is withheld (the checksum then still matches
-/// the upstream's); the `.sha1` of the metadata is computed from what this
-/// returns, so it always matches the served body.
+/// the upstream's). The `.sha1` (and the other digests) of the metadata are
+/// computed from what this returns. A gated version index that cannot be
+/// decoded, parsed or rewritten is refused with the gate's retryable 503
+/// (#6382): a lenient client seeing those unfiltered bytes could select a
+/// version whose download the gate withholds. A document with no version
+/// index, such as group-level plugin-prefix metadata, is served unchanged
+/// (#6411). A pass that leaves versions undated (see
+/// below) is memoized for [`crate::services::age_gate_maven::LISTING_MEMO_TTL`]
+/// and reused by the next calls for the same upstream document, so the body
+/// and its checksum sidecars come from the same filtered bytes (#6284)
+/// instead of a second pass dating more versions. The memo is per backend
+/// process: replicas each run their own passes.
 ///
 /// Dating: `first_seen` uses this server's observations (the listing is the
 /// existence evidence, as for npm and PyPI). `upstream_publish_time` reads
@@ -1599,39 +1923,66 @@ fn maven_virtual_age_gate_answer(
 /// minimum age, which dates every listed version at once. Undated versions
 /// past [`crate::services::age_gate_maven::LISTING_MAX_POM_PROBES`] are
 /// withheld from this listing; downloads decide each version on its own POM.
+///
+/// `probe` lets this call read POMs to date undated versions, which the
+/// metadata request does. Its checksum sidecars call with `probe` off: on a
+/// memo miss (the window just ended) they filter with the dates already
+/// known, so they still hash the list the last metadata request served
+/// instead of dating the next batch, and they never store a memo.
 async fn maven_filter_listing(
     state: &SharedState,
     inputs: crate::services::age_gate_service::AgeGateRepoParams,
     upstream: &MavenGateUpstream<'_>,
     path: &str,
     content: Bytes,
-) -> Result<Bytes, Response> {
+    probe: bool,
+) -> Result<FilteredListing, Response> {
     use crate::services::age_gate_maven as gate;
     use crate::services::age_gate_service::{AgeGateMode, AgeGateService};
 
     let Some((group_id, artifact_id)) = parse_metadata_path(path) else {
-        return Ok(content);
+        return Ok(FilteredListing::whole(content));
     };
     let Some(params) = maven_gate_policy(state, inputs).await? else {
-        return Ok(content);
+        return Ok(FilteredListing::whole(content));
     };
+    // The identity is the request path's, never the document's own ids.
+    let package = format!("{group_id}:{artifact_id}");
     let Some(svc) = state.age_gate_service.as_deref() else {
         return Err(proxy_helpers::age_gate_unavailable_response(
             upstream.repo_key,
-            &format!("{group_id}:{artifact_id}"),
+            &package,
         ));
     };
     let Ok(xml) = std::str::from_utf8(&content) else {
-        return Ok(content);
+        return Err(unfilterable_gated_metadata_response(
+            upstream.repo_key,
+            &package,
+            "non_utf8",
+        ));
     };
     let Some(doc) = gate::metadata_versions(xml) else {
-        return Ok(content);
+        if !metadata_declares_versions(xml) {
+            return Ok(FilteredListing::whole(content));
+        }
+        return Err(unfilterable_gated_metadata_response(
+            upstream.repo_key,
+            &package,
+            "unparseable",
+        ));
     };
     if doc.gated_newest_first.is_empty() {
-        return Ok(content);
+        return Ok(FilteredListing::whole(content));
     }
-    // The identity is the request path's, never the document's own ids.
-    let package = format!("{group_id}:{artifact_id}");
+
+    // The memo key of this pass, set only where a pass can leave versions
+    // undated (POM dating), and whether it did, i.e. whether the next pass
+    // could list more (#6284).
+    let mut memo_key: Option<gate::ListingMemoKey> = None;
+    let mut left_undated = false;
+    // Held from the memo check to the memo store, so concurrent passes over
+    // one document serve one result (#6284).
+    let mut _pass_in_flight: Option<tokio::sync::OwnedMutexGuard<()>> = None;
 
     let versions: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = match params.age_gate_mode
     {
@@ -1656,6 +2007,33 @@ async fn maven_filter_listing(
                     .map(|v| (v.clone(), bound))
                     .collect()
             } else {
+                // #6284: a recent pass over this document that left versions
+                // undated answers for it, so the metadata and its checksum
+                // requests hash one body.
+                let key = gate::ListingMemoKey::new(
+                    params.id,
+                    upstream.upstream_url,
+                    path,
+                    params.age_gate_min_age_days,
+                    params.age_gate_mode.as_str(),
+                    &content,
+                );
+                // A concurrent pass over this document finishes first; this
+                // one then reads what it stored, or runs on its dates.
+                _pass_in_flight = Some(gate::serialize_listing_pass(&key).await);
+                if let Some(memoized) = gate::memo_listing(&key).await {
+                    if memoized != content {
+                        crate::services::metrics_service::record_age_gate_filtered_metadata(
+                            &params.key,
+                            crate::services::age_gate_service::format_label(&params.format),
+                        );
+                    }
+                    return Ok(FilteredListing {
+                        bytes: memoized,
+                        dating: true,
+                    });
+                }
+                memo_key = Some(key);
                 // The directory the document was requested from: each
                 // version's POM is read next to it, as a download of that
                 // version would read it.
@@ -1686,7 +2064,12 @@ async fn maven_filter_listing(
                 }
                 let undated: Vec<usize> = (0..targets.len())
                     .filter(|&i| known[i].is_none())
-                    .take(gate::LISTING_MAX_POM_PROBES)
+                    // A checksum request has no budget (#6284).
+                    .take(if probe {
+                        gate::LISTING_MAX_POM_PROBES
+                    } else {
+                        0
+                    })
                     .collect();
                 // Plain loops (no iterator-adapter closures): a closure
                 // returning a future that borrows the proxy is not
@@ -1704,6 +2087,7 @@ async fn maven_filter_listing(
                         known[i] = published;
                     }
                 }
+                left_undated = known.iter().any(Option::is_none);
                 let mut out = Vec::with_capacity(targets.len());
                 for (target, published) in targets.iter().zip(known) {
                     out.push((target.version.clone(), published));
@@ -1717,17 +2101,44 @@ async fn maven_filter_listing(
         .evaluate_versions_batch(&params, &package, &versions)
         .await
         .map_err(|e| e.into_response())?;
-    if blocked.is_empty() {
-        return Ok(content);
-    }
-    crate::services::metrics_service::record_age_gate_filtered_metadata(
-        &params.key,
-        crate::services::age_gate_service::format_label(&params.format),
-    );
-    Ok(match gate::filter_metadata_versions(xml, &blocked) {
-        Some(filtered) => Bytes::from(filtered),
-        None => content,
+    let served = if blocked.is_empty() {
+        content.clone()
+    } else {
+        crate::services::metrics_service::record_age_gate_filtered_metadata(
+            &params.key,
+            crate::services::age_gate_service::format_label(&params.format),
+        );
+        rewrite_gated_listing(xml, &blocked, upstream.repo_key, &package)?
+    };
+    // First writer wins (passes over one document are serialized above, so
+    // this is a backstop): every client in the window gets the same bytes and
+    // checksums.
+    let served = match memo_key {
+        Some(key) if left_undated && probe => gate::remember_listing(key, served).await,
+        _ => served,
+    };
+    Ok(FilteredListing {
+        bytes: served,
+        dating: left_undated,
     })
+}
+
+/// What [`maven_filter_listing`] serves for a metadata document.
+#[derive(Debug)]
+struct FilteredListing {
+    bytes: Bytes,
+    /// Versions were still undated (#6284): the document lists more once
+    /// later passes date them, so the response is not for shared caches.
+    dating: bool,
+}
+
+impl FilteredListing {
+    fn whole(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            dating: false,
+        }
+    }
 }
 
 /// Refuse a Maven/sbt proxy path that the upstream request could read
@@ -2321,6 +2732,7 @@ async fn download_root(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             } = proxy
                 .fetch_artifact_with_cache_path(&remote, "", "_root_")
                 .await
@@ -2352,6 +2764,7 @@ async fn download_root(
                         content_type,
                         content_encoding,
                         stale_since,
+                        ..
                     }) = proxy
                         .fetch_artifact_with_cache_path(&remote, "", "_root_")
                         .await
@@ -2441,15 +2854,25 @@ async fn download(
     //    the repo is local, remote, or virtual (with merge).
     if let Some((base_path, checksum_type)) = parse_checksum_path(&path) {
         if MavenHandler::is_metadata(base_path) {
-            let content =
-                fetch_maven_metadata_bytes(&state, &repo, &repo_key, base_path, auth.as_ref())
-                    .await?;
+            let (content, marks) = fetch_maven_metadata_bytes(
+                &state,
+                &repo,
+                &repo_key,
+                base_path,
+                auth.as_ref(),
+                false,
+            )
+            .await?;
             let checksum = compute_checksum(&content, checksum_type);
-            return Ok(Response::builder()
+            let mut response = Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/plain")
                 .body(Body::from(checksum))
-                .unwrap());
+                .unwrap();
+            // The checksum describes the body the metadata route serves, so
+            // it carries the same partial and stale marks (#5621, #5616).
+            marks.apply(&mut response);
+            return Ok(response);
         } else if MavenHandler::is_prefixes_file(base_path) {
             // Always the GENERATED checksum, never a stored sidecar: a hosted
             // repo's upload handler accepts `PUT .../.meta/prefixes.txt.sha1`
@@ -2458,7 +2881,7 @@ async fn download(
             // unconditionally. Deliberate (the generated-wins direction is
             // the safe one, #3382 review finding 10), not a bug to "fix" by
             // making the stored sidecar readable again.
-            let content = fetch_maven_prefixes_bytes(&state, &repo, auth.as_ref()).await?;
+            let content = serve_maven_prefixes_bytes(&state, &repo, auth.as_ref()).await?;
             let checksum = compute_checksum(&content, checksum_type);
             return Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -2470,20 +2893,37 @@ async fn download(
 
     // 2a. Check if this is a maven-metadata.xml request
     if MavenHandler::is_metadata(&path) {
-        let content =
-            fetch_maven_metadata_bytes(&state, &repo, &repo_key, &path, auth.as_ref()).await?;
-        return Ok(cache_headers::cacheable_response(
-            content.to_vec(),
-            "text/xml",
-            &headers,
-        ));
+        let (content, marks) =
+            fetch_maven_metadata_bytes(&state, &repo, &repo_key, &path, auth.as_ref(), true)
+                .await?;
+        // A partial merge is never a 304 against the complete document's
+        // validator, and carries none of its own (#5621).
+        let conditional = if marks.is_partial() {
+            HeaderMap::new()
+        } else {
+            headers
+        };
+        let mut response =
+            cache_headers::cacheable_response(content.to_vec(), "text/xml", &conditional);
+        // #6284: the checksums of exactly this body (#4573 headers), so a
+        // client that reads them needs no separate sidecar request, which a
+        // different replica could answer from a different dating pass.
+        if response.status() == StatusCode::OK {
+            insert_maven_checksum_headers(
+                response.headers_mut(),
+                Some(&compute_checksum(&content, ChecksumType::Sha1)),
+                Some(&compute_checksum(&content, ChecksumType::Md5)),
+            );
+        }
+        marks.apply(&mut response);
+        return Ok(response);
     }
 
     // 2b. `.meta/prefixes.txt` — repository-prefixes file (Maven RRF
     // convention) letting clients/groups skip members that can't contain a
     // given groupId.
     if MavenHandler::is_prefixes_file(&path) {
-        let content = fetch_maven_prefixes_bytes(&state, &repo, auth.as_ref()).await?;
+        let content = serve_maven_prefixes_bytes(&state, &repo, auth.as_ref()).await?;
         // A virtual repo's merge (and a private hosted repo's inventory) is
         // caller-dependent, so a shared cache must not store the `public`
         // response for a credentialed request (#3382 review finding 10;
@@ -2533,7 +2973,14 @@ async fn download(
         } else {
             None
         };
-        if checksum_compute_eligible(&repo.repo_type) {
+        // #5773: a stored sidecar shares its base artifact's tombstone. The
+        // bytes stay in storage for the trash/restore window, so neither the
+        // scoped nor the legacy flat sidecar may answer for a withdrawn
+        // artifact; the request falls through to the computed-checksum path,
+        // whose `hosted_target` is live-only and therefore absent.
+        let stored_sidecar_readable = checksum_compute_eligible(&repo.repo_type)
+            && !soft_deleted_row_exists(&state.db, repo.id, base_path).await;
+        if stored_sidecar_readable {
             if let Some(scoped_key) =
                 key_scheme.scoped_read_key(&repo.storage_backend, "maven", repo.id, &path)
             {
@@ -2547,7 +2994,7 @@ async fn download(
             }
         }
         let checksum_storage_key = format!("maven/{}", path);
-        if checksum_compute_eligible(&repo.repo_type)
+        if stored_sidecar_readable
             && crate::services::maven_flat_attribution::flat_key_readable(
                 &state.db,
                 repo.id,
@@ -2669,9 +3116,33 @@ async fn download(
             // The fallible form (#4308): a failed authorization query is a
             // retryable 503, never an empty member set that answers the
             // definitive 404 Gradle caches as "this checksum does not exist".
-            let members =
-                proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id)
-                    .await?;
+            let all_members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
+            // #4987: the dependency-confusion guard of the artifact walk
+            // (`serve_artifact`): when a hosted member owns this G:A:V, no
+            // Remote member answers for it, so a remote cannot hand out a
+            // checksum for a coordinate published locally. It sees every
+            // member, narrowed by the caller or not (UNFILTERED-ENFORCEMENT).
+            let local_owns = match MavenHandler::parse_coordinates(base_path) {
+                Ok(coords) => {
+                    proxy_helpers::virtual_non_remote_owns_maven_gav_in(
+                        &state.db,
+                        repo.id,
+                        &all_members,
+                        &coords.group_id,
+                        &coords.artifact_id,
+                        &coords.version,
+                    )
+                    .await?
+                }
+                Err(_) => false,
+            };
+            let members = proxy_helpers::try_authorize_virtual_members(
+                &state.db,
+                auth.as_ref(),
+                repo.id,
+                all_members,
+            )
+            .await?;
             // #4702: a Remote member whose age gate withholds the version is
             // skipped; if no other member answers, its 451 is the answer.
             let mut age_refusal: Option<Response> = None;
@@ -2683,8 +3154,14 @@ async fn download(
             // is a miss (#5504): an S3-hosted member answers 403 for a key it
             // does not hold, and retrying a 503 for that never ends.
             let mut member_failed = false;
+            // #5810: in strict mode a Remote member that could not answer
+            // ends the walk here: a lower member's checksum is not served.
+            let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
             for member in &members {
                 if member.repo_type == RepositoryType::Remote {
+                    if local_owns {
+                        continue;
+                    }
                     if let Some(refusal) = maven_member_age_gate(&state, member, &path).await? {
                         keep_maven_age_refusal(&mut age_refusal, refusal);
                         continue;
@@ -2718,8 +3195,15 @@ async fn download(
                                     .unwrap());
                             }
                             Err(resp) => {
-                                member_failed |=
+                                let unavailable =
                                     proxy_helpers::is_member_unavailable_response(&resp);
+                                if unavailable && fallback.is_strict() {
+                                    // An age refusal above keeps precedence (#4702).
+                                    return Err(age_refusal.unwrap_or_else(
+                                        proxy_helpers::member_unavailable_response,
+                                    ));
+                                }
+                                member_failed |= unavailable;
                             }
                         }
                     }
@@ -2765,19 +3249,190 @@ async fn download(
         return Err(AppError::NotFound("File not found".to_string()).into_response());
     }
 
-    // 4. Serve the artifact file
-    serve_artifact(&state, &repo, &repo_key, &path, auth.as_ref(), &ctx).await
+    // 4. Serve the artifact file. Every serve (hosted, proxied, virtual)
+    // honours the client's `Range` through the shared helper (#5668): a
+    // segmented download (Maven Resolver's, a download manager's) of a
+    // 200-with-the-whole-body otherwise stitches the file together wrong.
+    let served = serve_artifact(
+        &state,
+        &repo,
+        &repo_key,
+        &path,
+        auth.as_ref(),
+        &headers,
+        &ctx,
+    )
+    .await?;
+    proxy_helpers::apply_range_to_streamed_serve(served, &headers, ctx.is_head)
+}
+
+/// One virtual member's answer to a Maven metadata fetch in a merge (#5621).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MemberMetadata {
+    /// The member's document, and when it was served under the
+    /// `stale-if-error` grace the instant its freshness lapsed (#5616).
+    Doc {
+        xml: String,
+        stale_since: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// Nothing to contribute: not a Remote member, or a permanent answer (an
+    /// upstream 404 or other permanent 4xx, a body that is not UTF-8).
+    Miss,
+    /// The member could not answer (an upstream 5xx, a transport failure or
+    /// timeout, the virtual member deadline; see
+    /// [`crate::services::proxy_service::classify_member_fetch_failure`]), so
+    /// whether it lists any version is unknowable.
+    Unavailable,
+}
+
+impl MemberMetadata {
+    /// A fresh document (a hosted member's), or a miss.
+    fn from_doc(doc: Option<String>) -> Self {
+        doc.map_or(Self::Miss, |xml| Self::Doc {
+            xml,
+            stale_since: None,
+        })
+    }
+}
+
+/// What the response for a Maven metadata document (or its checksum) must
+/// say about how it was built (#5621, #5616).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MetadataMarks {
+    /// Virtual members that could not answer, in member order: the merge was
+    /// served without them, so the response is marked partial and uncacheable.
+    unavailable: Vec<String>,
+    /// The oldest instant a body the response was built from stopped being
+    /// fresh, when one was served under the `stale-if-error` grace (#4581):
+    /// the response carries `Warning: 110` and `X-AK-Stale-Since`.
+    stale_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// A gated document was built while versions were still being dated
+    /// (#6284): later passes list more, so the response is `no-cache` and the
+    /// merge is not kept in `VIRTUAL_MAVEN_METADATA_CACHE`.
+    dating: bool,
+}
+
+impl MetadataMarks {
+    fn stale(&mut self, since: Option<chrono::DateTime<chrono::Utc>>) {
+        if let Some(since) = since {
+            self.stale_since = Some(self.stale_since.map_or(since, |s| s.min(since)));
+        }
+    }
+
+    fn unavailable(&mut self, member: &str) {
+        if !self.unavailable.iter().any(|m| m == member) {
+            self.unavailable.push(member.to_string());
+        }
+    }
+
+    /// The document of `member`'s answer, if any, noting a member that could
+    /// not answer or a stale body.
+    fn note(
+        &mut self,
+        member: &crate::models::repository::Repository,
+        answer: MemberMetadata,
+    ) -> Option<String> {
+        match answer {
+            MemberMetadata::Doc { xml, stale_since } => {
+                self.stale(stale_since);
+                Some(xml)
+            }
+            MemberMetadata::Miss => None,
+            MemberMetadata::Unavailable => {
+                self.unavailable(&member.key);
+                None
+            }
+        }
+    }
+
+    fn is_partial(&self) -> bool {
+        !self.unavailable.is_empty()
+    }
+
+    /// Whether a merge built under these marks is the complete, fresh answer
+    /// and may be kept in `VIRTUAL_MAVEN_METADATA_CACHE`: a merge without an
+    /// unavailable member would keep answering without it after the member
+    /// is back (#5621), and a stale one would lose its marks (#5616).
+    fn cacheable(&self) -> bool {
+        self.unavailable.is_empty() && self.stale_since.is_none() && !self.dating
+    }
+
+    /// Mark `response`: partial and uncacheable (`X-AK-Partial-Members`,
+    /// `Cache-Control: no-store`, `Warning: 199`, no `ETag`), and stale
+    /// (`Warning: 110`, `X-AK-Stale-Since`), as the virtual metadata merges
+    /// and the remote download path mark theirs.
+    fn apply(&self, response: &mut Response) {
+        proxy_helpers::PartialMerge::of_members(self.unavailable.iter().map(String::as_str))
+            .mark(response);
+        // A partial merge's `no-store` (set above) is stricter; keep it.
+        if self.dating && !self.is_partial() {
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+        }
+        if let Some(since) = self.stale_since {
+            use axum::http::HeaderValue;
+            let headers = response.headers_mut();
+            headers.append(
+                axum::http::header::WARNING,
+                HeaderValue::from_static(proxy_helpers::STALE_WARNING),
+            );
+            if let Ok(v) = HeaderValue::from_str(&since.to_rfc3339()) {
+                headers.insert(proxy_helpers::STALE_SINCE_HEADER, v);
+            }
+        }
+    }
+}
+
+/// The answer of a Virtual metadata merge that found no document (#5621): a
+/// retryable 503 (with `Retry-After`) when a member could not answer, since
+/// "no such metadata" is then unknowable and Maven/Gradle cache a 404 as "no
+/// versions"; the 404 otherwise.
+fn virtual_metadata_not_found(member_unavailable: bool) -> Response {
+    if member_unavailable {
+        proxy_helpers::member_unavailable_response()
+    } else {
+        AppError::NotFound("Metadata not found".to_string()).into_response()
+    }
+}
+
+/// The answer for a Maven Virtual metadata merge that is ready to serve
+/// (#5777). An unavailable member leaves the merge incomplete: a merged
+/// `<versions>` list without it makes Maven pick the wrong `latest`/`release`
+/// and resolve a range without its versions. The default keeps #5809's
+/// marked, uncacheable partial merge; a virtual that explicitly sets
+/// `virtual_member_fallback = strict` gets the retryable 503 instead, as it
+/// does for artifact downloads (#5810).
+async fn serve_maven_virtual_merge(
+    state: &SharedState,
+    repo_id: uuid::Uuid,
+    xml: Bytes,
+    marks: MetadataMarks,
+) -> Result<(Bytes, MetadataMarks), Response> {
+    if marks.is_partial()
+        && proxy_helpers::virtual_member_fallback(&state.db, repo_id)
+            .await
+            .is_strict()
+    {
+        return Err(proxy_helpers::member_unavailable_response());
+    }
+    Ok((xml, marks))
 }
 
 /// Fetch a single Remote virtual member's Maven metadata document at `path`
-/// from upstream (via the proxy cache), as a UTF-8 string. Returns `Ok(None)`
-/// for a non-Remote member or any miss.
+/// from upstream (via the proxy cache), as a UTF-8 string. A non-Remote
+/// member or a miss is [`MemberMetadata::Miss`]; a member whose upstream
+/// could not answer is [`MemberMetadata::Unavailable`] (#5621), so a merge
+/// that finds nothing answers 503 instead of a 404 clients cache, and a merge
+/// that finds something is served marked partial.
 ///
 /// Bounded by the virtual member deadline (#4508): a member whose upstream is
 /// down used to hold every metadata miss for the upstream client's full
 /// timeout, longer than a reverse proxy waits, so clients saw 504 and builds
-/// crawled. A member that misses the deadline is `Err`, a 502 naming it,
-/// which the merge returns instead of waiting.
+/// crawled. A member that misses the deadline is
+/// [`MemberMetadata::Unavailable`] like any other member that could not
+/// answer (#5621): the healthy members' metadata is still served.
 ///
 /// Extracted so the Maven virtual metadata-merge loops can fan out across remote
 /// members CONCURRENTLY (#2069): a cold metadata merge then costs the slowest
@@ -2788,16 +3443,16 @@ async fn fetch_remote_member_metadata(
     state: &SharedState,
     member: &crate::models::repository::Repository,
     path: &str,
-) -> Result<Option<String>, Response> {
+) -> MemberMetadata {
     if member.repo_type != RepositoryType::Remote {
-        return Ok(None);
+        return MemberMetadata::Miss;
     }
     let (Some(upstream_url), Some(proxy)) =
         (member.upstream_url.as_deref(), state.proxy_service.as_ref())
     else {
-        return Ok(None);
+        return MemberMetadata::Miss;
     };
-    let fetched = proxy_helpers::member_metadata_fetch_capped_budgeted(
+    let fetched = match proxy_helpers::member_metadata_fetch_capped_budgeted(
         proxy,
         member.id,
         &member.key,
@@ -2807,31 +3462,49 @@ async fn fetch_remote_member_metadata(
         RepositoryFormat::Maven,
     )
     .await
-    .map_err(|deadline| {
-        proxy_helpers::virtual_member_deadline_response(&member.key, path, deadline)
-    })?;
-    let Ok((content, _, _budget_permit)) = fetched else {
-        return Ok(None);
+    {
+        Ok(fetched) => fetched,
+        Err(deadline) => {
+            proxy_helpers::record_virtual_member_deadline_miss(&member.key, path, deadline);
+            return MemberMetadata::Unavailable;
+        }
     };
-    Ok(std::str::from_utf8(&content).ok().map(|s| s.to_string()))
+    let (content, stale_since) = match fetched {
+        Ok((content, stale_since, _budget_permit)) => (content, stale_since),
+        Err(resp) if proxy_helpers::is_member_unavailable_response(&resp) => {
+            return MemberMetadata::Unavailable
+        }
+        Err(_) => return MemberMetadata::Miss,
+    };
+    match std::str::from_utf8(&content) {
+        Ok(xml) => MemberMetadata::Doc {
+            xml: xml.to_string(),
+            stale_since,
+        },
+        Err(_) => MemberMetadata::Miss,
+    }
 }
 
 /// [`fetch_remote_member_metadata`] for a GA-level document, with the
 /// member's own age gate applied (#4702): a Virtual lists a young version
-/// only from members that would serve it.
+/// only from members that would serve it. `probe` as in
+/// [`maven_filter_listing`].
 async fn fetch_remote_member_metadata_gated(
     state: &SharedState,
     member: &crate::models::repository::Repository,
     path: &str,
-) -> Result<Option<String>, Response> {
-    let Some(xml) = fetch_remote_member_metadata(state, member, path).await? else {
-        return Ok(None);
+    probe: bool,
+) -> Result<(MemberMetadata, bool), Response> {
+    let (xml, stale_since) = match fetch_remote_member_metadata(state, member, path).await {
+        MemberMetadata::Doc { xml, stale_since } => (xml, stale_since),
+        // A miss or an unavailable member: nothing to filter.
+        other => return Ok((other, false)),
     };
     let (Some(upstream_url), Some(proxy)) = (
         member.upstream_url.as_deref(),
         state.proxy_service.as_deref(),
     ) else {
-        return Ok(Some(xml));
+        return Ok((MemberMetadata::Doc { xml, stale_since }, false));
     };
     let upstream = MavenGateUpstream {
         proxy,
@@ -2844,9 +3517,17 @@ async fn fetch_remote_member_metadata_gated(
         &upstream,
         path,
         Bytes::from(xml),
+        probe,
     )
     .await?;
-    Ok(std::str::from_utf8(&filtered).ok().map(|s| s.to_string()))
+    let doc = match std::str::from_utf8(&filtered.bytes) {
+        Ok(xml) => MemberMetadata::Doc {
+            xml: xml.to_string(),
+            stale_since,
+        },
+        Err(_) => MemberMetadata::Miss,
+    };
+    Ok((doc, filtered.dating))
 }
 
 /// Read a Local/Staging virtual member's stored metadata document at `path`.
@@ -2891,43 +3572,55 @@ async fn read_member_stored_metadata(
     None
 }
 
+/// The Maven metadata document at `path` for `repo`, with the marks its
+/// response must carry ([`MetadataMarks`]): a Remote body served under the
+/// `stale-if-error` grace (#5616), a Virtual merge built without a member
+/// that could not answer (#5621) or from a stale member body. `probe` is off
+/// for a checksum sidecar, see [`maven_filter_listing`].
 async fn fetch_maven_metadata_bytes(
     state: &SharedState,
     repo: &RepoInfo,
     repo_key: &str,
     path: &str,
     auth: Option<&AuthExtension>,
-) -> Result<Bytes, Response> {
+    probe: bool,
+) -> Result<(Bytes, MetadataMarks), Response> {
+    let mut marks = MetadataMarks::default();
     // Remote repos: proxy from upstream. No local storage probe, no dynamic
     // generation — the upstream is the source of truth.
     if repo.repo_type == RepositoryType::Remote {
         if let (Some(ref upstream_url), Some(ref proxy)) =
             (&repo.upstream_url, &state.proxy_service)
         {
-            let (content, _, _budget_permit) = proxy_helpers::proxy_fetch_capped_budgeted(
-                proxy,
-                repo.id,
-                repo_key,
-                upstream_url,
-                path,
-                proxy_helpers::LARGE_METADATA_MAX_BYTES,
-                RepositoryFormat::Maven,
-            )
-            .await?;
+            let (content, stale_since, _budget_permit) =
+                proxy_helpers::proxy_fetch_capped_budgeted_stale(
+                    proxy,
+                    repo.id,
+                    repo_key,
+                    upstream_url,
+                    path,
+                    proxy_helpers::LARGE_METADATA_MAX_BYTES,
+                    RepositoryFormat::Maven,
+                )
+                .await?;
             // #4702: withhold versions the age gate refuses.
             let upstream = MavenGateUpstream {
                 proxy,
                 repo_key,
                 upstream_url,
             };
-            return maven_filter_listing(
+            marks.stale(stale_since);
+            let filtered = maven_filter_listing(
                 state,
                 proxy_helpers::age_gate_params(repo),
                 &upstream,
                 path,
                 content,
+                probe,
             )
-            .await;
+            .await?;
+            marks.dating |= filtered.dating;
+            return Ok((filtered.bytes, marks));
         }
         return Err(AppError::NotFound("Metadata not found".to_string()).into_response());
     }
@@ -2944,10 +3637,21 @@ async fn fetch_maven_metadata_bytes(
         // the next caller, anonymous included.
         let merge_cacheable =
             proxy_helpers::virtual_aggregate_cacheable(&state.db, repo.id, true).await;
+        // The members that could not answer (#5621), in `marks`: a merge that
+        // then finds no document answers 503, not the 404 Maven/Gradle cache,
+        // and one that finds a document is served marked partial.
 
         if let Some((group_id, artifact_id)) = parse_metadata_path(path) {
+            // Remote members the GA pass found unavailable in THIS request
+            // (#5673). The plugin-prefix pass below fetches the same path
+            // from the same upstreams, so asking them again only doubles the
+            // outage latency (2x the connect timeout) before the 503.
+            let mut unavailable_members: std::collections::HashSet<uuid::Uuid> =
+                std::collections::HashSet::new();
             let cache_key: VirtualMetadataCacheKey =
                 (repo.id, group_id.clone(), artifact_id.clone());
+            // Before the members' gate state is read (#6345).
+            let merge_epoch = virtual_metadata_epoch();
 
             // Consult the GA-level merge cache before iterating members (#2302).
             // A hit — including a definitive `Some(None)` empty-merge — skips the
@@ -2976,23 +3680,37 @@ async fn fetch_maven_metadata_bytes(
                             futures::future::join_all(chunk.iter().map(|member| async {
                                 if member.repo_type == RepositoryType::Remote {
                                     // #4702: each Remote member's own age gate.
-                                    fetch_remote_member_metadata_gated(state, member, path).await
+                                    fetch_remote_member_metadata_gated(state, member, path, probe)
+                                        .await
                                 } else {
-                                    Ok(generate_metadata_for_artifact(
-                                        &state.db,
-                                        member.id,
-                                        &group_id,
-                                        &artifact_id,
-                                    )
-                                    .await
-                                    .ok())
+                                    Ok((
+                                        MemberMetadata::from_doc(
+                                            generate_metadata_for_artifact(
+                                                &state.db,
+                                                member.id,
+                                                &group_id,
+                                                &artifact_id,
+                                            )
+                                            .await
+                                            .ok(),
+                                        ),
+                                        false,
+                                    ))
                                 }
                             }))
                             .await;
-                        // A member that missed the deadline fails the merge
-                        // (#4508); nothing is cached for it.
+                        // A member that missed the deadline is unavailable
+                        // like any other that could not answer (#5621); only
+                        // the age-gate filter can fail the merge here.
                         let member_docs = member_docs.into_iter().collect::<Result<Vec<_>, _>>()?;
-                        for xml in member_docs.into_iter().flatten() {
+                        for (member, (doc, dating)) in chunk.iter().zip(member_docs) {
+                            marks.dating |= dating;
+                            if doc == MemberMetadata::Unavailable {
+                                unavailable_members.insert(member.id);
+                            }
+                            let Some(xml) = marks.note(member, doc) else {
+                                continue;
+                            };
                             if let Some(ts) =
                                 crate::formats::maven::parse_metadata_last_updated(&xml)
                             {
@@ -3037,17 +3755,22 @@ async fn fetch_maven_metadata_bytes(
                         Some(Bytes::from(xml))
                     };
 
-                    if merge_cacheable {
-                        VIRTUAL_MAVEN_METADATA_CACHE
-                            .insert(cache_key, merged.clone())
-                            .await;
+                    // A merge built without a member that could not answer is
+                    // not the complete answer (#5621): caching it would keep
+                    // answering without that member's versions (or with "no
+                    // versions") for 60 s after the member is back. A merge
+                    // from a stale member body is not kept either (#5616).
+                    // Nor a checksum request's merge, which dated nothing
+                    // (#6284).
+                    if probe && merge_cacheable && marks.cacheable() {
+                        keep_virtual_metadata_merge(cache_key, merged.clone(), merge_epoch).await;
                     }
                     merged
                 }
             };
 
             if let Some(xml) = ga_merge {
-                return Ok(xml);
+                return serve_maven_virtual_merge(state, repo.id, xml, marks).await;
             }
 
             // Group-level plugin-prefix metadata (#1595). A path like
@@ -3066,20 +3789,26 @@ async fn fetch_maven_metadata_bytes(
                     // Stored-document read: repo-scoped key first, then the
                     // attribution-gated legacy flat key (#2624, #2504, #2574);
                     // see `read_member_stored_metadata`.
-                    if member.repo_type == RepositoryType::Remote {
+                    if unavailable_members.contains(&member.id) {
+                        // Already unavailable this request (#5673); the GA
+                        // pass recorded it in `marks`.
+                        MemberMetadata::Unavailable
+                    } else if member.repo_type == RepositoryType::Remote {
                         fetch_remote_member_metadata(state, member, path).await
                     } else {
-                        Ok(read_member_stored_metadata(state, member, path).await)
+                        MemberMetadata::from_doc(
+                            read_member_stored_metadata(state, member, path).await,
+                        )
                     }
                 }))
                 .await;
-                for doc in batch {
-                    member_docs.extend(doc?);
+                for (member, doc) in chunk.iter().zip(batch) {
+                    member_docs.extend(marks.note(member, doc));
                 }
             }
 
             if let Some(xml) = crate::formats::maven::merge_plugin_prefix_metadata(&member_docs) {
-                return Ok(Bytes::from(xml));
+                return serve_maven_virtual_merge(state, repo.id, Bytes::from(xml), marks).await;
             }
         }
 
@@ -3096,11 +3825,11 @@ async fn fetch_maven_metadata_bytes(
             for chunk in members.chunks(proxy_helpers::MAX_VIRTUAL_FANOUT) {
                 let per_member = futures::future::join_all(chunk.iter().map(|member| async {
                     let mut entries: Vec<SnapshotEntry> = Vec::new();
+                    let mut answer = MemberMetadata::Miss;
                     if member.repo_type == RepositoryType::Remote {
-                        if let Some(xml_str) =
-                            fetch_remote_member_metadata(state, member, path).await?
-                        {
-                            entries.extend(parse_snapshot_versions_xml(&xml_str));
+                        answer = fetch_remote_member_metadata(state, member, path).await;
+                        if let MemberMetadata::Doc { xml, .. } = &answer {
+                            entries.extend(parse_snapshot_versions_xml(xml));
                         }
                     } else {
                         // Stored-document read: repo-scoped key first, then the
@@ -3123,11 +3852,14 @@ async fn fetch_maven_metadata_bytes(
                             .await,
                         );
                     }
-                    Ok::<_, Response>(entries)
+                    (entries, answer)
                 }))
                 .await;
-                for entries in per_member {
-                    all_entries.extend(entries?);
+                for (member, (entries, answer)) in chunk.iter().zip(per_member) {
+                    // Notes an unavailable member or a stale body (#5621,
+                    // #5616); the entries were parsed above.
+                    let _ = marks.note(member, answer);
+                    all_entries.extend(entries);
                 }
             }
 
@@ -3135,12 +3867,13 @@ async fn fetch_maven_metadata_bytes(
                 if let Some(xml) =
                     generate_snapshot_metadata_xml(&group_id, &artifact_id, &version, &all_entries)
                 {
-                    return Ok(Bytes::from(xml));
+                    return serve_maven_virtual_merge(state, repo.id, Bytes::from(xml), marks)
+                        .await;
                 }
             }
         }
 
-        return Err(AppError::NotFound("Metadata not found".to_string()).into_response());
+        return Err(virtual_metadata_not_found(marks.is_partial()));
     }
 
     // Local/Staging repos: try stored metadata file, then dynamic generation.
@@ -3165,7 +3898,7 @@ async fn fetch_maven_metadata_bytes(
         path,
     ) {
         if let Ok(content) = storage.get(&scoped_key).await {
-            return Ok(content);
+            return Ok((content, marks));
         }
     }
     let meta_storage_key = format!("maven/{}", path);
@@ -3178,7 +3911,7 @@ async fn fetch_maven_metadata_bytes(
     .await
     {
         if let Ok(content) = storage.get(&meta_storage_key).await {
-            return Ok(content);
+            return Ok((content, marks));
         }
     }
 
@@ -3186,7 +3919,7 @@ async fn fetch_maven_metadata_bytes(
         if let Ok(xml) =
             generate_metadata_for_artifact(&state.db, repo.id, &group_id, &artifact_id).await
         {
-            return Ok(Bytes::from(xml));
+            return Ok((Bytes::from(xml), marks));
         }
     }
 
@@ -3196,7 +3929,7 @@ async fn fetch_maven_metadata_bytes(
         if let Some(xml) =
             generate_snapshot_metadata_xml(&group_id, &artifact_id, &version, &entries)
         {
-            return Ok(Bytes::from(xml));
+            return Ok((Bytes::from(xml), marks));
         }
     }
 
@@ -3207,14 +3940,16 @@ const MAVEN_PREFIXES_PATH: &str = ".meta/prefixes.txt";
 
 /// Fetch and parse one virtual member's `.meta/prefixes.txt`.
 ///
-/// `Ok(Some(lines))`: member answered with a valid `2.0` body.
-/// `Ok(None)`: member answered 404 — it genuinely publishes no prefixes file,
-/// contributes nothing to the union, and that's fine (#3382 review finding 2).
-/// `Err`: anything else — timeout, 5xx, non-UTF8, or the upstream's own
-/// `@ unsupported` marker (RRF's "I can't answer", not "I have nothing" —
-/// finding 2 and finding 10's "turns 'I can't answer' into 'I have nothing'"
-/// are the same bug). The full set can't be determined, so the caller must
-/// bail rather than publish a partial union.
+/// `Ok(lines)`: member answered with a valid `2.0` body.
+/// `Err`: the union cannot be completed. That is the member having no
+/// upstream/proxy configured, answering 404, timing out, answering 5xx or
+/// non-UTF8, or carrying the upstream's own `@ unsupported` marker (RRF's "I
+/// can't answer", not "I have nothing" — #3382 findings 2 and 10). A 404 is
+/// included because a Remote that publishes no prefix file can serve ANY
+/// groupId: its contribution is unknowable, not empty, and merging the other
+/// members alone would publish an allowlist that denies everything behind it
+/// (#5743). In every case the caller must bail rather than publish a partial
+/// union.
 ///
 /// Caps the buffer at [`proxy_helpers::DEFAULT_METADATA_MAX_BYTES`] (8 MiB),
 /// not the artifact-sized [`proxy_helpers::LARGE_METADATA_MAX_BYTES`] (128
@@ -3223,7 +3958,7 @@ const MAVEN_PREFIXES_PATH: &str = ".meta/prefixes.txt";
 async fn fetch_remote_member_prefixes(
     state: &SharedState,
     member: &crate::models::repository::Repository,
-) -> Result<Option<Vec<String>>, Response> {
+) -> Result<Vec<String>, Response> {
     let unavailable =
         || AppError::NotFound("Prefix file not available".to_string()).into_response();
     let upstream_url = member.upstream_url.as_deref().ok_or_else(unavailable)?;
@@ -3245,11 +3980,11 @@ async fn fetch_remote_member_prefixes(
     match fetched {
         Ok((content, _, _permit)) => {
             let text = std::str::from_utf8(&content).map_err(|_| unavailable())?;
-            parse_member_prefixes_body(text)
-                .map(Some)
-                .ok_or_else(unavailable)
+            parse_member_prefixes_body(text).ok_or_else(unavailable)
         }
-        Err(resp) if resp.status() == StatusCode::NOT_FOUND => Ok(None),
+        // A 404 used to read as "contributes nothing". It does not: bail with
+        // the member's response, exactly like any other member failure, so the
+        // virtual answers 404 and Maven Resolver does not filter (#5743).
         Err(resp) => Err(resp),
     }
 }
@@ -3300,10 +4035,12 @@ fn parse_prefixes_lines(text: &str) -> Vec<String> {
 
 /// The three ways [`fetch_maven_prefixes_bytes_uncached`] fails.
 enum PrefixesError {
-    /// Locally-decided "no complete answer" (unknown repo_type, or an
-    /// upstream/remote-member unavailability that leaves the virtual union
-    /// incomplete). NOT an empty-but-complete set — that's `Ok` with a
-    /// header-only body. Cacheable.
+    /// Locally-decided "no complete answer" (unknown repo_type, or the
+    /// fail-closed Virtual-member guard), or a complete set that is empty
+    /// (#5668). A Remote member that cannot answer — including one whose
+    /// upstream answers 404 (#5743) — passes its own `Response` through as
+    /// `Proxied` instead, so it is not cached. Cacheable: a publish
+    /// invalidates the entry.
     NotFound(String),
     /// A DB error from `collect_local_group_prefixes`. `sqlx::Error` isn't
     /// `Clone`, so it's stringified at the call site — the same information
@@ -3413,12 +4150,14 @@ async fn fetch_maven_prefixes_bytes(
 /// the union of members' prefixes (Local/Staging members generated from
 /// stored groupIds, Remote members proxied) and refuse to publish a partial
 /// union (#3382 review findings 2/3); Local/Staging repos generate it from
-/// their own stored groupIds. An unrecognized `repo_type` fails closed
-/// (finding 4) instead of falling through to the hosted generator. A
-/// COMPLETE-but-empty set (a hosted repo with no artifacts yet, or a virtual
-/// whose members all confirmably contributed nothing) is still a real
-/// header-only 200 — 404 is reserved for the INCOMPLETE case, where the full
-/// set could not be determined at all.
+/// their own stored groupIds. A Remote member that publishes no prefix file
+/// can serve any groupId, so its absence makes the union unknowable too and
+/// the virtual bails rather than list the other members alone (#5743). An
+/// unrecognized `repo_type` fails closed (finding 4) instead of falling
+/// through to the hosted generator. A COMPLETE-but-empty set (a hosted repo
+/// with no artifacts yet, or a virtual whose members all confirmably
+/// contributed nothing) is 404 as well, since a header-only file denies every
+/// path (#5668); see [`prefixes_or_not_published`].
 async fn fetch_maven_prefixes_bytes_uncached(
     state: &SharedState,
     repo: &RepoInfo,
@@ -3474,43 +4213,81 @@ async fn fetch_maven_prefixes_bytes_uncached(
                         )),
                         _ => collect_local_group_prefixes(&state.db, member.id)
                             .await
-                            .map(Some)
                             .map_err(|e| PrefixesError::Db(e.to_string())),
                     }
                 }))
                 .await;
                 for result in batch {
-                    // A member that ERRORED (unknown/timeout/`@ unsupported`)
-                    // already returned `Err` above and bailed the whole merge
-                    // via `?` — this loop only ever sees confirmed
-                    // contributions, including a confirmed-empty one, so an
-                    // empty `prefixes` here means the union is COMPLETE and
-                    // genuinely has nothing, not that it's incomplete.
-                    if let Some(lines) = result? {
-                        prefixes.extend(lines);
-                    }
+                    // A member that could not answer (unknown/timeout/5xx/
+                    // `@ unsupported`/404) already returned `Err` above and
+                    // bailed the whole merge via `?` — this loop only ever
+                    // sees members that confirmed their contribution,
+                    // including a hosted member that confirmed it has none,
+                    // so an empty `prefixes` here means the union is COMPLETE
+                    // and genuinely has nothing, not that it's incomplete.
+                    prefixes.extend(result?);
                 }
             }
-            // A complete-but-empty union is a real (if unfiltering) answer —
-            // header-only 200, not 404. 404 is reserved for the INCOMPLETE
-            // case above, where the full set genuinely could not be
-            // determined.
-            Ok(Bytes::from(MavenHandler::generate_prefixes_txt(prefixes)))
+            // A complete-but-empty union is 404 too (#5668): a header-only
+            // file is an allowlist with nothing on it, see
+            // `prefixes_or_not_published`.
+            prefixes_or_not_published(prefixes)
         }
         Some(RepositoryType::Local) | Some(RepositoryType::Staging) => {
             let prefixes = collect_local_group_prefixes(&state.db, repo.id)
                 .await
                 .map_err(|e| PrefixesError::Db(e.to_string()))?;
             // A hosted repo's set is always complete (there's no "unknown
-            // member" case), so an empty set is a real header-only 200, not
-            // 404 — a new repo with zero artifacts genuinely filters nothing
-            // yet.
-            Ok(Bytes::from(MavenHandler::generate_prefixes_txt(prefixes)))
+            // member" case), but an empty one is still 404 (#5668).
+            prefixes_or_not_published(prefixes)
         }
         None => Err(PrefixesError::NotFound(
             "Repository type not recognized".to_string(),
         )),
     }
+}
+
+/// The prefix file for a COMPLETE set of group prefixes, or 404 when the set
+/// is empty (#5668).
+///
+/// Maven Resolver reads a prefix file as an allowlist: a header-only file
+/// ("Loaded 0 auto-discovered prefixes") denies every path, so a client that
+/// fetched it from a new, empty repository then refused to read the
+/// SNAPSHOT `maven-metadata.xml` it had just deployed ("the prefixes file
+/// appears stale") and restarted the build number at 1 on every deploy. It
+/// also keeps the file for a day. A 404 is the "no prefix file" answer: the
+/// client does not filter this repository, which is right until a groupId
+/// exists. The first publish invalidates [`MAVEN_PREFIXES_CACHE`], so the
+/// next GET serves the real file.
+fn prefixes_or_not_published(prefixes: Vec<String>) -> Result<Bytes, PrefixesError> {
+    let file = MavenHandler::generate_prefixes_txt(prefixes);
+    if parse_prefixes_lines(&file).is_empty() {
+        return Err(PrefixesError::NotFound(
+            "No prefix file: the repository has no groupIds yet".to_string(),
+        ));
+    }
+    Ok(Bytes::from(file))
+}
+
+/// [`fetch_maven_prefixes_bytes`] for the GET handler: a 404 carries
+/// `Cache-Control: no-store` so neither a client nor a shared cache keeps
+/// "no prefix file" past the first publish (#5668).
+async fn serve_maven_prefixes_bytes(
+    state: &SharedState,
+    repo: &RepoInfo,
+    auth: Option<&AuthExtension>,
+) -> Result<Bytes, Response> {
+    fetch_maven_prefixes_bytes(state, repo, auth)
+        .await
+        .map_err(|mut resp| {
+            if resp.status() == StatusCode::NOT_FOUND {
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+            }
+            resp
+        })
 }
 
 /// Distinct groupIds stored in `repo_id`, rendered as prefix paths
@@ -3689,12 +4466,40 @@ async fn load_maven_metadata_entry(
     }))
 }
 
+/// Whether `repository_id` holds a soft-deleted `artifacts` row at `path`.
+///
+/// The legacy flat-key fallbacks read a bare `maven/{path}` object when no
+/// LIVE row describes the path. That is meant for pre-catalog data. A
+/// soft-deleted row is different: the artifact was withdrawn and its bytes
+/// remain in storage only for the trash/restore window, so serving them would
+/// resurrect the deletion until the purge (#5773). Filesystem backends made
+/// that reachable for every reader — `flat_key_readable` short-circuits to
+/// `true` there — and on cloud backends a soft-deleted key stays attributed
+/// to its repository.
+///
+/// A query failure reports `true` (fail closed), like `flat_key_readable`, so
+/// an unreadable catalog never re-exposes withdrawn bytes.
+async fn soft_deleted_row_exists(db: &PgPool, repository_id: Uuid, path: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM artifacts \
+           WHERE repository_id = $1 AND path = $2 AND is_deleted = true \
+         )",
+    )
+    .bind(repository_id)
+    .bind(path)
+    .fetch_one(db)
+    .await
+    .unwrap_or(true)
+}
+
 async fn serve_artifact(
     state: &SharedState,
     repo: &RepoInfo,
     repo_key: &str,
     path: &str,
     auth: Option<&AuthExtension>,
+    request_headers: &HeaderMap,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
     // Only a HOSTED repo owns rows in the `artifacts` table. Remote (proxy)
@@ -3748,6 +4553,11 @@ async fn serve_artifact(
                     )
                     .await
                     .map_err(|e| e.into_response())?;
+                    if let Some(not_modified) =
+                        hosted_artifact_not_modified(request_headers, &resolved.checksum_sha256)
+                    {
+                        return Ok(not_modified);
+                    }
                     let storage = state
                         .storage_for_repo(&repo.storage_location())
                         .map_err(|e| e.into_response())?;
@@ -3761,6 +4571,7 @@ async fn serve_artifact(
                         path,
                         &resolved.storage_key,
                         resolved.id,
+                        resolved.size_bytes,
                         ctx,
                     )
                     .await
@@ -3772,15 +4583,23 @@ async fn serve_artifact(
                         .get(&resolved.storage_key)
                         .await
                         .map_err(map_storage_err)?;
+                    // #4989: verified against the resolved row (#4323).
+                    crate::storage::verify::verify_stored_bytes(
+                        &content,
+                        &resolved.checksum_sha256,
+                        &resolved.path,
+                        resolved.size_bytes,
+                        || format!("{repo_key}/{}", resolved.path),
+                    )?;
 
-                    let ct = content_type_for_path(path);
-                    return Ok(Response::builder()
-                        .status(StatusCode::OK)
-                        .header(CONTENT_TYPE, ct)
-                        .header(CONTENT_LENGTH, content.len().to_string())
-                        .header("X-Checksum-SHA256", &resolved.checksum_sha256)
-                        .body(Body::from(content))
-                        .unwrap());
+                    let headers = hosted_artifact_headers(
+                        path,
+                        content.len() as i64,
+                        &resolved.checksum_sha256,
+                        None,
+                        None,
+                    );
+                    return Ok((StatusCode::OK, headers, Body::from(content)).into_response());
                 }
                 None
             }
@@ -4042,10 +4861,12 @@ async fn serve_artifact(
                     // policy block ends the walk where any other failure moves
                     // on to the next member.
                     let local_fetch = &local_fetch;
-                    let resolve_run = |run: Vec<crate::models::repository::Repository>| async move {
+                    let resolve_run = |run: Vec<crate::models::repository::Repository>,
+                                       fallback| async move {
                         let members = run.clone();
                         match proxy_helpers::resolve_virtual_download_from_members_with_origin(
                             run,
+                            fallback,
                             proxy_for_virtual,
                             path,
                             Some(ctx),
@@ -4099,9 +4920,13 @@ async fn serve_artifact(
                     }
                 }
 
+                // #5810: the virtual's member-fallback policy (the scan walk
+                // above reads its own only when it walks).
+                let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
                 let resolved_from = members.clone();
                 let served = match proxy_helpers::resolve_virtual_download_from_members_with_origin(
                     members,
+                    fallback,
                     proxy_for_virtual,
                     path,
                     Some(ctx),
@@ -4181,6 +5006,11 @@ async fn serve_artifact(
             let legacy_storage_key = format!("maven/{}", path);
             if (repo.repo_type == RepositoryType::Local
                 || repo.repo_type == RepositoryType::Staging)
+                // #5773: a soft-deleted row tombstones the path. The object is
+                // still in storage for the trash/restore window, but the
+                // deletion must hold on every read route, so the legacy
+                // fallback serves only objects the catalog has never seen.
+                && !soft_deleted_row_exists(&state.db, repo.id, path).await
                 && crate::services::maven_flat_attribution::flat_key_readable(
                     &state.db,
                     repo.id,
@@ -4211,6 +5041,12 @@ async fn serve_artifact(
         .await
         .map_err(|e| e.into_response())?;
 
+    if let Some(not_modified) =
+        hosted_artifact_not_modified(request_headers, &artifact.checksum_sha256)
+    {
+        return Ok(not_modified);
+    }
+
     let storage = state
         .storage_for_repo(&repo.storage_location())
         .map_err(|e| e.into_response())?;
@@ -4226,6 +5062,7 @@ async fn serve_artifact(
         path,
         &artifact.storage_key,
         artifact.id,
+        artifact.size_bytes,
         ctx,
     )
     .await
@@ -4237,25 +5074,93 @@ async fn serve_artifact(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(map_storage_err)?;
+    // #4989: verify the stored bytes against the row (#4323).
+    let stream = crate::storage::verify::verify_row_serve(
+        stream,
+        &artifact.checksum_sha256,
+        &artifact.path,
+        artifact.size_bytes,
+        ctx.is_head,
+        || format!("{repo_key}/{}", artifact.path),
+    )
+    .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
 
-    let ct = content_type_for_path(path);
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, ct)
-        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
-        .header("X-Checksum-SHA256", &artifact.checksum_sha256);
+    let headers = hosted_artifact_headers(
+        path,
+        artifact.size_bytes,
+        &artifact.checksum_sha256,
+        artifact.checksum_md5.as_deref(),
+        artifact.checksum_sha1.as_deref(),
+    );
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
 
-    if let Some(ref md5) = artifact.checksum_md5 {
-        builder = builder.header("X-Checksum-MD5", md5);
-    }
-    if let Some(ref sha1) = artifact.checksum_sha1 {
-        builder = builder.header("X-Checksum-SHA1", sha1);
-    }
+/// `Cache-Control` of a hosted artifact. A SNAPSHOT alias can point at new
+/// bytes at any time, so a client may keep a copy but revalidates it, which
+/// the ETag makes a 304
+const HOSTED_ARTIFACT_CACHE_CONTROL: &str = "no-cache";
 
-    Ok(builder.body(Body::from_stream(stream)).unwrap())
+/// The strong ETag of a hosted artifact, its quoted SHA-256 (#5871)
+fn hosted_artifact_etag(checksum_sha256: &str) -> String {
+    format!("\"{checksum_sha256}\"")
+}
+
+/// The 304 for a hosted artifact the client already holds (#5871). Only
+/// called once the download gate passed, so a blocked artifact stays 403
+fn hosted_artifact_not_modified(
+    request_headers: &HeaderMap,
+    checksum_sha256: &str,
+) -> Option<Response> {
+    cache_headers::check_conditional_request_with(
+        request_headers,
+        &hosted_artifact_etag(checksum_sha256),
+        HOSTED_ARTIFACT_CACHE_CONTROL,
+        None,
+    )
+}
+
+/// Response headers of a hosted artifact: type, length, ETag and checksums
+fn hosted_artifact_headers(
+    path: &str,
+    size_bytes: i64,
+    checksum_sha256: &str,
+    checksum_md5: Option<&str>,
+    checksum_sha1: Option<&str>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for_path(path)),
+    );
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(size_bytes));
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(HOSTED_ARTIFACT_CACHE_CONTROL),
+    );
+    let checksums = [
+        (ETAG, Some(hosted_artifact_etag(checksum_sha256))),
+        (
+            HeaderName::from_static("x-checksum-sha256"),
+            Some(checksum_sha256.to_string()),
+        ),
+        (
+            HeaderName::from_static("x-checksum-md5"),
+            checksum_md5.map(str::to_string),
+        ),
+        (
+            HeaderName::from_static("x-checksum-sha1"),
+            checksum_sha1.map(str::to_string),
+        ),
+    ];
+    for (name, value) in checksums {
+        if let Some(value) = value.and_then(|v| HeaderValue::from_str(&v).ok()) {
+            headers.insert(name, value);
+        }
+    }
+    headers
 }
 
 /// Whether a Maven checksum (`*.md5` / `*.sha1`) for an artifact should be
@@ -4445,6 +5350,9 @@ fn should_enqueue_maven_sync_tasks(headers: &HeaderMap) -> bool {
     !super::is_replication_request(headers)
 }
 
+/// Lock-name namespace of [`lock_maven_publish_key`].
+const MAVEN_PUBLISH_LOCK_NAMESPACE: &str = "maven-publish";
+
 /// Take the transaction-scoped lock that serialises every decision about the
 /// object at one hosted Maven storage key (#4837).
 ///
@@ -4462,18 +5370,14 @@ async fn lock_maven_publish_key(
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<(), sqlx::Error> {
-    let scope = if crate::storage::registry::backend_is_repo_isolated(storage_backend) {
-        repository_id.to_string()
-    } else {
-        String::new()
-    };
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!(
-            "maven-publish\u{1f}{storage_backend}\u{1f}{scope}\u{1f}{storage_key}"
-        ))
-        .execute(conn)
-        .await?;
-    Ok(())
+    super::publish_lock::lock_publish_key(
+        conn,
+        MAVEN_PUBLISH_LOCK_NAMESPACE,
+        repository_id,
+        storage_backend,
+        storage_key,
+    )
+    .await
 }
 
 /// Discard the object a hosted Maven upload wrote when the publish it was
@@ -4533,21 +5437,12 @@ async fn discard_failed_maven_publish(
         lock_maven_publish_key(&mut tx, repository_id, storage_backend, storage_key)
             .await
             .map_err(|e| e.to_string())?;
-        // On a repo-isolated backend the same key string in another
-        // repository is a different object, so only this repository's rows
-        // count there. On a shared namespace any live row naming the key
-        // shares the object.
-        let still_published = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM artifacts \
-             WHERE storage_key = $1 AND is_deleted = false \
-               AND (repository_id = $2 OR NOT $3))",
-        )
-        .bind(storage_key)
-        .bind(repository_id)
-        .bind(crate::storage::registry::backend_is_repo_isolated(
+        let still_published = super::publish_lock::object_still_published(
+            &mut tx,
+            repository_id,
             storage_backend,
-        ))
-        .fetch_one(&mut *tx)
+            storage_key,
+        )
         .await
         .map_err(|e| e.to_string())?;
         if still_published {
@@ -4675,7 +5570,36 @@ async fn upload(
     // If this is a checksum file (.sha1, .md5, .sha256), just store it and return.
     // These row-less puts create no artifact row, so attribution is committed
     // here -- only after the object bytes are durably written (#2574, V3b).
-    if parse_checksum_path(&path).is_some() {
+    if let Some((base_path, checksum_type)) = parse_checksum_path(&path) {
+        // #5665: a sidecar of a stored artifact is held to that artifact's
+        // rules: immutable once its release coordinate is published, and
+        // never allowed to name a digest the stored bytes do not have.
+        match check_checksum_sidecar_upload(
+            &state.db,
+            storage.as_ref(),
+            &staged,
+            repo.id,
+            &storage_key,
+            base_path,
+            checksum_type,
+        )
+        .await
+        {
+            Ok(SidecarUpload::Store) => {}
+            // #5678: a retried PUT of the value already stored is a success,
+            // not a conflict, and leaves the stored bytes untouched.
+            Ok(SidecarUpload::AlreadyStored) => {
+                staged.discard().await;
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from("OK"))
+                    .unwrap());
+            }
+            Err(refusal) => {
+                staged.discard().await;
+                return Err(refusal);
+            }
+        }
         // Atomically claim the flat key BEFORE writing its bytes: exactly one
         // concurrent first-publisher wins, the rest are refused, so the stored
         // bytes and the attributed owner can never disagree (#2586). Release the
@@ -4722,7 +5646,9 @@ async fn upload(
     // regenerated that way (it is the only copy of the prefix mapping), so it
     // takes the normal row-and-push path below.
     if MavenHandler::is_metadata(&path) {
-        if let Some(document) = staged_plugin_prefix_document(&staged, storage.as_ref()).await? {
+        if let Some(document) =
+            staged_plugin_prefix_document(&path, &staged, storage.as_ref()).await?
+        {
             let published = publish_plugin_prefix_metadata(
                 &state,
                 &repo,
@@ -5077,6 +6003,7 @@ async fn upload(
     crate::services::package_service::register_published_package_with_metadata(
         &state.db,
         &state.event_bus,
+        crate::services::package_service::PublishedArtifact::new(artifact_id, user_id),
         repo.id,
         &package_name,
         &coords.version,
@@ -5139,6 +6066,195 @@ async fn upload(
         .unwrap())
 }
 
+/// Largest body a checksum sidecar upload may carry: a SHA-512 hex digest
+/// plus an `md5sum`-style filename field fits with room to spare.
+const MAX_CHECKSUM_SIDECAR_BYTES: i64 = 4 * 1024;
+
+/// The digest a checksum sidecar body names: its first whitespace-separated
+/// token, lowercased, when that token is hex. Sidecars are either the bare
+/// digest or the two-field `<hex>  <filename>` form.
+fn sidecar_digest_token(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let token = text.split_whitespace().next()?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
+/// Gate a `.md5`/`.sha1`/`.sha256`/`.sha512` sidecar upload on the artifact
+/// it describes (#5665). Before this the sidecar was stored with no check at
+/// all, so a writer could replace the `.sha1` of a released jar the jar's own
+/// PUT refuses with 409, and the hosted repository served the forged value.
+///
+/// * No live artifact row at `base_path` (a `maven-metadata.xml` sidecar, or
+///   a sidecar sent before its file): stored as before; there is nothing to
+///   hold it to.
+/// * The base is a release coordinate and a sidecar is already stored at
+///   `storage_key` (#5678): the same value again is [`SidecarUpload::AlreadyStored`]
+///   (a retried PUT after a lost response succeeds); the artifact's own digest
+///   replacing a stored value that does not match it is stored (a wrong
+///   sidecar uploaded before its file does not lock the release); anything
+///   else is 409, exactly what re-uploading the released file answers.
+/// * The body does not name the digest the artifact row stores for this
+///   algorithm: 400. Maven and Gradle upload each sidecar after its file, so
+///   the row is there to compare against. SHA-512 has no stored digest, so a
+///   `.sha512` naming a digest is held to a hash of the stored artifact
+///   (#5776), up to [`MAX_SHA512_ON_DEMAND_BYTES`]. Above that, or when the
+///   artifact cannot be read, it is not compared and a stored one keeps its 409.
+async fn check_checksum_sidecar_upload(
+    db: &PgPool,
+    storage: &dyn crate::storage::StorageBackend,
+    staged: &super::repositories::GenericStagedBody,
+    repo_id: Uuid,
+    storage_key: &str,
+    base_path: &str,
+    checksum_type: ChecksumType,
+) -> Result<SidecarUpload, Response> {
+    use sqlx::Row;
+
+    if MavenHandler::is_metadata(base_path) {
+        return Ok(SidecarUpload::Store);
+    }
+    let row = sqlx::query(
+        "SELECT checksum_sha256, checksum_sha1, checksum_md5, storage_key, size_bytes \
+         FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+    )
+    .bind(repo_id)
+    .bind(base_path)
+    .fetch_optional(db)
+    .await
+    .map_err(map_db_err)?;
+    let Some(row) = row else {
+        return Ok(SidecarUpload::Store);
+    };
+
+    let expected: Option<String> = match checksum_type {
+        ChecksumType::Sha256 => row.try_get("checksum_sha256").ok(),
+        ChecksumType::Sha1 => row
+            .try_get::<Option<String>, _>("checksum_sha1")
+            .ok()
+            .flatten(),
+        ChecksumType::Md5 => row
+            .try_get::<Option<String>, _>("checksum_md5")
+            .ok()
+            .flatten(),
+        ChecksumType::Sha512 => None,
+    };
+    let mut expected = expected.map(|e| e.trim().to_ascii_lowercase());
+    let suffix = checksum_suffix(checksum_type);
+    let uploaded = if staged.size_bytes() <= MAX_CHECKSUM_SIDECAR_BYTES {
+        let body = staged
+            .read_all(storage)
+            .await
+            .map_err(|e| e.into_response())?;
+        sidecar_digest_token(&body)
+    } else {
+        None
+    };
+    // Hashed at most once, and only once an upload names a digest to compare
+    let mut sha512_pending = matches!(checksum_type, ChecksumType::Sha512) && uploaded.is_some();
+
+    if !crate::services::cache_classifier::maven_coordinate_is_republishable(base_path)
+        && storage
+            .exists(storage_key)
+            .await
+            .map_err(|e| e.into_response())?
+    {
+        let stored = read_stored_sidecar_token(storage, storage_key).await;
+        if uploaded.is_some() && uploaded == stored {
+            return Ok(SidecarUpload::AlreadyStored);
+        }
+        if std::mem::take(&mut sha512_pending) {
+            expected = stored_artifact_sha512(storage, &row).await;
+        }
+        let corrects_stored = expected.is_some() && uploaded == expected && stored != expected;
+        if !corrects_stored {
+            return Err(AppError::Conflict(format!(
+                "Checksum for released artifact '{base_path}' already exists \
+                 with a different value"
+            ))
+            .into_response());
+        }
+    }
+
+    if sha512_pending {
+        expected = stored_artifact_sha512(storage, &row).await;
+    }
+    let Some(expected) = expected else {
+        return Ok(SidecarUpload::Store);
+    };
+    if uploaded.as_deref() != Some(expected.as_str()) {
+        return Err(AppError::Validation(format!(
+            "Checksum mismatch: the uploaded .{suffix} does not match the {suffix} \
+             of the stored artifact '{base_path}'"
+        ))
+        .into_response());
+    }
+    Ok(SidecarUpload::Store)
+}
+
+/// Largest artifact a `.sha512` upload is checked against by hashing it (#5776)
+const MAX_SHA512_ON_DEMAND_BYTES: i64 = 512 * 1024 * 1024;
+
+/// SHA-512 of the stored artifact behind a sidecar's `artifacts` row, `None`
+/// when it is over [`MAX_SHA512_ON_DEMAND_BYTES`] or cannot be read
+async fn stored_artifact_sha512(
+    storage: &dyn crate::storage::StorageBackend,
+    row: &sqlx::postgres::PgRow,
+) -> Option<String> {
+    use sqlx::Row;
+
+    let size: i64 = row.try_get("size_bytes").ok()?;
+    if size > MAX_SHA512_ON_DEMAND_BYTES {
+        return None;
+    }
+    let key: String = row.try_get("storage_key").ok()?;
+    let mut stream = storage.get_stream(&key).await.ok()?;
+    let mut hasher = sha2::Sha512::new();
+    let mut read = 0usize;
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        let chunk = chunk.ok()?;
+        read += chunk.len();
+        if read as i64 > MAX_SHA512_ON_DEMAND_BYTES {
+            return None;
+        }
+        hasher.update(&chunk);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// What [`check_checksum_sidecar_upload`] decided for an allowed upload.
+#[derive(Debug, PartialEq, Eq)]
+enum SidecarUpload {
+    /// Write the uploaded sidecar.
+    Store,
+    /// The stored sidecar already names the uploaded digest: answer success
+    /// without rewriting it (#5678).
+    AlreadyStored,
+}
+
+/// The digest token of the sidecar stored at `storage_key`, `None` when it
+/// cannot be read, is not a hex digest, or is larger than any real sidecar.
+/// `None` never matches an upload, so an unreadable stored sidecar keeps the
+/// release's 409 (fail closed) rather than being treated as identical.
+async fn read_stored_sidecar_token(
+    storage: &dyn crate::storage::StorageBackend,
+    storage_key: &str,
+) -> Option<String> {
+    let limit = MAX_CHECKSUM_SIDECAR_BYTES as u64;
+    if let Ok(Some(size)) = storage.stored_size(storage_key).await {
+        if size > limit {
+            return None;
+        }
+    }
+    let body = storage.get(storage_key).await.ok()?;
+    if body.len() as u64 > limit {
+        return None;
+    }
+    sidecar_digest_token(&body)
+}
+
 /// Bound on the maven-metadata.xml body inspected for plugin-prefix entries.
 /// Real prefix documents are a few KiB; anything larger is treated as an
 /// artifact-level version index and stored row-less as before.
@@ -5147,11 +6263,17 @@ const MAX_PLUGIN_PREFIX_METADATA_DETECT_BYTES: i64 = 8 * 1024 * 1024;
 /// The staged body when it is a group-level plugin-prefix `maven-metadata.xml`
 /// (`<plugins>`), else `None` (#4916). The body is read from wherever it was
 /// staged, local scratch or the repository's own backend.
+///
+/// Only a group-level path qualifies (#5693): a version-level
+/// `maven-metadata.xml` is never a plugin-prefix mapping whatever its body.
 async fn staged_plugin_prefix_document(
+    path: &str,
     staged: &super::repositories::GenericStagedBody,
     storage: &dyn crate::storage::StorageBackend,
 ) -> Result<Option<Bytes>, Response> {
-    if staged.size_bytes() > MAX_PLUGIN_PREFIX_METADATA_DETECT_BYTES {
+    if !crate::formats::maven::is_group_level_metadata_path(path)
+        || staged.size_bytes() > MAX_PLUGIN_PREFIX_METADATA_DETECT_BYTES
+    {
         return Ok(None);
     }
     let bytes = staged.read_all(storage).await.map_err(map_storage_err)?;
@@ -5395,7 +6517,7 @@ async fn publish_plugin_prefix_metadata(
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6784,6 +7906,68 @@ mod tests {
         assert!(xml.contains("<value>1.0-20260702.120000-1</value>"));
     }
 
+    /// #5573: a Maven publish's `artifact.uploaded` event names the row the
+    /// PUT wrote, as the handler holds it. It used to re-select the newest
+    /// live row with the same `(repository_id, checksum_sha256)`: a query no
+    /// index serves (the top database cost of a busy hosted Maven repository)
+    /// that names another file when the repository already holds the same
+    /// bytes at a different path with a later `created_at`.
+    #[tokio::test]
+    async fn publish_event_names_the_written_row_not_a_checksum_twin_5573() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let body = bytes::Bytes::from_static(b"ak-5573 shared jar bytes");
+        let checksum = format!("{:x}", Sha256::digest(&body));
+        // The same bytes, already live at another coordinate and ordered
+        // after the row the PUT is about to write.
+        let twin: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, created_at) \
+             VALUES ($1, 'org/example/ak5573/twin/1.0/twin-1.0.jar', 'twin', '1.0', $2, $3, \
+                     'application/java-archive', 'ak5573-twin', NOW() + INTERVAL '1 hour') \
+             RETURNING id",
+        )
+        .bind(fx.repo_id)
+        .bind(body.len() as i64)
+        .bind(&checksum)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("seed the checksum twin");
+
+        let path = "org/example/ak5573/lib/1.0/lib-1.0.jar";
+        let mut events = fx.state.event_bus.subscribe();
+        let (status, response) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::put(format!("/{}/{path}", fx.repo_key), body),
+        )
+        .await;
+        let written = tdh::artifact_id_at(&fx.pool, fx.repo_id, path).await;
+        let uploaded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| e.event_type == "artifact.uploaded")
+            .collect();
+        fx.teardown().await;
+
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "Maven PUT must create {path}; body={}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_ne!(written, twin);
+        assert_eq!(uploaded.len(), 1, "exactly one event: {uploaded:?}");
+        assert_eq!(
+            uploaded[0].entity_id,
+            written.to_string(),
+            "the event must name the row the PUT wrote, not the checksum twin {twin}"
+        );
+        assert_eq!(uploaded[0].repository_id, Some(fx.repo_id));
+        assert_eq!(uploaded[0].actor, Some(fx.user_id.to_string()));
+    }
+
     /// #4889 decision: a client-deployed `maven-metadata.xml` stays row-less
     /// and is never queued to push peers. Only the versioned files travel; the
     /// peer regenerates its metadata from those rows (see the snapshot test
@@ -6925,6 +8109,89 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&get_body).contains("<prefix>example</prefix>"),
             "the stored mapping must still be served at its original path"
+        );
+    }
+
+    /// #5693: plugin-prefix detection must not reclassify an artifact-level
+    /// or version-level `maven-metadata.xml` whose body happens to contain a
+    /// `<plugins>` block. Both stay row-less version indexes (the #4889
+    /// decision), are not queued to push peers, and are still served at
+    /// their path. The group-level control is
+    /// `plugin_prefix_metadata_is_pushed_4916`.
+    #[tokio::test]
+    async fn artifact_level_metadata_with_plugins_stays_row_less_5693() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let peer_id = tdh::subscribe_push_peer(&fx.pool, fx.repo_id, "maven-5693").await;
+        let router = fx.router_with_auth(super::router());
+        let jar = "com/x/lib/1.0/lib-1.0.jar";
+        let artifact_level = "com/x/lib/maven-metadata.xml";
+        let version_level = "com/x/lib/1.0-SNAPSHOT/maven-metadata.xml";
+        let artifact_level_xml: &[u8] = br#"<metadata>
+  <groupId>com.x</groupId>
+  <artifactId>lib</artifactId>
+  <versioning><release>1.0</release><versions><version>1.0</version></versions></versioning>
+  <plugins><plugin><prefix>marker</prefix><artifactId>marker-maven-plugin</artifactId></plugin></plugins>
+</metadata>"#;
+        // No `<versioning>`: only the path rules this one out.
+        let version_level_xml: &[u8] = br#"<metadata>
+  <plugins><plugin><prefix>marker</prefix><artifactId>marker-maven-plugin</artifactId></plugin></plugins>
+</metadata>"#;
+        let mut statuses = Vec::new();
+        for (path, body) in [
+            (artifact_level, artifact_level_xml),
+            (version_level, version_level_xml),
+            (jar, b"release jar bytes".as_slice()),
+        ] {
+            let (status, _) = tdh::send(
+                router.clone(),
+                tdh::put(
+                    format!("/{}/{}", fx.repo_key, path),
+                    bytes::Bytes::copy_from_slice(body),
+                ),
+            )
+            .await;
+            statuses.push(status);
+        }
+
+        let queued = tdh::queued_push_paths_settled(&fx.pool, peer_id, fx.repo_id, jar).await;
+        let metadata_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 \
+             AND path LIKE '%maven-metadata.xml'",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count metadata rows");
+        let (get_status, get_body) = tdh::send(
+            router,
+            tdh::get(format!("/{}/{}", fx.repo_key, version_level)),
+        )
+        .await;
+        tdh::delete_push_peer(&fx.pool, peer_id).await;
+        fx.teardown().await;
+
+        assert!(
+            statuses.iter().all(|s| *s == StatusCode::CREATED),
+            "every deploy must succeed: {statuses:?}"
+        );
+        assert_eq!(
+            metadata_rows, 0,
+            "artifact- and version-level maven-metadata.xml must stay row-less"
+        );
+        assert_eq!(
+            queued,
+            vec![jar.to_string()],
+            "only the versioned file is pushed; neither metadata file is"
+        );
+        assert_eq!(get_status, StatusCode::OK);
+        assert!(
+            String::from_utf8_lossy(&get_body).contains("<prefix>marker</prefix>"),
+            "the stored version-level document is still served at its path"
         );
     }
 
@@ -7817,6 +9084,70 @@ mod tests {
         fx.teardown().await;
     }
 
+    /// #5649 / #5650: a Maven deploy against an object store that is out of
+    /// space answers `507 STORAGE_FULL`, and against one that cannot be
+    /// reached `503 STORAGE_UNAVAILABLE` with `Retry-After`; neither body
+    /// carries the store's own error text. Before the fix both were
+    /// `500 STORAGE_ERROR`.
+    #[tokio::test]
+    async fn test_maven_put_maps_storage_full_and_outage_5650() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (user_id, username) = tdh::create_user(&pool).await;
+        tdh::grant_repo_access(&pool, repo_id, user_id).await;
+        let base = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        let path = "com/example/full5650/demo/1.0.0/demo-1.0.0.jar";
+
+        for (message, want_status, want_code) in [
+            (
+                tdh::minio_quota_exceeded_error(),
+                StatusCode::INSUFFICIENT_STORAGE,
+                "STORAGE_FULL",
+            ),
+            (
+                tdh::minio_unreachable_error(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "STORAGE_UNAVAILABLE",
+            ),
+        ] {
+            let state = tdh::route_repo_to_failing_storage(&pool, &base, repo_id, &message).await;
+            let router =
+                tdh::router_with_auth(super::router(), state, tdh::make_auth(user_id, &username));
+            let (status, body, headers) = tdh::send_with_headers(
+                router,
+                tdh::put(
+                    format!("/{repo_key}/{path}"),
+                    bytes::Bytes::from_static(b"jar-bytes-5650"),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                want_status,
+                "Maven PUT: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON error body");
+            assert_eq!(json["code"], want_code);
+            assert_eq!(
+                headers.contains_key(axum::http::header::RETRY_AFTER),
+                want_status == StatusCode::SERVICE_UNAVAILABLE,
+                "Retry-After goes on the 503 only"
+            );
+            tdh::assert_no_storage_backend_text("Maven PUT", &body);
+        }
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+    }
+
     /// #2624: on a shared cloud namespace (registered "s3" backend) Maven
     /// uploads must write REPO-SCOPED storage keys (`maven/{repo_id}/{path}`)
     /// so the same coordinate in two repositories can never collide on one
@@ -7891,9 +9222,10 @@ mod tests {
         assert_eq!(body, jar);
 
         // -- Row-less checksum sidecar: stored scoped, served via the scoped
-        //    read candidate (no attribution row needed).
+        //    read candidate (no attribution row needed). It names the jar's
+        //    real digest: a sidecar of a stored artifact must (#5665).
         let sha1_path = format!("{path}.sha1");
-        let sha1 = bytes::Bytes::from_static(b"da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        let sha1 = bytes::Bytes::from(compute_checksum(&jar, ChecksumType::Sha1));
         let (status, _) = tdh::send(
             router.clone(),
             tdh::put(format!("/{repo_key}/{sha1_path}"), sha1.clone()),
@@ -7944,7 +9276,7 @@ mod tests {
     /// runs `body` (PL/pgSQL statements) for rows whose metadata mentions
     /// `artifact_id`, so a test can fail or delay the ledger write of exactly
     /// one coordinate without touching any other test sharing the database
-    /// (#4837). Returns the SQL that removes it again.
+    /// (#4837). Returns the trigger's name, which is also its function's.
     async fn install_maven_metadata_fault_4837(
         pool: &sqlx::PgPool,
         suffix: &str,
@@ -7970,42 +9302,28 @@ mod tests {
         .execute(pool)
         .await
         .expect("create fault trigger");
-        format!(
-            "DROP TRIGGER IF EXISTS {func} ON artifact_metadata; DROP FUNCTION IF EXISTS {func}()"
-        )
+        func
     }
 
     /// Install a BEFORE INSERT OR UPDATE trigger on `artifacts` that runs
     /// `body` for the row whose SHA-256 is `checksum_sha256` (#4892). A test
     /// uses it to park one upload inside its publish transaction -- after the
     /// upsert and therefore while it holds the per-key publish lock -- without
-    /// delaying any other artifact. Returns the SQL that removes it again.
+    /// delaying any other artifact. Returns the trigger's name.
     async fn install_maven_artifact_fault_4892(
         pool: &sqlx::PgPool,
         suffix: &str,
         checksum_sha256: &str,
         body: &str,
     ) -> String {
-        let func = format!("ak_test_artifact_fault_{suffix}");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger AS $$ \
-             BEGIN \
-               IF NEW.checksum_sha256 = '{checksum_sha256}' THEN {body} END IF; \
-               RETURN NEW; \
-             END; \
-             $$ LANGUAGE plpgsql"
-        )))
-        .execute(pool)
+        crate::api::handlers::test_db_helpers::install_artifact_row_fault(
+            pool,
+            suffix,
+            checksum_sha256,
+            "BEFORE",
+            body,
+        )
         .await
-        .expect("create artifact fault function");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON artifacts \
-             FOR EACH ROW EXECUTE FUNCTION {func}()"
-        )))
-        .execute(pool)
-        .await
-        .expect("create artifact fault trigger");
-        format!("DROP TRIGGER IF EXISTS {func} ON artifacts; DROP FUNCTION IF EXISTS {func}()")
     }
 
     /// #4837 (a): a hosted upload on the repo-scoped key scheme whose ledger
@@ -8038,7 +9356,7 @@ mod tests {
 
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let aid = format!("orphan4837x{}", &suffix[..12]);
-        let drop_sql = install_maven_metadata_fault_4837(
+        let fault = install_maven_metadata_fault_4837(
             &pool,
             &suffix,
             &aid,
@@ -8055,12 +9373,7 @@ mod tests {
             tdh::put(format!("/{repo_key}/{path}"), jar.clone()),
         )
         .await;
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifact_metadata", &fault, &fault).await;
         let object_left = mem.objects.lock().unwrap().contains_key(&scoped_key);
         let live_rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM artifacts \
@@ -8241,7 +9554,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("create sequence");
-        let drop_sql = install_maven_metadata_fault_4837(
+        let fault = install_maven_metadata_fault_4837(
             &pool,
             &suffix,
             &aid,
@@ -8273,12 +9586,7 @@ mod tests {
         let status1 = put1.await.expect("join put 1").expect("put 1").status();
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifact_metadata", &fault, &fault).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
@@ -8563,7 +9871,7 @@ mod tests {
         let second = bytes::Bytes::from_static(b"loser-release-bytes-4892");
         let first_sha = proxy_helpers::sha256_hex(&first);
 
-        let drop_sql = install_maven_artifact_fault_4892(
+        let fault = install_maven_artifact_fault_4892(
             &pool,
             &suffix,
             &first_sha,
@@ -8614,12 +9922,7 @@ mod tests {
         let status1 = put1.await.expect("join put 1").expect("put 1").status();
         let status2 = put2.await.expect("join put 2").expect("put 2").status();
 
-        for stmt in drop_sql.split("; ") {
-            sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
-                .execute(&pool)
-                .await
-                .expect("drop fault");
-        }
+        tdh::drop_test_trigger(&pool, "artifacts", &fault, &fault).await;
         let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SEQUENCE IF EXISTS {seq}"
         )))
@@ -8851,7 +10154,8 @@ mod tests {
         .bind(repo_id)
         .bind(path)
         .bind(jar.len() as i64)
-        .bind("ab".repeat(32))
+        // The real digest: the serve verifies the bytes against it (#4989).
+        .bind(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&jar)))
         .bind(&flat_key)
         .bind(user_id)
         .execute(&pool)
@@ -8879,6 +10183,136 @@ mod tests {
         assert_eq!(body, sha1);
 
         tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// #5773: a soft-deleted artifact must stay gone on the hosted native
+    /// route.
+    ///
+    /// The live-row lookup correctly misses a tombstoned artifact, but on a
+    /// filesystem backend `flat_key_readable` short-circuits to `true`, so the
+    /// legacy flat-key fallback served the bytes the delete kept only for the
+    /// trash/restore window. The artifact and its stored checksum sidecar must
+    /// answer 404 until the purge, while an object with no catalog row at all
+    /// (true pre-catalog data) keeps being served.
+    #[tokio::test]
+    async fn test_soft_deleted_artifact_stays_404_on_legacy_flat_fallback_5773() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        use sha1::Sha1;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+
+        let path = "com/example/withdrawn/1.0/withdrawn-1.0.jar";
+        let jar = bytes::Bytes::from_static(b"withdrawn jar bytes 5773");
+        let (status, body) = tdh::send(
+            router.clone(),
+            tdh::put(format!("/{}/{}", fx.repo_key, path), jar.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "jar PUT failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let sidecar_path = format!("{path}.sha1");
+        let sidecar = bytes::Bytes::from(format!("{:x}", Sha1::digest(&jar)));
+        let (status, body) = tdh::send(
+            router.clone(),
+            tdh::put(
+                format!("/{}/{}", fx.repo_key, sidecar_path),
+                sidecar.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "sidecar PUT failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // Sanity: both are served while the artifact row is live.
+        let (status, body) = tdh::send(
+            router.clone(),
+            tdh::get(format!("/{}/{}", fx.repo_key, path)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, jar);
+        let (status, body) = tdh::send(
+            router.clone(),
+            tdh::get(format!("/{}/{}", fx.repo_key, sidecar_path)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, sidecar);
+
+        // Withdraw it exactly as the artifact delete route does; the bytes stay
+        // in storage for the trash/restore window.
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .execute(&fx.pool)
+        .await
+        .expect("soft-delete the artifact");
+
+        let (status, body) = tdh::send(
+            router.clone(),
+            tdh::get(format!("/{}/{}", fx.repo_key, path)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a withdrawn artifact must not be served by the legacy flat-key fallback; body={}",
+            String::from_utf8_lossy(&body)
+        );
+        let (status, body) = tdh::send(
+            router.clone(),
+            tdh::get(format!("/{}/{}", fx.repo_key, sidecar_path)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a withdrawn artifact's stored checksum must not be served either; body={}",
+            String::from_utf8_lossy(&body)
+        );
+
+        // The fallback still serves true pre-catalog data: an object at the flat
+        // key with no artifacts row at all.
+        let legacy_path = "com/example/precatalog/1.0/precatalog-1.0.jar";
+        let legacy = bytes::Bytes::from_static(b"pre-catalog jar bytes 5773");
+        fx.state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage_for_repo")
+            .put(&format!("maven/{legacy_path}"), legacy.clone())
+            .await
+            .expect("seed a pre-catalog flat-key object");
+        let (status, body) = tdh::send(
+            router,
+            tdh::get(format!("/{}/{}", fx.repo_key, legacy_path)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "pre-catalog flat-key objects must stay readable; body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(body, legacy);
+
+        fx.teardown().await;
     }
 
     /// Direct Maven uploads bypass the generic ArtifactService upload path, so
@@ -9032,7 +10466,8 @@ mod tests {
         // Insert the artifact row at the timestamped path; this is what
         // `resolve_snapshot_artifact` looks up to map the -SNAPSHOT alias.
         let artifact_id_db = Uuid::new_v4();
-        let sha256 = "deadbeef".repeat(8); // 64 hex chars
+        // The real digest: the serve verifies the bytes against it (#4989).
+        let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&jar_bytes));
         sqlx::query(
             r#"
             INSERT INTO artifacts
@@ -9666,6 +11101,135 @@ mod tests {
         }
     }
 
+    /// #5871: a hosted artifact carries its SHA-256 as a strong ETag on the
+    /// exact path and on the SNAPSHOT alias, and a matching If-None-Match
+    /// answers 304 with no body. A blocked artifact stays 403 whatever the
+    /// client holds
+    #[tokio::test]
+    async fn test_hosted_download_etag_and_not_modified_5871() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _username) = tdh::create_user(&pool).await;
+        let (hosted_id, hosted_key, hosted_dir) = tdh::create_repo(&pool, "local", "maven").await;
+        tdh::publish_repo(&pool, hosted_id).await;
+        let state = tdh::build_state(pool.clone(), hosted_dir.to_str().unwrap());
+        let hosted = tdh::make_repo_info(hosted_id, &hosted_key, &hosted_dir, "local", None);
+        let jar_path = "com/example/etag5871/lib/1.0/lib-1.0.jar";
+        let snap_path = "com/example/etag5871/snap/1.0-SNAPSHOT/snap-1.0-20260101.120000-1.jar";
+        let snap_alias = "com/example/etag5871/snap/1.0-SNAPSHOT/snap-1.0-SNAPSHOT.jar";
+        let mut probes = Vec::new();
+        for (path, version, route) in [
+            (jar_path, "1.0", jar_path),
+            (snap_path, "1.0-SNAPSHOT", snap_alias),
+        ] {
+            let id = tdh::seed_artifact(
+                &state,
+                &pool,
+                &hosted,
+                &format!("maven/{path}"),
+                path,
+                "etag5871",
+                version,
+                "application/java-archive",
+                Bytes::from(format!("bytes:{path}")),
+                user_id,
+            )
+            .await;
+            let sha256: String =
+                sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("stored sha256");
+            probes.push((format!("/{hosted_key}/{route}"), format!("\"{sha256}\"")));
+        }
+        let app = tdh::router_anon(super::router(), state);
+        let conditional = |route: &str, tag: &str| {
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(route)
+                .header(axum::http::header::IF_NONE_MATCH, tag)
+                .body(Body::empty())
+                .expect("conditional GET")
+        };
+
+        let mut observed = Vec::new();
+        for (route, etag) in &probes {
+            let (plain, _, headers) =
+                tdh::send_with_headers(app.clone(), tdh::get(route.clone())).await;
+            let served_etag = headers
+                .get(axum::http::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let (matched, matched_body, _) =
+                tdh::send_with_headers(app.clone(), conditional(route, etag)).await;
+            let (other, _, _) =
+                tdh::send_with_headers(app.clone(), conditional(route, "\"stale\"")).await;
+            observed.push((
+                route.clone(),
+                etag.clone(),
+                plain,
+                served_etag,
+                matched,
+                matched_body,
+                other,
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("etag-5871-maven-{hosted_id}"))
+        .bind(hosted_id)
+        .execute(&pool)
+        .await
+        .expect("insert block_unscanned policy");
+        let mut blocked = Vec::new();
+        for (route, etag) in &probes {
+            let (status, _, _) =
+                tdh::send_with_headers(app.clone(), conditional(route, etag)).await;
+            blocked.push((route.clone(), status));
+        }
+
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(hosted_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_member_repo(&pool, hosted_id, &hosted_dir).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        for (route, etag, plain, served_etag, matched, matched_body, other) in observed {
+            assert_eq!(plain, StatusCode::OK, "GET {route}");
+            assert_eq!(
+                served_etag.as_deref(),
+                Some(etag.as_str()),
+                "ETag of {route}"
+            );
+            assert_eq!(
+                matched,
+                StatusCode::NOT_MODIFIED,
+                "If-None-Match {etag} on {route}"
+            );
+            assert!(matched_body.is_empty(), "a 304 has no body ({route})");
+            assert_eq!(
+                other,
+                StatusCode::OK,
+                "a stale tag gets the bytes ({route})"
+            );
+        }
+        for (route, status) in blocked {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "a blocked artifact must stay 403, never 304 ({route})"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // `.meta/prefixes.txt` (repository prefix file)
     // -----------------------------------------------------------------------
@@ -9828,46 +11392,144 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&sha1_body), expected);
     }
 
+    /// #5668: an uncached GET through a Remote whose upstream cannot be
+    /// reached (DNS failure, refused connection) answered
+    /// `500 STORAGE_ERROR`; it is a gateway failure, 502.
     #[tokio::test]
-    async fn test_empty_repo_prefixes_txt_is_header_only() {
-        // A hosted repo's set is always COMPLETE (there's no "unknown
-        // member" case for it), so an empty set is a real header-only 200,
-        // not 404 — 404 is reserved for the virtual INCOMPLETE-union case
-        // (see `test_virtual_prefixes_bails_when_a_member_errors` and
-        // `test_virtual_prefixes_bails_on_upstream_unsupported_marker`).
+    async fn test_remote_unreachable_upstream_is_502_5668() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use axum::body::Body;
-        use axum::http::{Request, StatusCode};
 
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
+        // Nothing listens on port 1: a transport failure, not an HTTP answer.
+        let (remote_id, remote_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind("http://127.0.0.1:1/maven2")
+            .bind(remote_id)
+            .execute(&pool)
+            .await
+            .expect("point remote at a dead upstream");
+        tdh::publish_repo(&pool, remote_id).await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), dir.to_str().unwrap(), proxy);
 
-        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "local", "maven").await;
-        let (user_id, username) = tdh::create_user(&pool).await;
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state),
+            tdh::get(format!(
+                "/{remote_key}/org/apache/commons/commons-collections4/4.4/commons-collections4-4.4.pom"
+            )),
+        )
+        .await;
+        tdh::cleanup_member_repo(&pool, remote_id, &dir).await;
 
-        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
-        let auth = tdh::make_auth(user_id, &username);
-        let router = tdh::router_with_auth(super::router(), state.clone(), auth);
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(!body.contains("STORAGE_ERROR"), "{body}");
+    }
 
-        let req = Request::builder()
-            .method("GET")
-            .uri(format!("/{}/.meta/prefixes.txt", repo_key))
-            .body(Body::empty())
-            .expect("build GET prefixes.txt");
-        let (status, body) = tdh::send(router, req).await;
+    /// #5668: the native `/maven/` route ignored `Range` and answered 200
+    /// with the whole body and no `Accept-Ranges`, so a segmented download
+    /// stitched every segment from byte 0. A hosted serve now answers 206
+    /// with the window, 416 past the end, and advertises `Accept-Ranges`.
+    #[tokio::test]
+    async fn test_native_route_honours_range_5668() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::{header, StatusCode};
 
-        tdh::cleanup(&pool, repo_id, user_id).await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+        let path = "com/acme/range5668/lib/1.0/lib-1.0.jar";
+        let jar = bytes::Bytes::from_static(b"0123456789abcdefghij");
+        let uri = format!("/{}/{path}", fx.repo_key);
+        let (put_status, _) = tdh::send(router.clone(), tdh::put(uri.clone(), jar.clone())).await;
+        let ranged = |range: &'static str| {
+            let mut req = tdh::get(uri.clone());
+            req.headers_mut()
+                .insert(header::RANGE, header::HeaderValue::from_static(range));
+            req
+        };
+        let (full_status, full_body, full_headers) =
+            tdh::send_with_headers(router.clone(), tdh::get(uri.clone())).await;
+        let (part_status, part_body, part_headers) =
+            tdh::send_with_headers(router.clone(), ranged("bytes=2-5")).await;
+        let (past_status, _, _) = tdh::send_with_headers(router, ranged("bytes=100-")).await;
+        fx.teardown().await;
+
+        assert_eq!(put_status, StatusCode::CREATED);
+        assert_eq!(full_status, StatusCode::OK);
+        assert_eq!(&full_body[..], &jar[..]);
+        assert_eq!(
+            full_headers
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(part_status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&part_body[..], b"2345");
+        assert_eq!(
+            part_headers
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 2-5/20")
+        );
+        assert_eq!(past_status, StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    /// #5668: a new hosted repo served a header-only `.meta/prefixes.txt`.
+    /// Maven Resolver reads that as an allowlist with nothing on it, kept it
+    /// for a day, and refused the SNAPSHOT `maven-metadata.xml` it had just
+    /// deployed, so the build number restarted at 1 on every deploy. With no
+    /// groupId yet the file is 404 (`no-store`, as is its checksum), and the
+    /// first publish makes the next GET serve the real file.
+    #[tokio::test]
+    async fn test_empty_repo_prefixes_txt_is_404_until_first_publish_5668() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+        let get = |leaf: &str| tdh::get(format!("/{}/{leaf}", fx.repo_key));
+
+        let (empty_status, _, empty_headers) =
+            tdh::send_with_headers(router.clone(), get(".meta/prefixes.txt")).await;
+        let (sha1_status, _) = tdh::send(router.clone(), get(".meta/prefixes.txt.sha1")).await;
+        let (put_status, _) = tdh::send(
+            router.clone(),
+            tdh::put(
+                format!(
+                    "/{}/com/acme/prfx5668/lib/1.0-SNAPSHOT/lib-1.0-20261101.100000-1.jar",
+                    fx.repo_key
+                ),
+                bytes::Bytes::from_static(b"snapshot jar 5668"),
+            ),
+        )
+        .await;
+        let (status, body) = tdh::send(router, get(".meta/prefixes.txt")).await;
+        fx.teardown().await;
 
         assert_eq!(
-            status,
-            StatusCode::OK,
-            "expected 200 even with no artifacts"
+            empty_status,
+            StatusCode::NOT_FOUND,
+            "no groupId yet: no file"
         );
         assert_eq!(
+            empty_headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "the 404 must not be cached past the first publish"
+        );
+        assert_eq!(sha1_status, StatusCode::NOT_FOUND, "nor its checksum");
+        assert_eq!(put_status, StatusCode::CREATED);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
             String::from_utf8_lossy(&body),
-            "## repository-prefixes/2.0\n"
+            "## repository-prefixes/2.0\n/com/acme/prfx5668\n"
         );
     }
 
@@ -10396,10 +12058,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_virtual_prefixes_when_a_member_has_no_prefixes_file() {
-        // A remote member confirmed 404 for `.meta/prefixes.txt` genuinely
-        // publishes nothing and contributes nothing to the union — the
-        // virtual must still answer from its other (local) member rather
-        // than bailing (#3382 review finding 2).
+        // #5743: a remote member whose upstream confirms 404 for
+        // `.meta/prefixes.txt` publishes no allowlist, so it can hold ANY
+        // groupId. Merging the other members alone would publish a file that
+        // Maven Resolver reads as authoritative and that denies everything
+        // behind this remote ("prefixes file denies" / "appears stale"). The
+        // union is unknowable, so the virtual must answer 404 — the same bail
+        // an errored member produces — rather than a partial allowlist. (This
+        // replaces the pre-#5743 expectation of a 200 built from the local
+        // member alone.)
         use crate::api::handlers::test_db_helpers as tdh;
 
         let Some(pool) = tdh::try_pool().await else {
@@ -10447,15 +12114,55 @@ mod tests {
 
         assert_eq!(
             status,
-            StatusCode::OK,
-            "a confirmed-empty member must not bail the merge"
+            StatusCode::NOT_FOUND,
+            "a remote member with no prefix file makes the union unknowable, so \
+             the virtual must not publish a partial allowlist: {}",
+            String::from_utf8_lossy(&body)
         );
-        let text = String::from_utf8_lossy(&body);
+    }
+
+    /// #5668: a virtual whose members all confirmably publish nothing (here
+    /// one remote whose upstream has no prefix file) answers 404, not the
+    /// header-only file Maven reads as "deny everything".
+    #[tokio::test]
+    async fn test_virtual_prefixes_empty_union_is_404_5668() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // No mock mounted: wiremock 404s every request, including this path.
+        let mock = wiremock::MockServer::start().await;
+        let (remote_id, _remote_key, virtual_id, virtual_key) =
+            tdh::create_remote_and_virtual(&pool, "maven", &mock.uri()).await;
+        let dir = std::env::temp_dir().join(format!("prfx5668-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), dir.to_str().unwrap(), proxy);
+
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state),
+            tdh::get(format!("/{}/.meta/prefixes.txt", virtual_key)),
+        )
+        .await;
+
+        let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+            .bind(virtual_id)
+            .execute(&pool)
+            .await;
+        for id in [virtual_id, remote_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
         assert_eq!(
-            text.lines().collect::<Vec<_>>(),
-            ["## repository-prefixes/2.0", "/com/local/prfxnone"],
-            "expected only the local member's prefixes: {}",
-            text
+            status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            String::from_utf8_lossy(&body)
         );
     }
 
@@ -10747,6 +12454,68 @@ mod tests {
                 ("sha256", StatusCode::OK),
             ],
             "a hosted member's storage failure must not read as a miss"
+        );
+    }
+
+    /// #5574: the artifact walk reads a hosted member's storage fault the same
+    /// way the checksum walk does (#5504). Through a member whose stored object
+    /// cannot be read, `lib-1.0.jar` answers the retryable 503, not the 404 a
+    /// build tool caches; once the row is gone the same request is a genuine
+    /// miss and answers 404.
+    #[tokio::test]
+    async fn test_virtual_artifact_503s_when_a_hosted_member_storage_fails_5574() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let path = "com/hosted5574/lib/1.0/lib-1.0.jar";
+        let (local_id, _, local_dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&pool, "virtual", "maven").await;
+        tdh::publish_repo(&pool, local_id).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        tdh::link_virtual_member(&pool, virtual_id, local_id, 0).await;
+        // The row names a storage key no object exists under: every read of
+        // the bytes fails, as on a storage outage.
+        sqlx::query(
+            "INSERT INTO artifacts \
+             (repository_id, path, name, version, size_bytes, checksum_sha256, \
+              content_type, storage_key) \
+             VALUES ($1, $2, 'lib', '1.0', 3, $3, 'application/java-archive', $4)",
+        )
+        .bind(local_id)
+        .bind(path)
+        .bind("ab".repeat(32))
+        .bind(format!("maven/{path}.unreadable"))
+        .execute(&pool)
+        .await
+        .expect("seed hosted artifact row");
+
+        let state = tdh::build_state(pool.clone(), virtual_dir.to_str().unwrap());
+        let request = || tdh::get(format!("/{virtual_key}/{path}"));
+        let (unreadable, _) = tdh::send(tdh::router_anon(router(), state.clone()), request()).await;
+
+        // A missing row is still a miss, not an outage.
+        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(local_id)
+            .execute(&pool)
+            .await
+            .expect("drop hosted artifact row");
+        let (missing, _) = tdh::send(tdh::router_anon(router(), state.clone()), request()).await;
+
+        for id in [virtual_id, local_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        let _ = std::fs::remove_dir_all(&local_dir);
+        let _ = std::fs::remove_dir_all(&virtual_dir);
+
+        assert_eq!(
+            (unreadable, missing),
+            (StatusCode::SERVICE_UNAVAILABLE, StatusCode::NOT_FOUND),
+            "a hosted member's storage fault must answer 503, a missing row 404"
         );
     }
 
@@ -12640,32 +14409,25 @@ mod tests {
         );
     }
 
-    /// #4508: a virtual's Remote member whose upstream stalls must not hold
-    /// every `maven-metadata.xml` miss for the upstream's full timeout. The
-    /// member fetch is bounded by the member deadline, and a member that
-    /// misses it fails the request with a 502 naming the member.
+    /// #4508 / #5621: a virtual's Remote member whose upstream stalls must
+    /// not hold every `maven-metadata.xml` miss for the upstream's full
+    /// timeout. The member fetch is bounded by the member deadline; a member
+    /// that misses it is unavailable (it used to fail the request with a 502
+    /// naming it), so with no other member holding the document the answer
+    /// is the retryable 503.
     #[tokio::test]
-    async fn test_virtual_metadata_stalled_member_fails_within_the_deadline_4508() {
+    async fn test_virtual_metadata_stalled_member_answers_503_within_the_deadline_5621() {
         use crate::api::handlers::test_db_helpers as tdh;
         use axum::extract::{Path, State};
         use axum::Extension;
-        use wiremock::matchers::{method, path_regex};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
         let meta_path = "com/example/stall4508/lib/maven-metadata.xml".to_string();
-        let mock = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex(r".*maven-metadata\.xml$"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("<metadata/>")
-                    .set_delay(Duration::from_secs(5)),
-            )
-            .mount(&mock)
-            .await;
+        // #5823: an upstream that never answers, so the outcome cannot hinge
+        // on how fast a loaded runner is.
+        let mock = tdh::SilentUpstream::start().await;
 
         let (local_id, _lk, dir_l) = tdh::create_repo(&pool, "local", "maven").await;
         let (remote_id, remote_key, dir_r) = tdh::create_repo(&pool, "remote", "maven").await;
@@ -12687,7 +14449,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let result = crate::api::handlers::proxy_helpers::with_virtual_member_deadline(
-            Duration::from_millis(300),
+            Duration::from_secs(2),
             download(
                 State(state.clone()),
                 Extension(None),
@@ -12716,15 +14478,866 @@ mod tests {
             .await
             .expect("read body");
         let body = String::from_utf8_lossy(&body);
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let _ = remote_key;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert!(
-            body.contains(&remote_key),
-            "the 502 must name the member: {body}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(15),
             "the deadline must bound the wait: took {elapsed:?}"
         );
+    }
+
+    /// A Virtual whose Remote members each point at `upstreams[i]` (member
+    /// priority = index), for the #5621 metadata-merge tests. Returns the
+    /// virtual's id and key and every repo to clean up.
+    async fn metadata_outage_virtual_5621(
+        pool: &sqlx::PgPool,
+        upstreams: &[String],
+    ) -> (uuid::Uuid, String, Vec<(uuid::Uuid, std::path::PathBuf)>) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let (virtual_id, virtual_key, dir_v) = tdh::create_repo(pool, "virtual", "maven").await;
+        tdh::publish_repo(pool, virtual_id).await;
+        let mut repos = vec![(virtual_id, dir_v)];
+        for (priority, upstream) in upstreams.iter().enumerate() {
+            let (id, _, dir) = tdh::create_repo(pool, "remote", "maven").await;
+            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                .bind(upstream)
+                .bind(id)
+                .execute(pool)
+                .await
+                .expect("point remote upstream at mock");
+            tdh::publish_repo(pool, id).await;
+            tdh::link_virtual_member(pool, virtual_id, id, priority as i32).await;
+            repos.push((id, dir));
+        }
+        (virtual_id, virtual_key, repos)
+    }
+
+    /// #5673: the plugin-prefix second pass of a Virtual GA metadata merge
+    /// re-fetched every Remote member, including ones the first pass had
+    /// just found unavailable, so an outage cost twice the upstream connect
+    /// timeout before the 503. A member found unavailable is asked once per
+    /// request; the answer is still the retryable 503.
+    #[tokio::test]
+    async fn test_virtual_metadata_second_pass_skips_unavailable_members_5673() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/down/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/miss/"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5673-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let members = [
+            format!("{}/down", upstream.uri()),
+            format!("{}/miss", upstream.uri()),
+        ];
+        let (_, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+
+        let (status, body, _) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!(
+                "/{virtual_key}/com/outage5673/lib/maven-metadata.xml"
+            )),
+        )
+        .await;
+        let requests = upstream.received_requests().await.unwrap_or_default();
+        let count = |prefix: &str| {
+            requests
+                .iter()
+                .filter(|r| r.url.path().starts_with(prefix))
+                .count()
+        };
+        let (down, miss) = (count("/down/"), count("/miss/"));
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            down, 1,
+            "the unavailable member must be asked once per request, not again \
+             by the plugin-prefix pass"
+        );
+        assert!(miss >= 1, "the answering member is still asked");
+    }
+
+    /// #5621: GET `maven-metadata.xml` (and its checksum sidecars) through a
+    /// Virtual whose members all could not answer (an upstream 503, a refused
+    /// connection) must answer a retryable 503 with `Retry-After`, never the
+    /// `404 Metadata not found` Maven and Gradle cache as "no versions"; and
+    /// the empty merge must not be cached, so the next request after the
+    /// members recover is served. Members that all answer a permanent 404
+    /// keep the definitive 404; one healthy member is merged as before. A
+    /// virtual that explicitly sets `virtual_member_fallback = strict` gets
+    /// the retryable 503 for that partial merge too (#5777).
+    #[tokio::test]
+    async fn test_virtual_metadata_member_outage_answers_503_not_404_5621() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let group_path = "com/outage5621/lib";
+        let upstream_meta = generate_metadata_xml(
+            "com.outage5621",
+            "lib",
+            &["2.0.0".to_string()],
+            "2.0.0",
+            Some("2.0.0"),
+            "20240101000000",
+        );
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/down/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/miss/"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/ok/.*maven-metadata\\.xml$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(upstream_meta))
+            .mount(&upstream)
+            .await;
+        // Nothing listens on port 1: a transport failure, not an HTTP answer.
+        let refused = "http://127.0.0.1:1".to_string();
+        let at = |prefix: &str| format!("{}/{prefix}", upstream.uri());
+
+        let scratch = std::env::temp_dir().join(format!("mvn5621-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+
+        let mut outcomes = Vec::new();
+        let mut cached_after_outage = Vec::new();
+        let mut cleanup = Vec::new();
+        for (case, members) in [
+            ("all unavailable", vec![at("down"), refused.clone()]),
+            ("all 404", vec![at("miss"), at("miss")]),
+            ("unavailable + healthy", vec![at("down"), at("ok")]),
+        ] {
+            let (virtual_id, virtual_key, repos) =
+                metadata_outage_virtual_5621(&pool, &members).await;
+            for suffix in ["", ".sha1", ".md5", ".sha256"] {
+                let (status, body, headers) = tdh::send_with_headers(
+                    tdh::router_anon(router(), state.clone()),
+                    tdh::get(format!(
+                        "/{virtual_key}/{group_path}/maven-metadata.xml{suffix}"
+                    )),
+                )
+                .await;
+                outcomes.push((
+                    case,
+                    suffix,
+                    status,
+                    headers
+                        .get(axum::http::header::RETRY_AFTER)
+                        .map(|v| v.to_str().unwrap_or_default().to_string()),
+                    String::from_utf8_lossy(&body).to_string(),
+                ));
+            }
+            if case == "all unavailable" {
+                let key = (virtual_id, "com.outage5621".to_string(), "lib".to_string());
+                cached_after_outage.push(VIRTUAL_MAVEN_METADATA_CACHE.get(&key).await);
+            }
+            cleanup.extend(repos);
+        }
+        for (id, dir) in &cleanup {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        for (case, suffix, status, retry_after, body) in &outcomes {
+            match *case {
+                "all unavailable" => {
+                    assert_eq!(
+                        *status,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{case} {suffix}: every member unavailable must answer 503, not a \
+                         cacheable 404: {body}"
+                    );
+                    assert_eq!(
+                        retry_after.as_deref(),
+                        Some(crate::error::RETRY_AFTER_SECS_ON_503),
+                        "{case} {suffix}: the 503 must carry Retry-After"
+                    );
+                }
+                "all 404" => assert_eq!(
+                    *status,
+                    StatusCode::NOT_FOUND,
+                    "{case} {suffix}: a genuine miss stays 404: {body}"
+                ),
+                _ => {
+                    assert_eq!(*status, StatusCode::OK, "{case} {suffix}: {body}");
+                    if suffix.is_empty() {
+                        assert!(
+                            body.contains("<version>2.0.0</version>"),
+                            "{case}: the healthy member's versions are served: {body}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            cached_after_outage,
+            vec![None],
+            "an empty merge with an unavailable member must not be cached (#5621)"
+        );
+    }
+
+    /// #5777: a Virtual that explicitly sets
+    /// `virtual_member_fallback = strict` answers the retryable 503 when a
+    /// metadata merge has an unavailable member, even if another member
+    /// answered. With the default `available` the #5809 partial merge is
+    /// kept: marked partial and uncacheable, with the healthy version listed.
+    #[tokio::test]
+    async fn test_virtual_metadata_strict_fallback_answers_503_5777() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream_meta = generate_metadata_xml(
+            "com.strict5777",
+            "lib",
+            &["2.0.0".to_string()],
+            "2.0.0",
+            Some("2.0.0"),
+            "20240101000000",
+        );
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/down/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/ok/.*maven-metadata\\.xml$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(upstream_meta))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5777s-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let members = [
+            format!("{}/down", upstream.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (virtual_id, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+        let down_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repos[1].0)
+            .fetch_one(&pool)
+            .await
+            .expect("down member key");
+        let path = format!("/{virtual_key}/com/strict5777/lib/maven-metadata.xml");
+
+        let (partial_status, partial_body, partial_headers) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(path.clone()),
+        )
+        .await;
+        set_member_fallback_5810(&pool, virtual_id, "strict").await;
+        let mut strict_answers = Vec::new();
+        for suffix in ["", ".sha1"] {
+            strict_answers.push((
+                suffix,
+                tdh::send_with_headers(
+                    tdh::router_anon(router(), state.clone()),
+                    tdh::get(format!("{path}{suffix}")),
+                )
+                .await,
+            ));
+        }
+        let key = (virtual_id, "com.strict5777".to_string(), "lib".to_string());
+        let cached = VIRTUAL_MAVEN_METADATA_CACHE.get(&key).await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        let partial_body = String::from_utf8_lossy(&partial_body);
+        assert_eq!(
+            partial_status,
+            StatusCode::OK,
+            "the default keeps #5809's partial merge: {partial_body}"
+        );
+        assert!(
+            partial_body.contains("<version>2.0.0</version>"),
+            "the healthy member's versions are served: {partial_body}"
+        );
+        assert_eq!(
+            partial_headers
+                .get(crate::api::handlers::proxy_helpers::PARTIAL_MEMBERS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(down_key.as_str()),
+            "the default partial merge names the member it lacks"
+        );
+        assert_eq!(
+            partial_headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        for (suffix, (status, body, headers)) in &strict_answers {
+            assert_eq!(
+                *status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{suffix}: {}",
+                String::from_utf8_lossy(body)
+            );
+            assert_eq!(
+                headers
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(crate::error::RETRY_AFTER_SECS_ON_503),
+                "{suffix}: the strict 503 must carry Retry-After"
+            );
+        }
+        assert_eq!(
+            cached, None,
+            "a merge built without an unavailable member must not be cached (#5621, #5777)"
+        );
+    }
+
+    /// #5621: a Remote member that misses the member deadline in front of a
+    /// healthy one used to fail the whole merge with 502. It is left out: the
+    /// healthy member's versions are served for the metadata and its
+    /// checksums, marked partial and uncacheable, and the merge is not kept
+    /// in the virtual metadata cache, so the next request asks the member
+    /// again.
+    #[tokio::test]
+    async fn test_virtual_metadata_stalled_member_is_left_out_5621() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream_meta = generate_metadata_xml(
+            "com.stall5621",
+            "lib",
+            &["2.0.0".to_string()],
+            "2.0.0",
+            Some("2.0.0"),
+            "20240101000000",
+        );
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/ok/.*maven-metadata\\.xml$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(upstream_meta))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5621s-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        // #5823: the hung member never answers, so the outcome cannot hinge
+        // on how fast a loaded runner is.
+        let hung = tdh::SilentUpstream::start().await;
+        let members = [
+            format!("{}/hung", hung.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (virtual_id, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+        let hung_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repos[1].0)
+            .fetch_one(&pool)
+            .await
+            .expect("hung member key");
+
+        let started = std::time::Instant::now();
+        let mut answers = Vec::new();
+        for suffix in ["", ".sha1"] {
+            answers.push((
+                suffix,
+                crate::api::handlers::proxy_helpers::with_virtual_member_deadline(
+                    // #5823: generous, so the healthy member (an immediate
+                    // local answer) is always inside it.
+                    Duration::from_secs(5),
+                    tdh::send_with_headers(
+                        tdh::router_anon(router(), state.clone()),
+                        tdh::get(format!(
+                            "/{virtual_key}/com/stall5621/lib/maven-metadata.xml{suffix}"
+                        )),
+                    ),
+                )
+                .await,
+            ));
+        }
+        let elapsed = started.elapsed();
+        let key = (virtual_id, "com.stall5621".to_string(), "lib".to_string());
+        let cached = VIRTUAL_MAVEN_METADATA_CACHE.get(&key).await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        for (suffix, (status, body, headers)) in &answers {
+            let body = String::from_utf8_lossy(body);
+            assert_eq!(*status, StatusCode::OK, "{suffix}: {body}");
+            if suffix.is_empty() {
+                assert!(
+                    body.contains("<version>2.0.0</version>"),
+                    "the healthy member's versions are served: {body}"
+                );
+            }
+            assert_eq!(
+                headers
+                    .get(crate::api::handlers::proxy_helpers::PARTIAL_MEMBERS_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(hung_key.as_str()),
+                "{suffix}: the response names the member it lacks"
+            );
+            assert_eq!(
+                headers
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{suffix}"
+            );
+            assert!(headers.get(axum::http::header::ETAG).is_none(), "{suffix}");
+        }
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the deadline must bound the wait: took {elapsed:?}"
+        );
+        assert_eq!(
+            cached, None,
+            "a merge built without an unavailable member must not be cached (#5621)"
+        );
+    }
+
+    /// #5810: a JAR downloaded through a Virtual whose higher-priority
+    /// Remote member accepts the connection and never answers is served
+    /// from the healthy lower member once the download deadline passes,
+    /// instead of after the upstream read timeout (60 s; the #5621 report
+    /// measured 60.4 s).
+    #[tokio::test]
+    async fn test_virtual_download_passes_hung_member_at_deadline_5810() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let jar = b"PK\x03\x04 healthy member jar 5810".to_vec();
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex(r"^/ok/com/hung5810/lib/1\.0/lib-1\.0\.jar$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(jar.clone()))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5810-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let hung = tdh::SilentUpstream::start().await;
+        let members = [
+            format!("{}/hung", hung.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (_, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+
+        let started = std::time::Instant::now();
+        let (status, body, _) =
+            crate::api::handlers::proxy_helpers::with_virtual_member_download_deadline(
+                Some(Duration::from_secs(2)),
+                tdh::send_with_headers(
+                    tdh::router_anon(router(), state.clone()),
+                    tdh::get(format!("/{virtual_key}/com/hung5810/lib/1.0/lib-1.0.jar")),
+                ),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body.as_ref(), jar.as_slice(), "the healthy member's bytes");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the download deadline must bound the wait, not the 60 s read timeout: \
+             took {elapsed:?}"
+        );
+    }
+
+    /// Set the Virtual's `virtual_member_fallback` (#5810) the way the
+    /// repository API stores it.
+    async fn set_member_fallback_5810(pool: &sqlx::PgPool, virtual_id: uuid::Uuid, mode: &str) {
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3) \
+             ON CONFLICT (repository_id, key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(virtual_id)
+        .bind(crate::api::handlers::proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY)
+        .bind(mode)
+        .execute(pool)
+        .await
+        .expect("store virtual_member_fallback");
+    }
+
+    /// #5810: a JAR through a Virtual `[503 member, healthy member]` set to
+    /// `virtual_member_fallback = strict` answers the retryable 503 with
+    /// `Retry-After`, and the healthy member's bytes are not served (it is
+    /// not even asked); the same Virtual set to `available` serves them.
+    #[tokio::test]
+    async fn test_virtual_download_strict_fallback_answers_503_5810() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let jar = b"PK\x03\x04 healthy member jar strict 5810".to_vec();
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/down/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex(r"^/ok/com/strict5810/lib/1\.0/lib-1\.0\.jar$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(jar.clone()))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5810s-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let members = [
+            format!("{}/down", upstream.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (virtual_id, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+        let jar_path = format!("/{virtual_key}/com/strict5810/lib/1.0/lib-1.0.jar");
+        let ok_dialled = || {
+            let upstream = &upstream;
+            async move {
+                upstream
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| r.url.path().starts_with("/ok/"))
+                    .count()
+            }
+        };
+
+        set_member_fallback_5810(&pool, virtual_id, "strict").await;
+        let (strict_status, strict_body, strict_headers) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(jar_path.clone()),
+        )
+        .await;
+        let ok_dialled_strict = ok_dialled().await;
+
+        set_member_fallback_5810(&pool, virtual_id, "available").await;
+        let (available_status, available_body, _) = tdh::send_with_headers(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(jar_path),
+        )
+        .await;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert_eq!(
+            strict_status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "strict: {}",
+            String::from_utf8_lossy(&strict_body)
+        );
+        assert!(
+            strict_headers.contains_key(axum::http::header::RETRY_AFTER),
+            "the strict 503 is retryable: {strict_headers:?}"
+        );
+        assert_ne!(
+            strict_body.as_ref(),
+            jar.as_slice(),
+            "strict: the lower member's bytes are not served"
+        );
+        assert_eq!(
+            ok_dialled_strict, 0,
+            "strict: the lower member is not asked"
+        );
+        assert_eq!(
+            available_status,
+            StatusCode::OK,
+            "available: {}",
+            String::from_utf8_lossy(&available_body)
+        );
+        assert_eq!(available_body.as_ref(), jar.as_slice());
+    }
+
+    /// #5810: in strict mode a hung higher member adds the download
+    /// deadline and then answers 503, never the lower member's JAR.
+    #[tokio::test]
+    async fn test_virtual_download_strict_fallback_hung_member_503_at_deadline_5810() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/ok/"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"jar-strict-5810".to_vec()))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5810h-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let hung = tdh::SilentUpstream::start().await;
+        let members = [
+            format!("{}/hung", hung.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (virtual_id, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+        set_member_fallback_5810(&pool, virtual_id, "strict").await;
+
+        let started = std::time::Instant::now();
+        let (status, body, headers) =
+            crate::api::handlers::proxy_helpers::with_virtual_member_download_deadline(
+                Some(Duration::from_secs(2)),
+                tdh::send_with_headers(
+                    tdh::router_anon(router(), state.clone()),
+                    tdh::get(format!("/{virtual_key}/com/hung5810s/lib/1.0/lib-1.0.jar")),
+                ),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(headers.contains_key(axum::http::header::RETRY_AFTER));
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the deadline bounds the wait: took {elapsed:?}"
+        );
+    }
+
+    /// #5810: a member answering `5xx` opens its download breaker after
+    /// `AK_VIRTUAL_MEMBER_BREAKER_FAILURES` (3) downloads in a row, and is
+    /// then skipped without being dialled; a member answering `404` is
+    /// dialled on every download, because a `404` never trips it.
+    #[tokio::test]
+    async fn test_virtual_download_breaker_trips_on_5xx_not_404_5810() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex("^/down/"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/miss/"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        Mock::given(path_regex("^/ok/"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"jar-5810".to_vec()))
+            .mount(&upstream)
+            .await;
+        let scratch = std::env::temp_dir().join(format!("mvn5810b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let members = [
+            format!("{}/down", upstream.uri()),
+            format!("{}/miss", upstream.uri()),
+            format!("{}/ok", upstream.uri()),
+        ];
+        let (_, virtual_key, repos) = metadata_outage_virtual_5621(&pool, &members).await;
+
+        let dialled = |prefix: &'static str| {
+            let upstream = &upstream;
+            async move {
+                upstream
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|r| r.url.path().starts_with(prefix))
+                    .count()
+            }
+        };
+        let mut statuses = Vec::new();
+        let mut counts = Vec::new();
+        for n in 1..=5 {
+            let (status, _, _) = tdh::send_with_headers(
+                tdh::router_anon(router(), state.clone()),
+                tdh::get(format!(
+                    "/{virtual_key}/com/breaker5810/lib/{n}.0/lib-{n}.0.jar"
+                )),
+            )
+            .await;
+            statuses.push(status);
+            counts.push((dialled("/down/").await, dialled("/miss/").await));
+        }
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert!(
+            statuses.iter().all(|s| *s == StatusCode::OK),
+            "the healthy member serves every download: {statuses:?}"
+        );
+        let (down_after_3, miss_after_3) = counts[2];
+        let (down_after_5, miss_after_5) = counts[4];
+        assert!(down_after_3 > 0, "{counts:?}");
+        assert_eq!(
+            down_after_5, down_after_3,
+            "after 3 failures the 5xx member is no longer dialled: {counts:?}"
+        );
+        assert!(
+            miss_after_5 > miss_after_3,
+            "a 404 member is still dialled on every download: {counts:?}"
+        );
+    }
+
+    /// #5616: a Remote `maven-metadata.xml` (and its checksum) served under
+    /// the `stale-if-error` grace, because the upstream answers 503 after
+    /// the cached copy's TTL lapsed, carries `Warning: 110` and
+    /// `X-AK-Stale-Since` like every other stale serve (#4581); so does a
+    /// Virtual merge built from that member's stale copy.
+    #[tokio::test]
+    async fn test_remote_metadata_served_stale_is_marked_5616() {
+        use crate::api::handlers::proxy_helpers::{STALE_SINCE_HEADER, STALE_WARNING};
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream_meta = generate_metadata_xml(
+            "com.stale5616",
+            "lib",
+            &["1.0.0".to_string()],
+            "1.0.0",
+            Some("1.0.0"),
+            "20240101000000",
+        );
+        let upstream = MockServer::start().await;
+        Mock::given(path_regex(".*maven-metadata\\.xml$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(upstream_meta))
+            .mount(&upstream)
+            .await;
+        let (virtual_id, virtual_key, repos) =
+            metadata_outage_virtual_5621(&pool, &[upstream.uri()]).await;
+        let remote_id = repos[1].0;
+        let remote_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(remote_id)
+            .fetch_one(&pool)
+            .await
+            .expect("remote key");
+        // A one-second TTL, so the cached copy is past it a moment later.
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '1')",
+        )
+        .bind(remote_id)
+        .execute(&pool)
+        .await
+        .expect("store cache_ttl_secs");
+        let scratch = std::env::temp_dir().join(format!("mvn5616-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), scratch.to_str().unwrap());
+        let state = tdh::build_state_with_proxy(pool.clone(), scratch.to_str().unwrap(), proxy);
+        let get = |repo: &str, suffix: &str| {
+            tdh::send_with_headers(
+                tdh::router_anon(router(), state.clone()),
+                tdh::get(format!(
+                    "/{repo}/com/stale5616/lib/maven-metadata.xml{suffix}"
+                )),
+            )
+        };
+
+        let (fresh_status, _, fresh_headers) = get(&remote_key, "").await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        upstream.reset().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        let mut stale = Vec::new();
+        for (repo, suffix) in [
+            (remote_key.as_str(), ""),
+            (remote_key.as_str(), ".sha1"),
+            (virtual_key.as_str(), ""),
+            (virtual_key.as_str(), ".sha1"),
+        ] {
+            stale.push((repo.to_string(), suffix, get(repo, suffix).await));
+        }
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(remote_id)
+            .execute(&pool)
+            .await;
+        let _ = virtual_id;
+        for (id, dir) in &repos {
+            tdh::cleanup_member_repo(&pool, *id, dir).await;
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        assert_eq!(fresh_status, StatusCode::OK);
+        assert!(fresh_headers.get(STALE_SINCE_HEADER).is_none());
+        for (repo, suffix, (status, body, headers)) in &stale {
+            let body = String::from_utf8_lossy(body);
+            assert_eq!(
+                *status,
+                StatusCode::OK,
+                "{repo} {suffix}: stale-if-error: {body}"
+            );
+            assert!(
+                headers
+                    .get_all(axum::http::header::WARNING)
+                    .iter()
+                    .any(|v| v.to_str().ok() == Some(STALE_WARNING)),
+                "{repo} {suffix}: Warning: 110 missing: {headers:?}"
+            );
+            assert!(
+                headers.get(STALE_SINCE_HEADER).is_some(),
+                "{repo} {suffix}: X-AK-Stale-Since missing: {headers:?}"
+            );
+        }
     }
 
     /// #1562: a virtual repo must serve an artifact that one of its REMOTE
@@ -13180,9 +15793,648 @@ mod tests {
             other => panic!("no upload size sample recorded: {other:?}"),
         }
     }
+
+    // ── #5664 / #5665 / #5667: SNAPSHOT alias, sidecar uploads, version metadata ──
+
+    #[test]
+    fn test_snapshot_alias_build_matches_only_the_requested_classifier_5664() {
+        let dir = "com/example/shop/shop-core/1.0.0-SNAPSHOT";
+        let main = format!("{dir}/shop-core-1.0.0-SNAPSHOT.jar");
+        let sources = format!("{dir}/shop-core-1.0.0-SNAPSHOT-sources.jar");
+        let signed = format!("{dir}/shop-core-1.0.0-SNAPSHOT.jar.asc");
+        let build = |f: &str| format!("{dir}/{f}");
+        let b = |ts: &str, n: u32| Some((ts.to_string(), n));
+
+        assert_eq!(
+            snapshot_alias_build(&main, &build("shop-core-1.0.0-20261101.101010-3.jar")),
+            b("20261101.101010", 3)
+        );
+        for other in [
+            "shop-core-1.0.0-20261101.101010-3-sources.jar",
+            "shop-core-1.0.0-20261101.101010-3-javadoc.jar",
+            "shop-core-1.0.0-20261101.101010-3.jar.asc",
+            "shop-core-1.0.0-20261101.101010-3.pom",
+            "shop-core-1.0.0-SNAPSHOT.jar",
+            "shop-core-1.0.0-2026110.101010-3.jar",
+            "shop-core-1.0.0-20261101.101010-.jar",
+            "shop-core-extra-1.0.0-20261101.101010-3.jar",
+        ] {
+            assert_eq!(snapshot_alias_build(&main, &build(other)), None, "{other}");
+        }
+        assert_eq!(
+            snapshot_alias_build(
+                &main,
+                "com/example/shop/other/1.0.0-SNAPSHOT/shop-core-1.0.0-20261101.101010-3.jar"
+            ),
+            None,
+            "a file in another directory is not a build of this alias"
+        );
+        assert_eq!(
+            snapshot_alias_build(
+                &sources,
+                &build("shop-core-1.0.0-20261101.101010-3-sources.jar")
+            ),
+            b("20261101.101010", 3)
+        );
+        assert_eq!(
+            snapshot_alias_build(&sources, &build("shop-core-1.0.0-20261101.101010-3.jar")),
+            None
+        );
+        assert_eq!(
+            snapshot_alias_build(
+                &signed,
+                &build("shop-core-1.0.0-20261101.101010-12.jar.asc")
+            ),
+            b("20261101.101010", 12)
+        );
+    }
+
+    #[test]
+    fn test_snapshot_version_metadata_path_5667() {
+        assert_eq!(
+            snapshot_version_metadata_path(
+                "com/example/a/1.0-SNAPSHOT/a-1.0-20260101.120000-2.jar"
+            )
+            .as_deref(),
+            Some("com/example/a/1.0-SNAPSHOT/maven-metadata.xml")
+        );
+        assert_eq!(
+            snapshot_version_metadata_path("com/example/a/1.0/a-1.0.jar"),
+            None
+        );
+        assert_eq!(
+            snapshot_version_metadata_path("com/example/a/1.0-SNAPSHOT/maven-metadata.xml.sha1"),
+            None
+        );
+        assert_eq!(snapshot_version_metadata_path("a-1.0.jar"), None);
+    }
+
+    #[test]
+    fn test_sidecar_digest_token_5665() {
+        assert_eq!(
+            sidecar_digest_token(b"ABCdef01\n").as_deref(),
+            Some("abcdef01")
+        );
+        assert_eq!(
+            sidecar_digest_token(b"abcdef01  shop-core-1.0.0.jar\n").as_deref(),
+            Some("abcdef01")
+        );
+        assert_eq!(sidecar_digest_token(b"not-hex"), None);
+        assert_eq!(sidecar_digest_token(b"   "), None);
+        assert_eq!(sidecar_digest_token(&[0xff, 0xfe]), None);
+    }
+
+    fn sha1_hex(data: &[u8]) -> String {
+        compute_checksum(data, ChecksumType::Sha1)
+    }
+
+    /// #5664: Maven resolver 2 uploads a build's attached classifier jars in
+    /// parallel, so the `-sources`/`-javadoc` rows can be newer than the main
+    /// jar's. The `-SNAPSHOT` alias of the main jar matched them through the
+    /// `shop-core-1.0.0-%.jar` LIKE pattern and served the newest row, i.e.
+    /// the javadoc bytes, with a `.sha1` computed over those same wrong bytes.
+    /// The alias now names exactly one classifier and the newest BUILD.
+    #[tokio::test]
+    async fn test_snapshot_alias_never_serves_a_classifier_jar_5664() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let dir = "com/example/shop5664/shop-core/1.0.0-SNAPSHOT";
+        let main1 = bytes::Bytes::from_static(b"shop-core main jar, build 1");
+        let main2 = bytes::Bytes::from_static(b"shop-core main jar, build 2");
+        let sources2 = bytes::Bytes::from_static(b"shop-core SOURCES jar, build 2");
+        let javadoc2 = bytes::Bytes::from_static(b"shop-core JAVADOC jar, build 2");
+        let sources1 = bytes::Bytes::from_static(b"shop-core SOURCES jar, build 1");
+        // Main jars first, classifiers last (the order that reproduced it),
+        // then a late re-deploy of an OLDER build's sources: the newest row of
+        // all, but not the newest build.
+        let uploads = [
+            ("shop-core-1.0.0-20261101.100000-1.jar", main1.clone()),
+            ("shop-core-1.0.0-20261102.100000-2.jar", main2.clone()),
+            (
+                "shop-core-1.0.0-20261102.100000-2-sources.jar",
+                sources2.clone(),
+            ),
+            (
+                "shop-core-1.0.0-20261102.100000-2-javadoc.jar",
+                javadoc2.clone(),
+            ),
+            ("shop-core-1.0.0-20261101.100000-1-sources.jar", sources1),
+        ];
+        let mut put_statuses = Vec::new();
+        for (file, body) in uploads {
+            let app = fx.router_with_auth(super::router());
+            let (status, _) = tdh::send(
+                app,
+                tdh::put(format!("/{}/{dir}/{file}", fx.repo_key), body),
+            )
+            .await;
+            put_statuses.push((file, status));
+        }
+        let mut got = Vec::new();
+        for leaf in [
+            "shop-core-1.0.0-SNAPSHOT.jar",
+            "shop-core-1.0.0-SNAPSHOT.jar.sha1",
+            "shop-core-1.0.0-SNAPSHOT-sources.jar",
+            "shop-core-1.0.0-SNAPSHOT-javadoc.jar",
+        ] {
+            let app = fx.router_with_auth(super::router());
+            got.push(tdh::send(app, tdh::get(format!("/{}/{dir}/{leaf}", fx.repo_key))).await);
+        }
+        fx.teardown().await;
+
+        for (file, status) in put_statuses {
+            assert_eq!(status, StatusCode::CREATED, "{file}");
+        }
+        for (status, _) in &got {
+            assert_eq!(*status, StatusCode::OK);
+        }
+        assert_eq!(
+            &got[0].1[..],
+            &main2[..],
+            "the main-jar alias must serve the newest build's MAIN jar, got {:?}",
+            String::from_utf8_lossy(&got[0].1)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&got[1].1).trim(),
+            sha1_hex(&main2),
+            "the alias .sha1 must describe the main jar"
+        );
+        assert_eq!(&got[2].1[..], &sources2[..], "newest build's sources");
+        assert_eq!(&got[3].1[..], &javadoc2[..]);
+    }
+
+    /// #5665: a released artifact's checksum sidecars were stored with no
+    /// check, so a writer could replace the `.sha1` of a jar whose own
+    /// re-upload answers 409, and the hosted repository served the forged
+    /// value. A sidecar of a stored artifact must name that artifact's digest
+    /// (400 otherwise) and, for a release, cannot be replaced once stored
+    /// (409). A normal deploy (file, then each sidecar once) is unaffected.
+    #[tokio::test]
+    async fn test_checksum_sidecars_follow_their_artifact_5665() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let jar_path = "com/example/shop5665/shop-core/1.0.0/shop-core-1.0.0.jar";
+        let jar = bytes::Bytes::from_static(b"released shop-core 1.0.0 jar bytes");
+        let good_sha1 = sha1_hex(&jar);
+        let good_md5 = compute_checksum(&jar, ChecksumType::Md5);
+        let forged = "0".repeat(40);
+        let snap_path =
+            "com/example/shop5665/shop-core/1.1.0-SNAPSHOT/shop-core-1.1.0-20261101.100000-1.jar";
+        let snap = bytes::Bytes::from_static(b"snapshot shop-core jar bytes");
+        let snap_sha1 = sha1_hex(&snap);
+
+        let put = |leaf: String, body: String| {
+            let app = fx.router_with_auth(super::router());
+            let uri = format!("/{}/{leaf}", fx.repo_key);
+            async move {
+                let (status, body) = tdh::send(app, tdh::put(uri, bytes::Bytes::from(body))).await;
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        let mut steps: Vec<(&str, StatusCode, StatusCode, String)> = Vec::new();
+        let app = fx.router_with_auth(super::router());
+        let (s, _) = tdh::send(
+            app,
+            tdh::put(format!("/{}/{jar_path}", fx.repo_key), jar.clone()),
+        )
+        .await;
+        steps.push((
+            "deploy the release jar",
+            StatusCode::CREATED,
+            s,
+            String::new(),
+        ));
+        let (s, b) = put(format!("{jar_path}.sha1"), forged.clone()).await;
+        steps.push(("a .sha1 naming other bytes", StatusCode::BAD_REQUEST, s, b));
+        let (s, b) = put(format!("{jar_path}.sha1"), good_sha1.clone()).await;
+        steps.push(("the deploy's own .sha1", StatusCode::CREATED, s, b));
+        let (s, b) = put(
+            format!("{jar_path}.md5"),
+            format!("{}  shop-core-1.0.0.jar\n", good_md5.to_uppercase()),
+        )
+        .await;
+        steps.push(("a two-field upper-case .md5", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{jar_path}.sha1"), forged.clone()).await;
+        steps.push(("overwriting the released .sha1", StatusCode::CONFLICT, s, b));
+        let (s, b) = put(format!("{jar_path}.sha1"), good_sha1.clone()).await;
+        // #5678: the same value again (a retried PUT) is idempotent.
+        steps.push(("re-uploading the released .sha1", StatusCode::OK, s, b));
+        let app = fx.router_with_auth(super::router());
+        let (s, _) = tdh::send(
+            app,
+            tdh::put(format!("/{}/{jar_path}", fx.repo_key), jar.clone()),
+        )
+        .await;
+        steps.push((
+            "control: re-uploading the jar",
+            StatusCode::CONFLICT,
+            s,
+            String::new(),
+        ));
+
+        // A SNAPSHOT file stays republishable, its sidecar too, but still
+        // has to match the stored bytes.
+        let app = fx.router_with_auth(super::router());
+        let (s, _) = tdh::send(
+            app,
+            tdh::put(format!("/{}/{snap_path}", fx.repo_key), snap.clone()),
+        )
+        .await;
+        steps.push((
+            "deploy a snapshot jar",
+            StatusCode::CREATED,
+            s,
+            String::new(),
+        ));
+        let (s, b) = put(format!("{snap_path}.sha1"), snap_sha1.clone()).await;
+        steps.push(("snapshot .sha1", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{snap_path}.sha1"), snap_sha1.clone()).await;
+        steps.push(("snapshot .sha1 redeployed", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{snap_path}.sha1"), forged.clone()).await;
+        steps.push((
+            "snapshot .sha1 naming other bytes",
+            StatusCode::BAD_REQUEST,
+            s,
+            b,
+        ));
+        // Sidecars with no artifact row to hold them to are stored as before.
+        let (s, b) = put(
+            "com/example/shop5665/shop-core/maven-metadata.xml.sha1".to_string(),
+            forged.clone(),
+        )
+        .await;
+        steps.push(("metadata .sha1", StatusCode::CREATED, s, b));
+
+        let app = fx.router_with_auth(super::router());
+        let (gs, served) =
+            tdh::send(app, tdh::get(format!("/{}/{jar_path}.sha1", fx.repo_key))).await;
+        fx.teardown().await;
+
+        for (what, want, got, body) in &steps {
+            assert_eq!(got, want, "{what}: body={body}");
+        }
+        assert!(
+            steps[1].3.contains("Checksum mismatch"),
+            "the 400 says why: {}",
+            steps[1].3
+        );
+        assert_eq!(gs, StatusCode::OK);
+        assert_eq!(
+            String::from_utf8_lossy(&served).trim(),
+            good_sha1,
+            "the served .sha1 is the deploy's, never the forged one"
+        );
+    }
+
+    /// #5776. FAILS BEFORE THE FIX: with no stored SHA-512 the deploy's own
+    /// `.sha512` got 409 behind a wrong one sent before the jar, and a wrong
+    /// `.sha512` after the jar was stored unchecked
+    #[tokio::test]
+    async fn test_sha512_sidecar_is_checked_against_the_stored_jar_5776() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let dir = "com/example/shop5776/shop-core";
+        let jar_at = |version: &str| format!("{dir}/{version}/shop-core-{version}.jar");
+        let jar = bytes::Bytes::from_static(b"released shop-core jar bytes 5776");
+        let good = compute_checksum(&jar, ChecksumType::Sha512);
+        let wrong = "0".repeat(128);
+        let other = "1".repeat(128);
+
+        let put = |path: String, body: bytes::Bytes| {
+            let app = fx.router_with_auth(super::router());
+            let uri = format!("/{}/{path}", fx.repo_key);
+            async move {
+                let (status, body) = tdh::send(app, tdh::put(uri, body)).await;
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let text = |v: &str| bytes::Bytes::from(v.to_string());
+
+        let mut steps: Vec<(&str, StatusCode, StatusCode, String)> = Vec::new();
+        let (s, b) = put(format!("{}.sha512", jar_at("1.0.0")), text(&wrong)).await;
+        steps.push(("a wrong .sha512 before its jar", StatusCode::CREATED, s, b));
+        let (s, b) = put(jar_at("1.0.0"), jar.clone()).await;
+        steps.push(("deploy the release jar", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{}.sha512", jar_at("1.0.0")), text(&good)).await;
+        steps.push(("the deploy's own .sha512", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{}.sha512", jar_at("1.0.0")), text(&good)).await;
+        steps.push(("a retried .sha512", StatusCode::OK, s, b));
+        let (s, b) = put(format!("{}.sha512", jar_at("1.0.0")), text(&other)).await;
+        steps.push(("a different .sha512", StatusCode::CONFLICT, s, b));
+
+        let (s, b) = put(jar_at("1.0.1"), jar.clone()).await;
+        steps.push(("deploy a second release jar", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{}.sha512", jar_at("1.0.1")), text(&wrong)).await;
+        let mismatch = b.clone();
+        steps.push((
+            "a wrong .sha512 after its jar",
+            StatusCode::BAD_REQUEST,
+            s,
+            b,
+        ));
+
+        // Over the cap nothing is hashed, the sidecar is stored as before
+        let (s, b) = put(jar_at("1.0.2"), jar.clone()).await;
+        steps.push(("deploy a third release jar", StatusCode::CREATED, s, b));
+        sqlx::query("UPDATE artifacts SET size_bytes = $3 WHERE repository_id = $1 AND path = $2")
+            .bind(fx.repo_id)
+            .bind(jar_at("1.0.2"))
+            .bind(MAX_SHA512_ON_DEMAND_BYTES + 1)
+            .execute(&fx.pool)
+            .await
+            .expect("mark the jar as over the hashing cap");
+        let (s, b) = put(format!("{}.sha512", jar_at("1.0.2")), text(&wrong)).await;
+        steps.push(("a .sha512 of a jar over the cap", StatusCode::CREATED, s, b));
+
+        let app = fx.router_with_auth(super::router());
+        let (gs, served) = tdh::send(
+            app,
+            tdh::get(format!("/{}/{}.sha512", fx.repo_key, jar_at("1.0.0"))),
+        )
+        .await;
+        fx.teardown().await;
+
+        for (what, want, got, body) in &steps {
+            assert_eq!(got, want, "{what}: body={body}");
+        }
+        assert!(mismatch.contains("Checksum mismatch"), "{mismatch}");
+        assert_eq!(gs, StatusCode::OK);
+        assert_eq!(String::from_utf8_lossy(&served).trim(), good);
+    }
+
+    /// #5678: a released artifact's stored sidecar answered 409 even to a
+    /// byte-identical retry (Maven and Gradle retry a PUT after a lost
+    /// response), and a wrong sidecar uploaded BEFORE its artifact locked the
+    /// release so the deploy's own correct `.sha1` got 409. Now an identical
+    /// value is 200 and leaves the stored object alone, the artifact's own
+    /// digest replaces a stored value that does not match it, and any other
+    /// value is still 409.
+    #[tokio::test]
+    async fn test_released_sidecar_reupload_is_idempotent_5678() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let jar_path = "com/example/shop5678/shop-core/1.0.0/shop-core-1.0.0.jar";
+        let jar = bytes::Bytes::from_static(b"released shop-core 1.0.0 jar bytes 5678");
+        let good_sha1 = sha1_hex(&jar);
+        let good_sha512 = compute_checksum(&jar, ChecksumType::Sha512);
+        let forged = "0".repeat(40);
+        let other = "1".repeat(40);
+
+        let put = |leaf: String, body: bytes::Bytes| {
+            let app = fx.router_with_auth(super::router());
+            let uri = format!("/{}/{leaf}", fx.repo_key);
+            async move {
+                let (status, body) = tdh::send(app, tdh::put(uri, body)).await;
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let text = |v: &str| bytes::Bytes::from(v.to_string());
+
+        let mut steps: Vec<(&str, StatusCode, StatusCode, String)> = Vec::new();
+        let (s, b) = put(format!("{jar_path}.sha1"), text(&forged)).await;
+        steps.push(("a wrong .sha1 before its jar", StatusCode::CREATED, s, b));
+        let (s, b) = put(jar_path.to_string(), jar.clone()).await;
+        steps.push(("deploy the release jar", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{jar_path}.sha1"), text(&good_sha1)).await;
+        steps.push(("the deploy's own .sha1", StatusCode::CREATED, s, b));
+        let (s, b) = put(
+            format!("{jar_path}.sha1"),
+            text(&format!(
+                "{}  shop-core-1.0.0.jar\n",
+                good_sha1.to_uppercase()
+            )),
+        )
+        .await;
+        steps.push(("a retried .sha1, other spelling", StatusCode::OK, s, b));
+        let (s, b) = put(format!("{jar_path}.sha1"), text(&other)).await;
+        steps.push(("a different .sha1", StatusCode::CONFLICT, s, b));
+        let (s, b) = put(format!("{jar_path}.sha512"), text(&good_sha512)).await;
+        steps.push(("the .sha512", StatusCode::CREATED, s, b));
+        let (s, b) = put(format!("{jar_path}.sha512"), text(&good_sha512)).await;
+        steps.push(("a retried .sha512", StatusCode::OK, s, b));
+        let (s, b) = put(format!("{jar_path}.sha512"), text(&"2".repeat(128))).await;
+        steps.push(("a different .sha512", StatusCode::CONFLICT, s, b));
+
+        let app = fx.router_with_auth(super::router());
+        let (gs, served) =
+            tdh::send(app, tdh::get(format!("/{}/{jar_path}.sha1", fx.repo_key))).await;
+        fx.teardown().await;
+
+        for (what, want, got, body) in &steps {
+            assert_eq!(got, want, "{what}: body={body}");
+        }
+        assert_eq!(gs, StatusCode::OK);
+        assert_eq!(
+            String::from_utf8_lossy(&served).trim(),
+            good_sha1,
+            "the stored .sha1 is the deploy's, and the retry left it untouched"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_alias_build_artifact_id_containing_version_5678() {
+        let dir = "com/example/x-1.0-SNAPSHOT-y/1.0-SNAPSHOT";
+        let main = format!("{dir}/x-1.0-SNAPSHOT-y-1.0-SNAPSHOT.jar");
+        let sources = format!("{dir}/x-1.0-SNAPSHOT-y-1.0-SNAPSHOT-sources.jar");
+        assert_eq!(
+            snapshot_alias_build(
+                &main,
+                &format!("{dir}/x-1.0-SNAPSHOT-y-1.0-20261101.101010-4.jar")
+            ),
+            Some(("20261101.101010".to_string(), 4))
+        );
+        assert_eq!(
+            snapshot_alias_build(
+                &sources,
+                &format!("{dir}/x-1.0-SNAPSHOT-y-1.0-20261101.101010-4-sources.jar")
+            ),
+            Some(("20261101.101010".to_string(), 4))
+        );
+        assert_eq!(
+            snapshot_alias_build(
+                &main,
+                &format!("{dir}/x-1.0-SNAPSHOT-y-1.0-20261101.101010-4-sources.jar")
+            ),
+            None
+        );
+        // A filename that does not start with the directory's artifactId is
+        // not an alias of it.
+        assert_eq!(
+            snapshot_alias_build(
+                &format!("{dir}/other-1.0-SNAPSHOT.jar"),
+                &format!("{dir}/other-1.0-20261101.101010-4.jar")
+            ),
+            None
+        );
+    }
+
+    /// #5667: deleting the newest timestamped SNAPSHOT build left the stored
+    /// version-level `maven-metadata.xml` (uploaded verbatim by `mvn deploy`)
+    /// naming that build, so Maven resolved `-SNAPSHOT` to a file that now
+    /// 404s. The delete now drops the stored document, the next GET
+    /// regenerates it from the remaining builds, and with no build left it
+    /// answers 404.
+    #[tokio::test]
+    async fn test_deleting_newest_snapshot_build_regenerates_version_metadata_5667() {
+        use crate::api::handlers::repositories::{delete_artifact, DeleteArtifactQuery};
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::extract::{Path, Query, State};
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let dir = "com/example/shop5667/shop-core/1.0.0-SNAPSHOT";
+        let b1 = "shop-core-1.0.0-20261101.100000-1";
+        let b2 = "shop-core-1.0.0-20261102.100000-2";
+        let jar1 = bytes::Bytes::from_static(b"build 1 jar");
+        let jar2 = bytes::Bytes::from_static(b"build 2 jar");
+        let pom = |n: u8| {
+            bytes::Bytes::from(format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>com.example.shop5667</groupId>\
+                 <artifactId>shop-core</artifactId><version>1.0.0-SNAPSHOT</version>\
+                 <description>build {n}</description></project>"
+            ))
+        };
+        let stored_meta = |ts: &str, n: u32| {
+            bytes::Bytes::from(format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+  <groupId>com.example.shop5667</groupId>
+  <artifactId>shop-core</artifactId>
+  <version>1.0.0-SNAPSHOT</version>
+  <versioning>
+    <snapshot><timestamp>{ts}</timestamp><buildNumber>{n}</buildNumber></snapshot>
+    <lastUpdated>{lu}</lastUpdated>
+    <snapshotVersions>
+      <snapshotVersion><extension>jar</extension><value>1.0.0-{ts}-{n}</value><updated>{lu}</updated></snapshotVersion>
+      <snapshotVersion><extension>pom</extension><value>1.0.0-{ts}-{n}</value><updated>{lu}</updated></snapshotVersion>
+    </snapshotVersions>
+  </versioning>
+</metadata>
+"#,
+                lu = ts.replace('.', "")
+            ))
+        };
+        let meta_uri = format!("/{}/{dir}/maven-metadata.xml", fx.repo_key);
+        let get = |uri: String| {
+            let app = fx.router_with_auth(super::router());
+            async move {
+                let (s, b) = tdh::send(app, tdh::get(uri)).await;
+                (s, String::from_utf8_lossy(&b).into_owned())
+            }
+        };
+
+        // Two deploys, each followed by the verbatim version-level metadata
+        // the deploy plugin uploads.
+        let mut put_statuses = Vec::new();
+        for (leaf, body) in [
+            (format!("{b1}.jar"), jar1.clone()),
+            (format!("{b1}.pom"), pom(1)),
+            (
+                "maven-metadata.xml".to_string(),
+                stored_meta("20261101.100000", 1),
+            ),
+            (format!("{b2}.jar"), jar2.clone()),
+            (format!("{b2}.pom"), pom(2)),
+            (
+                "maven-metadata.xml".to_string(),
+                stored_meta("20261102.100000", 2),
+            ),
+        ] {
+            let app = fx.router_with_auth(super::router());
+            let (s, _) = tdh::send(
+                app,
+                tdh::put(format!("/{}/{dir}/{leaf}", fx.repo_key), body),
+            )
+            .await;
+            put_statuses.push((leaf, s));
+        }
+        let before = get(meta_uri.clone()).await;
+
+        let admin = tdh::admin_auth(fx.user_id, &fx.username);
+        let delete = |path: String| {
+            delete_artifact(
+                State(fx.state.clone()),
+                Extension(Some(admin.clone())),
+                Path((fx.repo_key.clone(), path)),
+                Query(DeleteArtifactQuery::default()),
+                HeaderMap::new(),
+            )
+        };
+        let mut deletes = Vec::new();
+        for leaf in [format!("{b2}.jar"), format!("{b2}.pom")] {
+            deletes.push(delete(format!("{dir}/{leaf}")).await.is_ok());
+        }
+        let after = get(meta_uri.clone()).await;
+        // `mvn`-style resolution: the alias and the timestamped name the
+        // metadata now advertises both resolve to build 1.
+        let alias = get(format!(
+            "/{}/{dir}/shop-core-1.0.0-SNAPSHOT.jar",
+            fx.repo_key
+        ))
+        .await;
+        let named = get(format!("/{}/{dir}/{b1}.jar", fx.repo_key)).await;
+
+        for leaf in [format!("{b1}.jar"), format!("{b1}.pom")] {
+            deletes.push(delete(format!("{dir}/{leaf}")).await.is_ok());
+        }
+        let emptied = get(meta_uri.clone()).await;
+        fx.teardown().await;
+
+        for (leaf, s) in put_statuses {
+            assert_eq!(s, StatusCode::CREATED, "{leaf}");
+        }
+        assert!(deletes.iter().all(|ok| *ok), "{deletes:?}");
+        assert_eq!(before.0, StatusCode::OK);
+        assert!(
+            before.1.contains("<buildNumber>2</buildNumber>"),
+            "{}",
+            before.1
+        );
+        assert_eq!(after.0, StatusCode::OK, "{}", after.1);
+        assert!(
+            after.1.contains("<timestamp>20261101.100000</timestamp>")
+                && after.1.contains("<buildNumber>1</buildNumber>"),
+            "the metadata must name the remaining build: {}",
+            after.1
+        );
+        assert!(
+            !after.1.contains("20261102.100000"),
+            "the deleted build must no longer be advertised: {}",
+            after.1
+        );
+        assert_eq!(alias.0, StatusCode::OK);
+        assert_eq!(alias.1.as_bytes(), &jar1[..]);
+        assert_eq!(named.0, StatusCode::OK);
+        assert_eq!(named.1.as_bytes(), &jar1[..]);
+        assert_eq!(
+            emptied.0,
+            StatusCode::NOT_FOUND,
+            "no build left, no metadata: {}",
+            emptied.1
+        );
+    }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_skip_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -13256,7 +16508,7 @@ mod remote_skip_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod maven_prefix_reserved_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -13510,7 +16762,7 @@ mod maven_prefix_reserved_tests {
 /// reporter's shape: a virtual over a main remote and a fringe remote that
 /// hosts a handful of groups; with the fringe one down, every
 /// `maven-metadata.xml` merge waited on it until the upstream timeout.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod upstream_filter_virtual_tests {
     use crate::api::handlers::test_db_helpers as tdh;
@@ -13703,7 +16955,7 @@ mod upstream_filter_virtual_tests {
 /// package archives, Remote and Virtual.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod scan_on_proxy_tests {
     use super::*;
@@ -14660,6 +17912,50 @@ mod scan_on_proxy_tests {
         fx.teardown().await;
     }
 
+    /// #4987: the checksum walk takes the artifact walk's local-owns-G:A:V
+    /// guard. A Remote member ahead of the hosted member that owns the G:A:V
+    /// is never asked for the checksum, so it cannot hand out a digest for a
+    /// coordinate published locally; the hosted member's checksum answers.
+    /// A G:A:V no hosted member owns still resolves through the Remote.
+    #[tokio::test]
+    async fn virtual_checksum_of_a_locally_owned_gav_skips_remote_members() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "maven").await else {
+            return;
+        };
+        let other = "com/acme/widget/2.0/widget-2.0.jar";
+        let forged = b"0123456789abcdef0123456789abcdef01234567".to_vec();
+        let state = virtual_state(&fx);
+        let remote = MockServer::start().await;
+        mount(&remote, &format!("{JAR}.sha1"), forged.clone(), 0).await;
+        mount(&remote, &format!("{other}.sha1"), forged.clone(), 1).await;
+        let (remote_id, _, remote_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "maven", &remote.uri(), 1).await;
+        let hosted_bytes = b"hosted-jar-4987".to_vec();
+        let (hosted_id, hosted_dir, _row) =
+            attach_hosted_member(&fx, &state, JAR, &hosted_bytes, 2).await;
+
+        let (owned, owned_body, _) = pull(&state, &fx.repo_key, &format!("{JAR}.sha1")).await;
+        let (unowned, unowned_body, _) = pull(&state, &fx.repo_key, &format!("{other}.sha1")).await;
+
+        remote.verify().await;
+        tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
+        tdh::cleanup_member_repo(&fx.pool, hosted_id, &hosted_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(owned, StatusCode::OK);
+        assert_eq!(
+            String::from_utf8_lossy(&owned_body),
+            compute_checksum(&hosted_bytes, ChecksumType::Sha1),
+            "the hosted member's checksum, not the remote's"
+        );
+        assert_eq!(unowned, StatusCode::OK);
+        assert_eq!(
+            &unowned_body[..],
+            &forged[..],
+            "no local owner: the remote answers"
+        );
+    }
+
     /// A scanning member that misses (upstream 404) or refuses its body as
     /// not what upstream published (`.sha1` mismatch, 502) is a miss, not a
     /// verdict: the next, non-scanning member serves, unscanned.
@@ -14786,7 +18082,7 @@ mod scan_on_proxy_tests {
 
 /// #4963 (#4573 gaps): `X-Checksum-SHA1` on a Virtual's unscanned serve from a
 /// Remote member, and on a HEAD for a remote Maven path.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod remote_sha1_header_4963_tests {
     use super::*;
@@ -15165,7 +18461,7 @@ mod remote_sha1_header_4963_tests {
 /// #4365 item 1: Maven/sbt `(cache_key, scannable)` decisions, per layout. For
 /// every well-formed path the key is exactly the path the cache already used,
 /// so no warm entry is orphaned.
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod serve_key_4365_tests {
     use super::*;
@@ -15287,7 +18583,7 @@ mod serve_key_4365_tests {
 /// #4365 item 5 at the route: an unreadable scan-on-proxy config is a 503 on
 /// the direct Remote route and on the Virtual walk, before any upstream
 /// request (it used to stream the Remote pull unscanned).
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod unreadable_config_route_4365_tests {
     use super::*;
@@ -15389,7 +18685,7 @@ mod unreadable_config_route_4365_tests {
     }
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod age_gate_4702_tests {
@@ -15498,7 +18794,16 @@ mod age_gate_4702_tests {
     }
 
     async fn get(state: &SharedState, key: &str, path: &str) -> (StatusCode, Bytes) {
-        let resp = match download(
+        let resp = get_response(state, key, path).await;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        (status, body)
+    }
+
+    async fn get_response(state: &SharedState, key: &str, path: &str) -> Response {
+        match download(
             State(state.clone()),
             Extension(None),
             Path((key.to_string(), path.to_string())),
@@ -15509,12 +18814,7 @@ mod age_gate_4702_tests {
         {
             Ok(r) => r,
             Err(r) => r,
-        };
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .expect("body");
-        (status, body)
+        }
     }
 
     /// #5151: a threshold of 0 needs no publish time, so an unreadable POM is
@@ -15667,6 +18967,141 @@ mod age_gate_4702_tests {
         );
     }
 
+    /// #6382: a gated document the strict parser rejects is refused with the
+    /// gate's retryable 503, on the listing and on its checksum sidecar, so a
+    /// lenient resolver cannot read it as an unfiltered version list.
+    #[tokio::test]
+    async fn unparseable_gated_metadata_is_refused_6382() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata><versioning>\
+                     <versions><version>2.0.0</version></versions></versioning></metadata>\n"
+            .to_vec();
+        let mock = upstream_with_metadata(body).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let path = format!("{G}/widget/maven-metadata.xml");
+        let meta = get(&state, &key, &path).await;
+        let sha1 = get(&state, &key, &format!("{path}.sha1")).await;
+        drop_repo(&pool, id).await;
+
+        for (what, (status, body)) in [("metadata", &meta), ("sha1", &sha1)] {
+            assert_eq!(
+                *status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{what}: {}",
+                String::from_utf8_lossy(body)
+            );
+            let json: serde_json::Value = serde_json::from_slice(body).expect("503 body is JSON");
+            assert_eq!(json["error"], "age_gate_unavailable", "{what}");
+            assert_eq!(json["package"], "com.example.agegate:widget", "{what}");
+        }
+    }
+
+    /// #6411: group-level plugin-prefix metadata has no version index or GAV
+    /// ids, so it is not an unparseable listing. A gated Remote and a gated
+    /// Virtual member must keep serving it, or `mvn prefix:goal` breaks.
+    #[tokio::test]
+    async fn plugin_prefix_metadata_is_served_by_gated_remote_and_virtual_6411() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        const PLUGIN_PATH: &str = "org/apache/maven/plugins/maven-metadata.xml";
+        let body = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n  <plugins>\n    \
+                     <plugin>\n      <name>Maven Compiler Plugin</name>\n      \
+                     <prefix>compiler</prefix>\n      \
+                     <artifactId>maven-compiler-plugin</artifactId>\n    </plugin>\n  \
+                     </plugins>\n</metadata>\n"
+            .to_vec();
+        let mock = upstream_with_metadata_at(PLUGIN_PATH, body.clone()).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+
+        let remote = get(&state, &key, PLUGIN_PATH).await;
+        let (virtual_id, virtual_key, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        tdh::link_virtual_member(&pool, virtual_id, id, 0).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let virtual_meta = get(&state, &virtual_key, PLUGIN_PATH).await;
+        drop_repo(&pool, virtual_id).await;
+        drop_repo(&pool, id).await;
+
+        assert_eq!(
+            remote.0,
+            StatusCode::OK,
+            "Remote: {}",
+            String::from_utf8_lossy(&remote.1)
+        );
+        assert_eq!(remote.1, Bytes::from(body));
+        assert_eq!(
+            virtual_meta.0,
+            StatusCode::OK,
+            "Virtual: {}",
+            String::from_utf8_lossy(&virtual_meta.1)
+        );
+        let xml = String::from_utf8_lossy(&virtual_meta.1);
+        assert!(xml.contains("<prefix>compiler</prefix>"), "{xml}");
+        assert!(
+            xml.contains("<artifactId>maven-compiler-plugin</artifactId>"),
+            "{xml}"
+        );
+    }
+
+    /// #6382: non-UTF-8 bytes cannot be checked for withheld versions, so a
+    /// gated listing refuses them instead of serving them verbatim.
+    #[tokio::test]
+    async fn non_utf8_gated_metadata_is_refused_6382() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body = b"\xff\xfe<metadata><groupId>com.example.agegate</groupId>\
+                     <artifactId>widget</artifactId><versioning><versions>\
+                     <version>2.0.0</version></versions></versioning></metadata>"
+            .to_vec();
+        let mock = upstream_with_metadata(body).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let (status, body) = get(&state, &key, &format!("{G}/widget/maven-metadata.xml")).await;
+        drop_repo(&pool, id).await;
+
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("503 body is JSON");
+        assert_eq!(json["error"], "age_gate_unavailable");
+    }
+
+    /// #6382: if the rewriter cannot reproduce a document that was parsed for
+    /// dating, refuse it rather than falling back to the upstream bytes. A
+    /// blocked version the document does not list forces `None` from the
+    /// rewriter, which is the divergence the guard is for.
+    #[test]
+    fn failed_listing_rewrite_refuses_upstream_bytes_6382() {
+        let xml = "<?xml version=\"1.0\"?><metadata><groupId>com.example.agegate</groupId>\
+                   <artifactId>widget</artifactId><versioning><versions>\
+                   <version>1.0.0</version></versions></versioning></metadata>";
+        let blocked = std::collections::HashSet::from(["2.0.0".to_string()]);
+        let err = rewrite_gated_listing(xml, &blocked, "remote", "com.example.agegate:widget")
+            .expect_err("a failed rewrite must refuse the listing");
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(rewrite_gated_listing(
+            xml,
+            &std::collections::HashSet::from(["1.0.0".to_string()]),
+            "remote",
+            "com.example.agegate:widget",
+        )
+        .is_ok());
+    }
+
     /// When the GA's `lastUpdated` is older than the gate, every listed
     /// version is old enough: the listing is served unchanged with no POM
     /// fetched.
@@ -15694,6 +19129,23 @@ mod age_gate_4702_tests {
             !probed,
             "no POM fetch when lastUpdated already dates every version"
         );
+    }
+
+    /// An upstream serving `body` as this GA's `maven-metadata.xml`, for the
+    /// fail-closed cases of #6382.
+    async fn upstream_with_metadata(body: Vec<u8>) -> MockServer {
+        upstream_with_metadata_at(&format!("{G}/widget/maven-metadata.xml"), body).await
+    }
+
+    /// An upstream serving `body` as `path`'s `maven-metadata.xml`.
+    async fn upstream_with_metadata_at(path: &str, body: Vec<u8>) -> MockServer {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&mock)
+            .await;
+        mock
     }
 
     /// `first_seen`: a version seen for the first time just now is young,
@@ -15799,14 +19251,11 @@ mod age_gate_4702_tests {
         assert_eq!(versions, vec![OLD.to_string()], "{xml}");
     }
 
-    /// A GA with more undated versions than one listing probes: the first
-    /// listing withholds the oldest undated ones, and the next listing probes
-    /// those instead of the already dated newest ones, so it lists them all.
-    #[tokio::test]
-    async fn listing_probe_budget_continues_on_the_next_listing_4702() {
-        let Some(pool) = tdh::try_pool().await else {
-            return;
-        };
+    /// An upstream GA `com.example.agegate:many` listing `total` versions
+    /// `1.0.1 ..`, all deployed in 2024 (POM `Last-Modified`), in a
+    /// `maven-metadata.xml` whose `lastUpdated` is a day ago, so dating them
+    /// takes POM probes. Returns the mock and the metadata document it serves.
+    async fn many_versions_upstream(total: usize) -> (MockServer, String) {
         let mock = MockServer::start().await;
         let old = http_date(
             chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")
@@ -15824,7 +19273,6 @@ mod age_gate_4702_tests {
             )
             .mount(&mock)
             .await;
-        let total = crate::services::age_gate_maven::LISTING_MAX_POM_PROBES + 6;
         let versions: Vec<String> = (1..=total).map(|i| format!("1.0.{i}")).collect();
         let listed: String = versions
             .iter()
@@ -15833,22 +19281,55 @@ mod age_gate_4702_tests {
         let recent = (chrono::Utc::now() - chrono::Duration::days(1))
             .format("%Y%m%d%H%M%S")
             .to_string();
+        let upstream_doc = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata><groupId>com.example.agegate</groupId>\
+             <artifactId>many</artifactId><versioning><latest>1.0.{total}</latest>\
+             <release>1.0.{total}</release><versions>{listed}</versions>\
+             <lastUpdated>{recent}</lastUpdated></versioning></metadata>\n"
+        );
         Mock::given(method("GET"))
             .and(wm_path(format!("/{G}/many/maven-metadata.xml")))
-            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata><groupId>com.example.agegate</groupId>\
-                 <artifactId>many</artifactId><versioning><latest>1.0.{total}</latest>\
-                 <release>1.0.{total}</release><versions>{listed}</versions>\
-                 <lastUpdated>{recent}</lastUpdated></versioning></metadata>\n"
-            )))
+            .respond_with(ResponseTemplate::new(200).set_body_string(upstream_doc.clone()))
             .mount(&mock)
             .await;
+        (mock, upstream_doc)
+    }
+
+    /// A GA with more undated versions than one listing probes: the first
+    /// listing withholds the oldest undated ones, and its checksum sidecars
+    /// and the next download within the memo window hash and serve that same
+    /// document (#6284); the next pass after the window probes the withheld
+    /// ones instead of the already dated newest ones, so it lists them all.
+    #[tokio::test]
+    async fn listing_probe_budget_continues_on_the_next_listing_4702() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let total = crate::services::age_gate_maven::LISTING_MAX_POM_PROBES + 6;
+        let (mock, upstream_doc) = many_versions_upstream(total).await;
         let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
         let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
         let state =
             tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
         let path = format!("{G}/many/maven-metadata.xml");
         let first = get(&state, &key, &path).await;
+        let sha1 = get(&state, &key, &format!("{path}.sha1")).await;
+        let md5 = get(&state, &key, &format!("{path}.md5")).await;
+        let again = get(&state, &key, &path).await;
+        // The memo window has passed: the next pass continues dating. Only
+        // this test's entry is dropped (a wrong key leaves it in place, and
+        // the "lists them all" assertion below then fails).
+        crate::services::age_gate_maven::forget_listing(
+            &crate::services::age_gate_maven::ListingMemoKey::new(
+                id,
+                &mock.uri(),
+                &path,
+                7,
+                "upstream_publish_time",
+                upstream_doc.as_bytes(),
+            ),
+        )
+        .await;
         let second = get(&state, &key, &path).await;
         let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(id)
@@ -15868,12 +19349,209 @@ mod age_gate_4702_tests {
             crate::services::age_gate_maven::LISTING_MAX_POM_PROBES,
             "the first listing dates only its probe budget"
         );
+        // #6284: the sidecars describe the body just served, not a second
+        // pass that dated more versions.
+        assert_eq!(sha1.0, StatusCode::OK);
+        assert_eq!(
+            String::from_utf8_lossy(&sha1.1),
+            compute_checksum(&first.1, ChecksumType::Sha1),
+            "the .sha1 must hash the served body"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&md5.1),
+            compute_checksum(&first.1, ChecksumType::Md5),
+            "the .md5 must hash the served body"
+        );
+        assert_eq!(
+            again, first,
+            "two downloads in the memo window are identical"
+        );
         assert_eq!(
             count(&second.1),
             total,
             "the next listing dates the rest: {}",
             String::from_utf8_lossy(&second.1)
         );
+    }
+
+    /// #6284 while a GA is being dated: concurrent requests serve one
+    /// document, whose `X-Checksum-*` headers and `.sha1` hash that body, the
+    /// response is `no-cache`, and a review decision drops the memo at once,
+    /// so a version rejected inside the window is withheld on the next GET.
+    #[tokio::test]
+    async fn dating_listing_is_consistent_and_follows_review_decisions_6284() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let total = crate::services::age_gate_maven::LISTING_MAX_POM_PROBES + 6;
+        let (mock, _) = many_versions_upstream(total).await;
+        let (id, key, dir) = gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let path = format!("{G}/many/maven-metadata.xml");
+        let (a, b) = tokio::join!(get(&state, &key, &path), get(&state, &key, &path));
+        let sha1 = get(&state, &key, &format!("{path}.sha1")).await;
+        let resp = get_response(&state, &key, &path).await;
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let (h_sha1, h_md5, h_cc) = (
+            header(MAVEN_CHECKSUM_SHA1_HEADER),
+            header(MAVEN_CHECKSUM_MD5_HEADER),
+            header("cache-control"),
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("body");
+
+        // Reject the newest listed (old, so allowed) version inside the window.
+        let newest = format!("1.0.{total}");
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let review_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status) \
+             VALUES ($1, 'com.example.agegate:many', $2, 'pending') RETURNING id",
+        )
+        .bind(id)
+        .bind(&newest)
+        .fetch_one(&pool)
+        .await
+        .expect("review");
+        let rejected = state
+            .age_gate_service
+            .as_deref()
+            .expect("age gate service")
+            .reject(review_id, user_id, Some("dtf 6284"))
+            .await;
+        let after = get(&state, &key, &path).await;
+
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        drop_repo(&pool, id).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        let lists = |body: &Bytes, v: &str| {
+            String::from_utf8_lossy(body).contains(&format!("<version>{v}</version>"))
+        };
+        assert_eq!(a.0, StatusCode::OK);
+        assert_eq!(a.1, b.1, "concurrent passes serve one document");
+        assert_eq!(body, a.1, "the memo serves that document");
+        assert_eq!(
+            String::from_utf8_lossy(&sha1.1),
+            compute_checksum(&a.1, ChecksumType::Sha1)
+        );
+        assert_eq!(
+            h_sha1.as_deref(),
+            Some(compute_checksum(&body, ChecksumType::Sha1).as_str())
+        );
+        assert_eq!(
+            h_md5.as_deref(),
+            Some(compute_checksum(&body, ChecksumType::Md5).as_str())
+        );
+        assert_eq!(
+            h_cc.as_deref(),
+            Some("no-cache"),
+            "partially dated: no-cache"
+        );
+        assert!(
+            lists(&a.1, &newest),
+            "{newest} is listed before the decision"
+        );
+        rejected.expect("reject");
+        assert_eq!(after.0, StatusCode::OK);
+        assert!(
+            !lists(&after.1, &newest),
+            "the rejection shows on the next GET: {}",
+            String::from_utf8_lossy(&after.1)
+        );
+    }
+
+    /// Through a Virtual whose only member is that Remote, with the member's
+    /// memo and the merge cache gone before the sidecar request (the windows
+    /// ran out): the sidecar dates nothing new, so its `.sha1` still hashes
+    /// the served merge, its merge is not cached, and the next listing dates
+    /// the rest (#6284).
+    #[tokio::test]
+    async fn virtual_metadata_checksum_matches_a_listing_still_being_dated_6284() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let total = crate::services::age_gate_maven::LISTING_MAX_POM_PROBES + 6;
+        let (mock, upstream_doc) = many_versions_upstream(total).await;
+        let (remote_id, _remote_key, dir) =
+            gated_remote(&pool, &mock, "upstream_publish_time").await;
+        let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "maven").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(remote_id)
+        .execute(&pool)
+        .await
+        .expect("member");
+        tdh::publish_repo(&pool, virtual_id).await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let path = format!("{G}/many/maven-metadata.xml");
+        let cache_key = (
+            virtual_id,
+            "com.example.agegate".to_string(),
+            "many".to_string(),
+        );
+        let member_memo = crate::services::age_gate_maven::ListingMemoKey::new(
+            remote_id,
+            &mock.uri(),
+            &path,
+            7,
+            "upstream_publish_time",
+            upstream_doc.as_bytes(),
+        );
+
+        let meta = get(&state, &virtual_key, &path).await;
+        crate::services::age_gate_maven::forget_listing(&member_memo).await;
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&cache_key).await;
+        let sha1 = get(&state, &virtual_key, &format!("{path}.sha1")).await;
+        let cached_after_sidecar = VIRTUAL_MAVEN_METADATA_CACHE.get(&cache_key).await;
+        let next = get(&state, &virtual_key, &path).await;
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&cache_key).await;
+        crate::services::age_gate_maven::forget_listing(&member_memo).await;
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(remote_id)
+            .execute(&pool)
+            .await;
+        drop_repo(&pool, virtual_id).await;
+        drop_repo(&pool, remote_id).await;
+
+        let listed = |body: &Bytes| {
+            let xml = String::from_utf8_lossy(body).to_string();
+            crate::formats::maven::parse_metadata_versions(&xml)
+                .unwrap()
+                .2
+                .len()
+        };
+        assert_eq!(meta.0, StatusCode::OK);
+        assert_eq!(
+            listed(&meta.1),
+            crate::services::age_gate_maven::LISTING_MAX_POM_PROBES
+        );
+        assert_eq!(sha1.0, StatusCode::OK);
+        assert_eq!(
+            String::from_utf8_lossy(&sha1.1),
+            compute_checksum(&meta.1, ChecksumType::Sha1),
+            "the .sha1 hashes the served merge"
+        );
+        assert!(
+            cached_after_sidecar.is_none(),
+            "a sidecar's merge is not cached"
+        );
+        assert_eq!(listed(&next.1), total, "the next listing dates the rest");
     }
 
     /// A spelling of the young jar's path that does not parse as a Maven
@@ -15921,11 +19599,39 @@ mod age_gate_4702_tests {
         assert_eq!(jar.0, StatusCode::OK);
         assert!(String::from_utf8_lossy(&meta.1).contains(&format!("<version>{YOUNG}</version>")));
     }
+
+    /// #6382 control: without the gate an unparseable upstream document is
+    /// still served verbatim; only a gated listing needs to fail closed.
+    #[tokio::test]
+    async fn ungated_remote_serves_unparseable_metadata_6382() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let body = b"<metadata><versioning><versions><version>2.0.0</version></versions></versioning></metadata>\n".to_vec();
+        let mock = upstream_with_metadata(body.clone()).await;
+        let (id, key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(mock.uri())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("upstream");
+        tdh::publish_repo(&pool, id).await;
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy_and_age_gate(pool.clone(), dir.to_str().unwrap(), proxy);
+        let (status, served) = get(&state, &key, &format!("{G}/widget/maven-metadata.xml")).await;
+        drop_repo(&pool, id).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, Bytes::from(body));
+    }
 }
 
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -15989,5 +19695,307 @@ mod duplicate_entry_tests {
         }
         let single = zip_with(&[(entry, good), ("org/demo/A.class", b"x")]);
         assert!(established(&check(&single).1));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod hosted_serve_verification_4989_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    /// #4989 (#4323 remainder): the hosted Maven download verifies the stored bytes against the
+    /// row. A corrupt object is the 502 `STORED_OBJECT_INTEGRITY` with none of
+    /// its bytes, not a 200 under the checksum it was uploaded with.
+    #[tokio::test]
+    async fn hosted_download_refuses_a_corrupt_object_4989() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        tdh::seed_corrupt_artifact(
+            &fx,
+            "com/example/v4989/1.0/v4989-1.0.jar",
+            "v4989",
+            "1.0",
+            "application/java-archive",
+            b"stored bytes 4989",
+            b"stored bytes 498X",
+        )
+        .await;
+        let key = fx.repo_key.clone();
+        let send = |req| tdh::send(fx.router_with_auth(super::router()), req);
+        let (get_0, body_0) = send(tdh::get(format!(
+            "/{key}/com/example/v4989/1.0/v4989-1.0.jar"
+        )))
+        .await;
+        let (head_0, _) = send(tdh::head(format!(
+            "/{key}/com/example/v4989/1.0/v4989-1.0.jar"
+        )))
+        .await;
+        fx.teardown().await;
+        tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
+        assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// #6345: age-gate decisions drop the Virtual GA merge cache, locally and on
+/// every replica.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod virtual_merge_gate_invalidation_6345_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::cache_invalidation::{
+        age_gate_decision_changed_payload, handle_notification_payload, parse_invalidation_payload,
+        CacheInvalidationHandles, InvalidationEvent, AGE_GATE_INVALIDATION_CHANNEL,
+    };
+
+    fn ga_key(virtual_id: Uuid) -> VirtualMetadataCacheKey {
+        (
+            virtual_id,
+            "com.example.gate6345".to_string(),
+            format!("a-{}", Uuid::new_v4()),
+        )
+    }
+
+    async fn warm(key: &VirtualMetadataCacheKey) {
+        VIRTUAL_MAVEN_METADATA_CACHE
+            .insert(key.clone(), Some(Bytes::from_static(b"<metadata/>")))
+            .await;
+    }
+
+    async fn cached(key: &VirtualMetadataCacheKey) -> bool {
+        VIRTUAL_MAVEN_METADATA_CACHE.get(key).await.is_some()
+    }
+
+    async fn add_member(pool: &PgPool, virtual_id: Uuid, member_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(member_id)
+        .execute(pool)
+        .await
+        .expect("add virtual member");
+    }
+
+    /// A decision on a gated Remote drops the merges of the Virtual over it
+    /// and of a Virtual nesting that one, keeps an unrelated Virtual's, and
+    /// publishes the same Virtuals to the other replicas.
+    #[tokio::test]
+    async fn decision_drops_merges_of_every_virtual_reaching_the_member() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+        let (inner, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        let (outer, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        let (other, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        let (other_member, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+        add_member(&pool, inner, remote).await;
+        add_member(&pool, outer, inner).await;
+        add_member(&pool, other, other_member).await;
+
+        let (k_inner, k_outer, k_other) = (ga_key(inner), ga_key(outer), ga_key(other));
+        for k in [&k_inner, &k_outer, &k_other] {
+            warm(k).await;
+        }
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(AGE_GATE_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+
+        crate::services::age_gate_service::invalidate_decision_memos(&pool, remote)
+            .settle()
+            .await;
+
+        assert!(
+            !cached(&k_inner).await,
+            "the Virtual over the member keeps a stale merge"
+        );
+        assert!(
+            !cached(&k_outer).await,
+            "the nesting Virtual keeps a stale merge"
+        );
+        assert!(
+            cached(&k_other).await,
+            "an unrelated Virtual's merge must stay"
+        );
+
+        // The other replicas are told the same Virtuals.
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::AgeGateDecisionChanged {
+                    repo_id,
+                    virtual_ids,
+                }) = parse_invalidation_payload(n.payload())
+                {
+                    if repo_id == remote {
+                        return virtual_ids;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the decision must be published on the age gate channel");
+        let mut published = published.expect("the reaching Virtuals were listed");
+        published.sort();
+        let mut expected = vec![inner, outer];
+        expected.sort();
+        assert_eq!(published, expected);
+
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&k_other).await;
+    }
+
+    /// A client that disconnects right after the decision commits drops the
+    /// handler future. The event, the repository's memos and the merge epoch
+    /// must already be done by then, and the spawned merge drop must still
+    /// finish. Polled by hand on this single-threaded runtime: the future is
+    /// dropped the moment the event is out, before the spawned task has run.
+    #[tokio::test]
+    async fn decision_survives_its_request_future_being_dropped() {
+        use crate::services::age_gate_maven::{memo_listing, remember_listing, ListingMemoKey};
+        use crate::services::age_gate_service::AgeGateService;
+        use crate::services::event_bus::EventBus;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "maven").await;
+        let (virt, _, _) = tdh::create_repo(&pool, "virtual", "maven").await;
+        add_member(&pool, virt, remote).await;
+        let (reviewer, _) = tdh::create_user(&pool).await;
+        let review: Uuid = sqlx::query_scalar(
+            "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status) \
+             VALUES ($1, 'com.example.gate6345:widget', '2.0.0', 'approved') RETURNING id",
+        )
+        .bind(remote)
+        .fetch_one(&pool)
+        .await
+        .expect("review row");
+
+        let merge = ga_key(virt);
+        warm(&merge).await;
+        let listing = ListingMemoKey::new(
+            remote,
+            "http://up/",
+            "com/example/gate6345/widget/maven-metadata.xml",
+            7,
+            "upstream_publish_time",
+            b"<metadata/>",
+        );
+        remember_listing(listing.clone(), Bytes::from_static(b"listing")).await;
+
+        let bus = Arc::new(EventBus::new(16));
+        let mut events = bus.subscribe();
+        let svc = AgeGateService::new(pool.clone(), bus);
+        let epoch_before = virtual_metadata_epoch();
+
+        let mut decision = Box::pin(svc.reject(review, reviewer, Some("dtf #6345")));
+        let emitted = loop {
+            if let std::task::Poll::Ready(r) = futures::poll!(decision.as_mut()) {
+                panic!(
+                    "the decision finished before it could be dropped (ok: {})",
+                    r.is_ok()
+                );
+            }
+            if let Ok(event) = events.try_recv() {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        };
+        drop(decision);
+
+        assert_eq!(emitted.event_type, "age_gate.rejected");
+        assert!(
+            memo_listing(&listing).await.is_none(),
+            "the listing memo survived"
+        );
+        assert!(
+            virtual_metadata_epoch() > epoch_before,
+            "the merge epoch did not move"
+        );
+
+        // The spawned drop outlives the request future.
+        let dropped = tokio::time::timeout(Duration::from_secs(10), async {
+            while cached(&merge).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            dropped.is_ok(),
+            "the Virtual's merge survived a dropped request"
+        );
+    }
+
+    fn handles() -> CacheInvalidationHandles {
+        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        CacheInvalidationHandles {
+            repo_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            repo_miss_cache: Arc::new(tokio::sync::RwLock::new(Default::default())),
+            permission_service: Arc::new(
+                crate::services::permission_service::PermissionService::new(pool),
+            ),
+            npm_packument_cache: None,
+        }
+    }
+
+    /// The receiving replica drops exactly the listed Virtuals' merges, and
+    /// every merge when the list is absent.
+    #[tokio::test]
+    async fn received_decision_drops_the_listed_virtuals_merges() {
+        let (hit, keep) = (Uuid::new_v4(), Uuid::new_v4());
+        let (k_hit, k_keep) = (ga_key(hit), ga_key(keep));
+        warm(&k_hit).await;
+        warm(&k_keep).await;
+
+        let payload = age_gate_decision_changed_payload(Uuid::new_v4(), Some(vec![hit]));
+        handle_notification_payload(&handles(), &payload).await;
+        assert!(!cached(&k_hit).await, "a listed Virtual keeps its merge");
+        assert!(cached(&k_keep).await, "an unlisted Virtual loses its merge");
+
+        let payload = age_gate_decision_changed_payload(Uuid::new_v4(), None);
+        handle_notification_payload(&handles(), &payload).await;
+        assert!(
+            !cached(&k_keep).await,
+            "an unlisted set must drop every merge"
+        );
+    }
+
+    /// A merge whose fan-out overlapped a decision is not kept: it may have
+    /// read the gate state from before the decision.
+    #[tokio::test]
+    async fn merge_started_before_a_decision_is_not_kept() {
+        let key = ga_key(Uuid::new_v4());
+        let before = virtual_metadata_epoch();
+        forget_virtual_metadata_merges(Some(&[Uuid::new_v4()]));
+        keep_virtual_metadata_merge(key.clone(), Some(Bytes::from_static(b"<old/>")), before).await;
+        assert!(!cached(&key).await, "a pre-decision merge was cached");
+
+        // Without a decision in between, the merge is kept. Retried in case
+        // another test in this process bumps the epoch meanwhile.
+        let mut kept = false;
+        for _ in 0..5 {
+            let epoch = virtual_metadata_epoch();
+            keep_virtual_metadata_merge(key.clone(), Some(Bytes::from_static(b"<new/>")), epoch)
+                .await;
+            if cached(&key).await {
+                kept = true;
+                break;
+            }
+        }
+        assert!(
+            kept,
+            "a merge with no decision during its fan-out must be kept"
+        );
+        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
     }
 }

@@ -356,6 +356,7 @@ async fn package_info(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             } = proxy_helpers::proxy_fetch_capped_encoded(
                 proxy,
                 repo.id,
@@ -436,9 +437,10 @@ async fn package_info(
             // member's registry blob is a signed protobuf, not JSON, and the
             // Remote arm of this same endpoint already forwards the
             // upstream's type. The literal survives only as the fallback for
-            // a member that declared none.
+            // a member that declared none. A member that could not answer
+            // makes an empty walk the retryable 503, not a 404 (#6426).
             let upstream_path = format!("packages/{}", name);
-            return proxy_helpers::resolve_virtual_metadata(
+            return proxy_helpers::resolve_virtual_metadata_reporting_unavailable(
                 &state.db,
                 auth.as_ref(),
                 state.proxy_service.as_deref(),
@@ -597,7 +599,9 @@ async fn download_tarball(
     let filename = tarball_file.trim_start_matches('/');
 
     let local_hit =
-        match proxy_helpers::find_local_by_filename_suffix(&state.db, repo.id, filename).await? {
+        match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename)
+            .await?
+        {
             Some(a) => Some(a),
             // #2674: a hosted registry advertises every case-variant row's
             // releases under the case-fold winner's spelling (`package_info`
@@ -864,18 +868,21 @@ async fn publish_package(
     //   - metadata.config (Erlang term format)
     //   - contents.tar.gz (the actual package files)
     //   - CHECKSUM (SHA-256 of the above)
-    // #2561: permit-scoped decode, fast-fail 503 on saturation.
-    let (pkg_name, pkg_version) = crate::util::bounded_archive::with_ingest_extraction(|| {
-        extract_name_version_from_tarball(&body)
-    })
-    .map_err(|e| e.into_response())?
-    .map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("Invalid hex tarball: {}", e),
-        )
-            .into_response()
-    })?;
+    // #2561: permit-scoped decode; on saturation it waits briefly
+    // for a slot, then sheds 503 (#6230).
+    let (pkg_name, pkg_version) =
+        crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
+            extract_name_version_from_tarball(&body)
+        })
+        .await
+        .map_err(|e| e.into_response())?
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid hex tarball: {}", e),
+            )
+                .into_response()
+        })?;
 
     if pkg_name.is_empty() || pkg_version.is_empty() {
         return Err((
@@ -913,9 +920,10 @@ async fn publish_package(
     // with a 500 on it). Accepting such a tarball only moved the failure to
     // every later read; rejecting it here with a 422 tells the publisher now
     // and leaves no artifact row or storage object behind.
-    let registry_facts = crate::util::bounded_archive::with_ingest_extraction(|| {
+    let registry_facts = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
         extract_registry_facts_from_tarball(&body)
     })
+    .await
     .map_err(|e| e.into_response())?;
     let (inner_checksum, requirements) = publishable_registry_facts(registry_facts)
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e).into_response())?;
@@ -939,7 +947,13 @@ async fn publish_package(
     )
     .await?;
 
-    let storage_key = build_hex_storage_key(&pkg_name, &pkg_version);
+    let storage_key = build_hex_storage_key(
+        crate::storage::StorageKeyScheme::from_env(),
+        &repo.storage_backend,
+        repo.id,
+        &pkg_name,
+        &pkg_version,
+    );
     proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
     let size_bytes = body.len() as i64;
@@ -978,6 +992,7 @@ async fn publish_package(
     crate::services::package_service::register_published_package(
         &state.db,
         &state.event_bus,
+        crate::services::package_service::PublishedArtifact::new(artifact_id, user_id),
         repo.id,
         "hex",
         &pkg_name,
@@ -1165,6 +1180,7 @@ async fn list_names(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             } = proxy_helpers::proxy_fetch_capped_encoded(
                 proxy,
                 repo.id,
@@ -1336,6 +1352,7 @@ async fn list_versions(
                 content_type,
                 content_encoding,
                 stale_since,
+                ..
             } = proxy_helpers::proxy_fetch_capped_encoded(
                 proxy,
                 repo.id,
@@ -1841,10 +1858,25 @@ fn build_hex_artifact_path(name: &str, version: &str) -> String {
     format!("{}/{}/{}", name, version, filename)
 }
 
-/// Build the storage key: `hex/{name}/{version}/{name}-{version}.tar`
-fn build_hex_storage_key(name: &str, version: &str) -> String {
+/// Build the storage key: `hex/{name}/{version}/{name}-{version}.tar`.
+///
+/// Repo-scoped on a shared cloud namespace (#5662), so two repositories
+/// holding the same package version do not collide on one key; reads go
+/// through the row's storage_key, so legacy flat-key rows keep serving.
+fn build_hex_storage_key(
+    scheme: crate::storage::StorageKeyScheme,
+    storage_backend: &str,
+    repo_id: Uuid,
+    name: &str,
+    version: &str,
+) -> String {
     let filename = build_hex_filename(name, version);
-    format!("hex/{}/{}/{}", name, version, filename)
+    scheme.write_key(
+        storage_backend,
+        "hex",
+        repo_id,
+        &format!("{}/{}/{}", name, version, filename),
+    )
 }
 
 /// Build a tarball download URL: `/hex/{repo_key}/tarballs/{name}-{version}.tar`
@@ -2785,24 +2817,55 @@ mod tests {
     // build_hex_storage_key
     // -----------------------------------------------------------------------
 
+    /// The key on a filesystem backend, which keeps the legacy flat layout.
+    fn fs_hex_storage_key(name: &str, version: &str) -> String {
+        build_hex_storage_key(
+            crate::storage::StorageKeyScheme::RepoScoped,
+            "filesystem",
+            Uuid::new_v4(),
+            name,
+            version,
+        )
+    }
+
     #[test]
     fn test_build_hex_storage_key() {
         assert_eq!(
-            build_hex_storage_key("jason", "1.4.0"),
+            fs_hex_storage_key("jason", "1.4.0"),
             "hex/jason/1.4.0/jason-1.4.0.tar"
         );
     }
 
     #[test]
     fn test_build_hex_storage_key_starts_with_hex() {
-        let key = build_hex_storage_key("plug", "2.0.0");
+        let key = fs_hex_storage_key("plug", "2.0.0");
         assert!(key.starts_with("hex/"));
     }
 
     #[test]
     fn test_build_hex_storage_key_contains_filename() {
-        let key = build_hex_storage_key("ecto", "3.11.0");
+        let key = fs_hex_storage_key("ecto", "3.11.0");
         assert!(key.ends_with("ecto-3.11.0.tar"));
+    }
+
+    #[test]
+    fn hex_storage_key_is_repo_scoped_on_cloud_5662() {
+        use crate::storage::StorageKeyScheme;
+        let repo_id = Uuid::new_v4();
+        let key =
+            |scheme, backend| build_hex_storage_key(scheme, backend, repo_id, "jason", "1.4.0");
+        for backend in ["s3", "gcs", "azure"] {
+            assert_eq!(
+                key(StorageKeyScheme::RepoScoped, backend),
+                format!("hex/{repo_id}/jason/1.4.0/jason-1.4.0.tar"),
+                "{backend}"
+            );
+            assert_eq!(
+                key(StorageKeyScheme::Flat, backend),
+                "hex/jason/1.4.0/jason-1.4.0.tar",
+                "{backend}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3366,6 +3429,34 @@ mod tests {
         tdh::send(f.router_with_auth(super::router()), req).await
     }
 
+    /// #5662: the same package version publishes into two Hex repositories on
+    /// a shared cloud namespace (on main the second answered 409).
+    #[tokio::test]
+    async fn same_package_publishes_to_two_cloud_repositories_5662() {
+        let metadata = r#"{<<"name">>, <<"shared5662">>}.
+{<<"version">>, <<"1.0.0">>}.
+"#;
+        let tar_data = build_tar(&[
+            ("CHECKSUM", REAL_CHECKSUM.as_bytes()),
+            ("metadata.config", metadata.as_bytes()),
+        ]);
+        tdh::assert_cloud_publish_is_repo_scoped(tdh::CloudPublishCase {
+            format: "hex",
+            key_prefix: "hex",
+            router: super::router,
+            publish: &|key| {
+                vec![tdh::post(
+                    format!("/{key}/publish"),
+                    "application/octet-stream",
+                    bytes::Bytes::from(tar_data.clone()),
+                )]
+            },
+            download: &|key| tdh::get(format!("/{key}/tarballs/shared5662-1.0.0.tar")),
+            expected: &tar_data,
+        })
+        .await;
+    }
+
     /// #2561: an authenticated hex publish decodes the outer tarball through
     /// the permit-scoped decode (uncontended) and stores the package.
     ///
@@ -3397,6 +3488,41 @@ mod tests {
         let row = tdh::catalog_row(&f.pool, f.repo_id, "pushpkg").await;
         f.teardown().await;
         assert!(row.is_some(), "a hex publish must write a packages row");
+    }
+
+    /// #6230: a hex publish whose repository's ingest bucket is full waits for
+    /// a permit instead of shedding 503 at once, and succeeds once one frees.
+    #[tokio::test]
+    async fn test_hex_publish_waits_for_ingest_permit_6230() {
+        let Some(f) = tdh::Fixture::setup("local", "hex").await else {
+            return;
+        };
+        let metadata = r#"{<<"name">>, <<"queuedpkg">>}.
+{<<"version">>, <<"1.0.0">>}.
+"#;
+        let tar_data = build_tar(&[
+            ("CHECKSUM", REAL_CHECKSUM.as_bytes()),
+            ("metadata.config", metadata.as_bytes()),
+        ]);
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{}/publish", f.repo_key))
+            .body(axum::body::Body::from(tar_data))
+            .unwrap();
+        let ((status, body), queued) =
+            crate::util::bounded_archive::test_support::run_queued_behind_full_tenant(
+                crate::util::bounded_archive::TenantKey::Repo(f.repo_id),
+                tdh::send(f.router_with_auth(super::router()), req),
+            )
+            .await;
+        f.teardown().await;
+        assert!(queued, "the publish must have waited for a permit");
+        assert!(
+            status.is_success(),
+            "a queued hex publish must succeed once a permit frees: {} {:?}",
+            status,
+            String::from_utf8_lossy(&body[..])
+        );
     }
 
     /// #4725: a hosted hex publish must queue a push sync task for a
@@ -4087,7 +4213,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Seed a hex release row at an explicit `path` — a real tarball in
-    /// storage plus a caller-chosen (valid 64-hex) outer checksum — the way
+    /// storage, recorded with its real SHA-256 as the outer checksum (the
+    /// download verifies the bytes against it, #4989) — the way
     /// legacy / generic-upload rows exist in the wild: the row's spelling can
     /// disagree in case with the fold-winner spelling the registry
     /// advertises. Returns the artifact id and the stored tarball bytes.
@@ -4096,7 +4223,6 @@ mod tests {
         name: &str,
         version: &str,
         path: &str,
-        checksum: &str,
     ) -> (Uuid, Vec<u8>) {
         let metadata =
             format!("{{<<\"name\">>,<<\"{name}\">>}}.\n{{<<\"version\">>,<<\"{version}\">>}}.\n");
@@ -4118,6 +4244,7 @@ mod tests {
             f.user_id,
         )
         .await;
+        let checksum = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&tar));
         sqlx::query("UPDATE artifacts SET checksum_sha256 = $1 WHERE id = $2")
             .bind(checksum)
             .bind(artifact_id)
@@ -4166,31 +4293,13 @@ mod tests {
 
         // Loser spelling "Foo" owns 2.0.0 (older row); winner spelling "foo"
         // owns 1.0.0 on a strictly newer second, so the fold picks "foo".
-        let (foo2_id, foo2_tar) = seed_release_at_path(
-            &f,
-            "Foo",
-            "2.0.0",
-            "Foo/2.0.0/Foo-2.0.0.tar",
-            &"2".repeat(64),
-        )
-        .await;
-        let (foo1_id, foo1_tar) = seed_release_at_path(
-            &f,
-            "foo",
-            "1.0.0",
-            "foo/1.0.0/foo-1.0.0.tar",
-            &"1".repeat(64),
-        )
-        .await;
+        let (foo2_id, foo2_tar) =
+            seed_release_at_path(&f, "Foo", "2.0.0", "Foo/2.0.0/Foo-2.0.0.tar").await;
+        let (foo1_id, foo1_tar) =
+            seed_release_at_path(&f, "foo", "1.0.0", "foo/1.0.0/foo-1.0.0.tar").await;
         // Unrelated package: must keep resolving to its own bytes.
-        let (bar_id, bar_tar) = seed_release_at_path(
-            &f,
-            "bar",
-            "1.0.0",
-            "bar/1.0.0/bar-1.0.0.tar",
-            &"3".repeat(64),
-        )
-        .await;
+        let (bar_id, bar_tar) =
+            seed_release_at_path(&f, "bar", "1.0.0", "bar/1.0.0/bar-1.0.0.tar").await;
         pin_created_at(&f, foo2_id, 1_750_000_000, 0).await;
         pin_created_at(&f, foo1_id, 1_750_000_010, 0).await;
         pin_created_at(&f, bar_id, 1_750_000_020, 0).await;
@@ -4268,30 +4377,12 @@ mod tests {
         // than the winner's). The canonical-spelling row must win version
         // 1.0.0: it is the row the exact-spelling download for
         // `foo-1.0.0.tar` resolves.
-        let (foo1_id, foo1_tar) = seed_release_at_path(
-            &f,
-            "foo",
-            "1.0.0",
-            "foo/1.0.0/foo-1.0.0.tar",
-            &"1".repeat(64),
-        )
-        .await;
-        let (big1_id, _) = seed_release_at_path(
-            &f,
-            "Foo",
-            "1.0.0",
-            "Foo/1.0.0/Foo-1.0.0.tar",
-            &"2".repeat(64),
-        )
-        .await;
-        let (foo2_id, _) = seed_release_at_path(
-            &f,
-            "foo",
-            "2.0.0",
-            "foo/2.0.0/foo-2.0.0.tar",
-            &"3".repeat(64),
-        )
-        .await;
+        let (foo1_id, foo1_tar) =
+            seed_release_at_path(&f, "foo", "1.0.0", "foo/1.0.0/foo-1.0.0.tar").await;
+        let (big1_id, _) =
+            seed_release_at_path(&f, "Foo", "1.0.0", "Foo/1.0.0/Foo-1.0.0.tar").await;
+        let (foo2_id, _) =
+            seed_release_at_path(&f, "foo", "2.0.0", "foo/2.0.0/foo-2.0.0.tar").await;
         pin_created_at(&f, foo1_id, 1_750_000_000, 0).await;
         pin_created_at(&f, big1_id, 1_750_000_010, 0).await;
         pin_created_at(&f, foo2_id, 1_750_000_020, 0).await;
@@ -4310,7 +4401,7 @@ mod tests {
         );
         assert_eq!(
             pkg.releases[0].outer_checksum,
-            Some(vec![0x11u8; 32]),
+            Some(<sha2::Sha256 as sha2::Digest>::digest(&foo1_tar).to_vec()),
             "the advertised 1.0.0 checksum must be the canonical-spelling row's"
         );
 
@@ -4503,6 +4594,50 @@ mod tests {
                 .await;
         }
         fx.teardown().await;
+    }
+
+    /// #6426: through a Virtual, `/packages/{name}` answers a member that
+    /// could not answer (here its upstream is unreachable) with 503 +
+    /// `Retry-After`, and a member whose upstream does not have the package
+    /// with 404. Both answered 404 before.
+    #[tokio::test]
+    async fn test_virtual_package_walk_answers_member_outage_with_503_6426() {
+        let Some(fx) = tdh::Fixture::setup("remote", "hex").await else {
+            return;
+        };
+        let missing = wiremock::MockServer::start().await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &missing.uri()).await;
+        let (dead_id, _, dead_virt, dead_key) =
+            tdh::create_remote_and_virtual(&fx.pool, "hex", "http://127.0.0.1:1").await;
+        let (miss_id, _, miss_virt, miss_key) =
+            tdh::create_remote_and_virtual(&fx.pool, "hex", &missing.uri()).await;
+        let mut got = Vec::new();
+        for key in [&dead_key, &miss_key] {
+            let app = tdh::router_anon(super::router(), state.clone());
+            let uri = format!("/{key}/packages/nopkg6426");
+            got.push(tdh::send_with_headers(app, tdh::get(uri)).await);
+        }
+        for id in [dead_virt, dead_id, miss_virt, miss_id] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+        assert_eq!(
+            got[0].0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable member"
+        );
+        assert!(
+            got[0].2.contains_key("retry-after"),
+            "503 carries Retry-After"
+        );
+        assert_eq!(
+            got[1].0,
+            StatusCode::NOT_FOUND,
+            "a member that does not have it"
+        );
     }
 
     /// #3281: the Virtual arm of `package_info` (pass 3,

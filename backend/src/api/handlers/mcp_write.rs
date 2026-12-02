@@ -775,7 +775,12 @@ async fn edit_impl(
         );
         return Ok(surface::json_ok(StatusCode::OK, &entry));
     }
-    let key = fmt::storage_key(name, version, &sha256);
+    let key = fmt::storage_key(
+        fmt::KeyScope::of(&repo.storage_backend, repo.id),
+        name,
+        version,
+        &sha256,
+    );
     super::proxy_helpers::put_artifact_bytes(state, &repo, &key, Bytes::from(bytes.clone()))
         .await
         .map_err(reproblem)?;
@@ -1512,7 +1517,13 @@ async fn upload_bundle(
             serde_json::json!({}),
         ));
     }
-    let storage_key = format!("mcp/{name}/{version}/bundles/{}/{file}", digests.sha256);
+    let storage_key = fmt::bundle_storage_key(
+        fmt::KeyScope::of(&repo.storage_backend, repo.id),
+        name,
+        version,
+        &digests.sha256,
+        file,
+    );
     let size_bytes = staged.size_bytes();
     super::proxy_helpers::put_staged_body(
         state,
@@ -1559,6 +1570,7 @@ async fn upload_bundle(
     crate::services::package_service::register_published_package(
         &state.db,
         &state.event_bus,
+        crate::services::package_service::PublishedArtifact::new(artifact_id, ext.user_id),
         repo.id,
         "mcp",
         name,
@@ -1779,7 +1791,7 @@ async fn download_bundle(
         .map_err(internal)
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -52,8 +52,9 @@ pub struct QualityCheckIssue {
 pub struct ArtifactHealthScore {
     pub id: Uuid,
     pub artifact_id: Uuid,
-    pub health_score: i32,
-    pub health_grade: String,
+    /// `None`: unrated, no component has a score (#5656).
+    pub health_score: Option<i32>,
+    pub health_grade: Option<String>,
     pub security_score: Option<i32>,
     pub license_score: Option<i32>,
     pub quality_score: Option<i32>,
@@ -103,6 +104,11 @@ pub struct QualityGate {
     pub enforce_on_download: bool,
     pub action: String,
     pub is_enabled: bool,
+    /// `rated`, `incomplete` or `any` (#4994, migration 361): the weakest
+    /// repository grade status `min_security_score` / `min_health_score`
+    /// accept. Read through
+    /// [`crate::models::security::AcceptedGradeStatus::from_db`].
+    pub accepted_grade_status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -132,8 +138,9 @@ pub struct QualityGateEvaluation {
     pub passed: bool,
     pub action: String,
     pub gate_name: String,
-    pub health_score: i32,
-    pub health_grade: String,
+    /// `None`: the artifact is unrated (#5656).
+    pub health_score: Option<i32>,
+    pub health_grade: Option<String>,
     pub violations: Vec<QualityGateViolation>,
     pub component_scores: ComponentScores,
 }

@@ -36,6 +36,10 @@
 //!   CopyObject (default: 1800). Control-plane calls (head/list/delete/exists)
 //!   keep a short [`S3_CONTROL_TIMEOUT`] so a wedged endpoint still fails fast.
 //!   Set to 0 to disable the bulk timeout entirely.
+//! - S3_READ_TIMEOUT_SECS: How long an object read (get, range, stream) may
+//!   receive nothing before it is retried on a new connection (default: 10).
+//!   Restarts on every byte, so it never caps a long download. Set to 0 to
+//!   disable it (#5230).
 //! - S3_MAX_SINGLE_COPY_BYTES: Largest object copied with one server-side
 //!   CopyObject (default: 5 GiB, AWS's cap). Larger sources are copied via
 //!   multipart UploadPartCopy in slices of this size. Clamped into
@@ -48,6 +52,10 @@
 //!   reach the object store, when it differs from S3_ENDPOINT (e.g. an
 //!   in-cluster MinIO service name). Presigned URLs are signed for and point
 //!   at this host; the backend's own S3 calls keep S3_ENDPOINT (#4417).
+//! - S3_VIRTUAL_HOSTED_STYLE: Address the bucket in the hostname
+//!   (`https://<bucket>.s3.<region>.amazonaws.com/<key>`) instead of the path
+//!   (default: false). Lets a TLS-inspecting proxy exempt one bucket by host.
+//!   With S3_ENDPOINT/S3_PUBLIC_ENDPOINT set, the endpoint must include the bucket.
 //!
 //! For CloudFront CDN:
 //! - CLOUDFRONT_DISTRIBUTION_URL: CloudFront distribution URL (optional)
@@ -111,6 +119,13 @@ const S3_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// impossible. 30 minutes matches the ceiling the GCS backend already uses for
 /// its streaming client (`gcs.rs`), keeping a cliff without capping transfers.
 const S3_DEFAULT_BULK_TIMEOUT_SECS: u64 = 1800;
+/// Default read-inactivity timeout, in seconds, of the client that reads
+/// objects (#5230). It restarts on every byte received, so it never caps a
+/// long download: it ends a request that has received nothing for this long,
+/// a pooled connection the far side dropped without a reset, which used to
+/// wait out the operating system's own timeout (30 to 50 s) on a cache hit.
+/// `object_store` retries the timed-out read on a fresh connection
+const S3_DEFAULT_READ_TIMEOUT_SECS: u64 = 10;
 /// S3 caps a multipart upload at 10,000 parts. Default and upper clamp of the
 /// configurable part budget ([`S3Config::max_parts`]); some S3-compatible
 /// providers cap an upload lower.
@@ -463,8 +478,10 @@ fn copy_part_ranges(size: u64, part_size: u64) -> Vec<(u64, u64)> {
 /// copy failed with `NoSuchKey` while a small object's single-request
 /// `CopyObject` succeeded.
 fn s3_copy_source_value(bucket: &str, full_key: &str) -> String {
+    // A raw header, not an `ObjectPath`, so an empty segment would reach S3
     let encoded: Vec<String> = stored_key_form(full_key)
         .split('/')
+        .filter(|segment| !segment.is_empty())
         .map(|segment| urlencoding::encode(segment).into_owned())
         .collect();
     format!("{}/{}", bucket, encoded.join("/"))
@@ -537,6 +554,17 @@ fn endpoint_is_aliyun_oss(endpoint: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         host == ALIYUN_OSS_HOST_SUFFIX || host.ends_with(&format!(".{}", ALIYUN_OSS_HOST_SUFFIX))
     })
+}
+
+/// True when `endpoint`'s host does not start with `<bucket>.`. Under
+/// virtual-hosted style a custom endpoint is used as is, so it must already
+/// name the bucket (#6288).
+fn endpoint_host_lacks_bucket(endpoint: &str, bucket: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return true;
+    };
+    !url.host_str()
+        .is_some_and(|host| host.starts_with(&format!("{}.", bucket)))
 }
 
 /// Resolve the provider dialect from the explicit `S3_PROVIDER` setting,
@@ -854,6 +882,11 @@ pub struct S3Config {
     /// `0` disables the bulk timeout. Default:
     /// [`S3_DEFAULT_BULK_TIMEOUT_SECS`] (#3180).
     pub bulk_timeout_secs: u64,
+    /// Read-inactivity timeout, in seconds, of object reads: get, get_range
+    /// and get_stream. Writes and server-side copies keep the bulk client,
+    /// where a store may send nothing until a long copy is done. `0` disables
+    /// it. Default: [`S3_DEFAULT_READ_TIMEOUT_SECS`] (#5230).
+    pub read_timeout_secs: u64,
     /// Overall HTTP request timeout, in seconds, for control-plane calls:
     /// head/exists/list/delete/multipart-create. Small fixed-cost round trips,
     /// so this stays short to fail fast on a wedged endpoint. `0` disables it.
@@ -874,6 +907,15 @@ pub struct S3Config {
     /// an upload below AWS's 10,000 parts.
     /// Clamped at use into [1, 10,000]. Default: [`S3_MULTIPART_MAX_PARTS`].
     pub max_parts: usize,
+    /// Connect timeout and retry budget for every request to the store
+    /// (`STORAGE_CONNECT_TIMEOUT_SECS` / `STORAGE_OPERATION_TIMEOUT_SECS`,
+    /// #5649). Without them each operation against a gone endpoint retried
+    /// 5s connection attempts for up to three minutes.
+    pub timeouts: crate::storage::StorageTimeouts,
+    /// Virtual-hosted-style addressing (`S3_VIRTUAL_HOSTED_STYLE`): bucket in
+    /// the hostname rather than the path, for the backend's own requests and
+    /// presigned URLs alike. Default: false (path-style).
+    pub virtual_hosted_style: bool,
 }
 
 /// CloudFront CDN configuration for signed URLs
@@ -896,7 +938,10 @@ impl S3Config {
         let endpoint = std::env::var("S3_ENDPOINT").ok();
         let public_endpoint =
             public_endpoint_from_env("S3_PUBLIC_ENDPOINT", EndpointPath::Forbidden)?;
-        let prefix = std::env::var("S3_PREFIX").ok();
+        // An empty or slash-only `S3_PREFIX` means no prefix
+        let prefix = std::env::var("S3_PREFIX")
+            .ok()
+            .filter(|p| !p.trim_matches('/').is_empty());
         if let Some(p) = prefix.as_deref() {
             if s3_prefix_collides_with_reserved_namespace(p) {
                 tracing::warn!(
@@ -938,6 +983,9 @@ impl S3Config {
         let disable_multi_delete = std::env::var("S3_DISABLE_MULTI_DELETE")
             .map(|v| v.to_lowercase() == "true" || v == "1")
             .unwrap_or(false);
+        let virtual_hosted_style = std::env::var("S3_VIRTUAL_HOSTED_STYLE")
+            .map(|v| v.to_lowercase() == "true" || v == "1")
+            .unwrap_or(false);
         let provider = detect_s3_provider(
             std::env::var("S3_PROVIDER").ok().as_deref(),
             endpoint.as_deref(),
@@ -954,6 +1002,10 @@ impl S3Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(S3_DEFAULT_BULK_TIMEOUT_SECS);
+        let read_timeout_secs: u64 = std::env::var("S3_READ_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(S3_DEFAULT_READ_TIMEOUT_SECS);
         let control_timeout_secs: u64 = std::env::var("S3_CONTROL_TIMEOUT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -986,9 +1038,12 @@ impl S3Config {
             pool_max_idle_per_host,
             pool_idle_timeout_secs,
             bulk_timeout_secs,
+            read_timeout_secs,
             control_timeout_secs,
             max_single_copy_bytes,
             max_parts,
+            timeouts: crate::storage::StorageTimeouts::from_env(),
+            virtual_hosted_style,
         })
     }
 
@@ -1056,10 +1111,19 @@ impl S3Config {
             pool_max_idle_per_host: 256,
             pool_idle_timeout_secs: 90,
             bulk_timeout_secs: S3_DEFAULT_BULK_TIMEOUT_SECS,
+            read_timeout_secs: S3_DEFAULT_READ_TIMEOUT_SECS,
             control_timeout_secs: S3_CONTROL_TIMEOUT.as_secs(),
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
+            timeouts: crate::storage::StorageTimeouts::default(),
+            virtual_hosted_style: false,
         }
+    }
+
+    /// Use virtual-hosted-style addressing (`S3_VIRTUAL_HOSTED_STYLE`).
+    pub fn with_virtual_hosted_style(mut self, enabled: bool) -> Self {
+        self.virtual_hosted_style = enabled;
+        self
     }
 
     /// Set storage path format (for Artifactory compatibility)
@@ -1130,9 +1194,21 @@ impl S3Config {
         self
     }
 
+    /// Override the object-read inactivity timeout (seconds). `0` disables it.
+    pub fn with_read_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.read_timeout_secs = timeout_secs;
+        self
+    }
+
     /// Override the control-plane request timeout (seconds). `0` disables it.
     pub fn with_control_timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.control_timeout_secs = timeout_secs;
+        self
+    }
+
+    /// Override the connect timeout and retry budget (#5649).
+    pub fn with_storage_timeouts(mut self, timeouts: crate::storage::StorageTimeouts) -> Self {
+        self.timeouts = timeouts;
         self
     }
 
@@ -1267,6 +1343,121 @@ fn s3_requests_are_signed(access_key: Option<&str>, secret_key: Option<&str>) ->
     explicit_pair || !anonymous_s3_enabled()
 }
 
+/// Which S3 client a retry policy is for (#5649).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum S3Plane {
+    /// Head, exists, list, delete, multipart create/abort: small requests.
+    Control,
+    /// Payload get/put, multipart parts, server-side copy.
+    Bulk,
+}
+
+/// Retries of one bulk S3 request. With the 3s connect timeout and the 2s
+/// backoff cap, a store that is gone answers `503` after about
+/// 6 x (3s + 2s) = 30s at most.
+const S3_BULK_MAX_RETRIES: usize = 5;
+
+/// The retry policy for each S3 client (#5649).
+///
+/// `object_store` retries a failed connect, a timeout and a 5xx for up to
+/// three minutes by default, backing off up to 15s between attempts. Against
+/// a stopped MinIO, whose host no longer answers, each attempt also waited
+/// out a 5s connect timeout, which turned every upload and download into a
+/// request that hung until the store came back.
+///
+/// `object_store` measures the retry budget from the start of the request
+/// and checks it only after a failure, so the budget must outlast the
+/// request itself, or a long transfer loses every retry: a multipart part
+/// answered `503 SlowDown` after 12s, or a download reset mid-stream, would
+/// fail outright under a 10s budget. Hence two policies:
+///
+/// * **Control**: budget `STORAGE_OPERATION_TIMEOUT_SECS` (default 15s),
+///   `object_store`'s retry count. These requests are short, so the budget
+///   is what binds and a dead store answers `503` within it.
+/// * **Bulk**: budget `STORAGE_BULK_RETRY_TIMEOUT_SECS` (default 180s, as
+///   `object_store`'s own) so a long transfer keeps its retries, bounded
+///   instead by [`S3_BULK_MAX_RETRIES`] when the store is gone.
+///
+/// Both cap the pause between attempts at
+/// [`crate::storage::STORAGE_MAX_RETRY_BACKOFF`]; with the connect timeout,
+/// that cap is what removes the hang.
+fn s3_retry_config(
+    timeouts: &crate::storage::StorageTimeouts,
+    plane: S3Plane,
+) -> object_store::RetryConfig {
+    let (max_retries, retry_timeout) = match plane {
+        S3Plane::Control => (
+            object_store::RetryConfig::default().max_retries,
+            timeouts.operation,
+        ),
+        S3Plane::Bulk => (S3_BULK_MAX_RETRIES, timeouts.bulk_retry),
+    };
+    object_store::RetryConfig {
+        backoff: object_store::BackoffConfig {
+            max_backoff: crate::storage::STORAGE_MAX_RETRY_BACKOFF,
+            ..Default::default()
+        },
+        max_retries,
+        retry_timeout,
+    }
+}
+
+/// `object_store`'s rendering of a non-success response (its `RequestError`),
+/// which names neither the request URL nor the object path.
+const S3_STATUS_PREFIX: &str = "Server returned non-2xx status code: ";
+/// `object_store`'s rendering of a 200 whose body is an error document.
+const S3_ERROR_BODY_PREFIX: &str = "Server returned error response: ";
+
+/// Whether an `object_store` error means the store could not be reached or
+/// did not answer in time, or refused the write for lack of space (#5649,
+/// #5650).
+///
+/// Only typed parts of the error are read, never the whole message, which
+/// carries the object path and request URL (a key named `QuotaExceeded.bin`
+/// must not make a 507):
+///
+/// * the transport kind of the `HttpError` `object_store` gave up on
+///   (connect / timeout / interrupted);
+/// * otherwise the failed response, taken from the one link of the error
+///   chain that renders only the response: `object_store`'s request error,
+///   `Server returned non-2xx status code: <status>: <body>`. The status is
+///   parsed from there and the error code from the body's `<Code>` element
+///   (MinIO's `XMinioAdminBucketQuotaExceeded` for a PUT into a bucket at its
+///   quota). The links above it prefix the method, URL and path.
+fn s3_failure_class(err: &object_store::Error) -> Option<crate::storage::StorageFailure> {
+    use crate::storage::failure::xml_error_code;
+    use crate::storage::StorageFailure;
+    use object_store::client::{HttpError, HttpErrorKind};
+
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if let Some(http) = e.downcast_ref::<HttpError>() {
+            return matches!(
+                http.kind(),
+                HttpErrorKind::Connect
+                    | HttpErrorKind::Timeout
+                    | HttpErrorKind::Request
+                    | HttpErrorKind::Interrupted
+            )
+            .then_some(StorageFailure::Unavailable);
+        }
+        let rendered = e.to_string();
+        if let Some(rest) = rendered.strip_prefix(S3_STATUS_PREFIX) {
+            let status = rest
+                .get(..3)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body = rest.split_once(": ").map_or("", |(_, body)| body);
+            return StorageFailure::from_http_status(status, xml_error_code(body));
+        }
+        if let Some(body) = rendered.strip_prefix(S3_ERROR_BODY_PREFIX) {
+            return StorageFailure::from_http_status(0, xml_error_code(body));
+        }
+        current = e.source();
+    }
+    None
+}
+
 /// Classify an `object_store::Error` from S3 into a human-readable
 /// diagnostic. Used by both the runtime `health_check` and the boot
 /// `startup_probe` so the operator sees the same actionable message in
@@ -1289,6 +1480,10 @@ fn s3_requests_are_signed(access_key: Option<&str>, secret_key: Option<&str>) ->
 pub(crate) fn classify_s3_error(err: &object_store::Error) -> String {
     let full = err.to_string();
     let l = full.to_lowercase();
+    // object_store prints its retry settings (`retry_timeout: 15s`) on every
+    // retried error, so that text says nothing about why the request failed
+    // and must not make a reset connection read as a timeout (#5858).
+    let cause = l.replace("retry_timeout", "");
     // The raw text is kept for searchability, minus any request URL (#3954):
     // object_store embeds the endpoint, bucket and key URL in generic and
     // retry errors, and this message now reaches INFO logs and exported span
@@ -1326,10 +1521,20 @@ pub(crate) fn classify_s3_error(err: &object_store::Error) -> String {
     {
         "S3 network unreachable. No route from the container to the \
          endpoint. Likely a NetworkPolicy, firewall, or egress rule."
-    } else if l.contains("timeout") || l.contains("timed out") {
+    } else if cause.contains("timeout") || cause.contains("timed out") {
         "S3 connection timed out. Endpoint dropped packets or is behind \
          a stalled proxy. If you use a custom CA, also confirm S3_CA_CERT_PATH \
          is set so TLS does not fall back to system trust."
+    } else if cause.contains("connection reset")
+        || cause.contains("broken pipe")
+        || cause.contains("connection closed")
+        || cause.contains("unexpected eof")
+        || cause.contains("error sending request")
+    {
+        "S3 connection reset. The endpoint, or a load balancer or proxy in \
+         front of it, closed the connection before the request completed. \
+         Check the endpoint's health and logs, and the idle and request \
+         timeouts of any proxy in between."
     } else if l.contains("403") || l.contains("access denied") || l.contains("forbidden") {
         "S3 access denied (403). Credentials are reaching the endpoint \
          but lack permission on the bucket. Confirm S3_BUCKET, the IAM \
@@ -1355,7 +1560,12 @@ pub(crate) fn classify_s3_error(err: &object_store::Error) -> String {
         "S3 request failed"
     };
 
-    format!("{}. caused by: {}", category, raw)
+    // #5649 / #5650: lead with the marker the HTTP layer maps to
+    // `503 STORAGE_UNAVAILABLE` / `507 STORAGE_FULL`.
+    match s3_failure_class(err) {
+        Some(class) => class.tag(format!("{}. caused by: {}", category, raw)),
+        None => format!("{}. caused by: {}", category, raw),
+    }
 }
 
 /// Replace every `http(s)://...` URL in `text` with `<url>` (#3954).
@@ -1491,9 +1701,12 @@ pub struct S3Backend {
     store: AmazonS3,
     /// Bulk-transfer client (#3180). Same credentials and endpoint as
     /// [`Self::store`], but with a request timeout sized for multi-GB object
-    /// payloads instead of the control-plane cliff. Used only by `get`/`put`,
-    /// `get_stream`/`put_stream`, and `copy`.
+    /// payloads instead of the control-plane cliff. Used by `put`,
+    /// `put_stream` and `copy`.
     bulk_store: AmazonS3,
+    /// [`Self::bulk_store`] with a read-inactivity timeout, for `get`,
+    /// `get_range` and `get_stream` (#5230).
+    read_store: AmazonS3,
     /// Bucket name, kept for the `x-amz-copy-source` header of hand-rolled
     /// `UploadPartCopy` requests (#3164).
     bucket: String,
@@ -1573,7 +1786,14 @@ impl S3Backend {
     ) -> Result<AmazonS3> {
         let timeout = (config.control_timeout_secs > 0)
             .then(|| Duration::from_secs(config.control_timeout_secs));
-        Self::build_store_with_timeout(config, access_key, secret_key, timeout)
+        Self::build_store_with_timeout(
+            config,
+            access_key,
+            secret_key,
+            timeout,
+            None,
+            S3Plane::Control,
+        )
     }
 
     /// Build the bulk-transfer store used for object payload movement:
@@ -1590,7 +1810,29 @@ impl S3Backend {
     ) -> Result<AmazonS3> {
         let timeout =
             (config.bulk_timeout_secs > 0).then(|| Duration::from_secs(config.bulk_timeout_secs));
-        Self::build_store_with_timeout(config, access_key, secret_key, timeout)
+        Self::build_store_with_timeout(config, access_key, secret_key, timeout, None, S3Plane::Bulk)
+    }
+
+    /// [`Self::build_bulk_store`] for object reads only, with the
+    /// read-inactivity timeout of [`S3Config::read_timeout_secs`] (#5230).
+    /// Its own connection pool, so a write or copy never waits on it
+    fn build_read_store(
+        config: &S3Config,
+        access_key: Option<&str>,
+        secret_key: Option<&str>,
+    ) -> Result<AmazonS3> {
+        let timeout =
+            (config.bulk_timeout_secs > 0).then(|| Duration::from_secs(config.bulk_timeout_secs));
+        let read_timeout =
+            (config.read_timeout_secs > 0).then(|| Duration::from_secs(config.read_timeout_secs));
+        Self::build_store_with_timeout(
+            config,
+            access_key,
+            secret_key,
+            timeout,
+            read_timeout,
+            S3Plane::Bulk,
+        )
     }
 
     /// Clamp the configured single-copy ceiling into what the S3 API can
@@ -1618,7 +1860,8 @@ impl S3Backend {
     /// SigV4-signed per-call with [`AwsAuthorizer`], reusing the store's
     /// credential chain.
     fn build_raw_http_client(config: &S3Config) -> Result<reqwest::Client> {
-        let mut builder = crate::services::http_client::plain_client_builder();
+        let mut builder = crate::services::http_client::plain_client_builder()
+            .connect_timeout(config.timeouts.connect);
         if let Some(ca_path) = &config.ca_cert_path {
             let pem = std::fs::read(ca_path).map_err(|e| {
                 AppError::Config(format!("Failed to read CA cert '{}': {}", ca_path, e))
@@ -1643,13 +1886,18 @@ impl S3Backend {
         access_key: Option<&str>,
         secret_key: Option<&str>,
         timeout: Option<Duration>,
+        read_timeout: Option<Duration>,
+        plane: S3Plane,
     ) -> Result<AmazonS3> {
         let mut client_opts = object_store::ClientOptions::new()
             .with_user_agent(http::HeaderValue::from_static(
                 crate::services::http_client::DEFAULT_USER_AGENT,
             ))
             .with_pool_max_idle_per_host(config.pool_max_idle_per_host)
-            .with_pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_secs));
+            .with_pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_secs))
+            // #5649: `object_store` allows 5s per connection attempt; a
+            // stopped store should be noticed sooner than that.
+            .with_connect_timeout(config.timeouts.connect);
 
         // `object_store` defaults this to 30s and applies it from the start of
         // connect until the response body is fully read, so it caps total
@@ -1659,6 +1907,9 @@ impl S3Backend {
             Some(t) => client_opts.with_timeout(t),
             None => client_opts.with_timeout_disabled(),
         };
+        if let Some(t) = read_timeout {
+            client_opts = client_opts.with_read_timeout(t);
+        }
 
         if config
             .endpoint
@@ -1693,10 +1944,14 @@ impl S3Backend {
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)
-            .with_client_options(client_opts);
+            .with_client_options(client_opts)
+            .with_retry(s3_retry_config(&config.timeouts, plane));
 
         if let Some(endpoint) = &config.endpoint {
             builder = builder.with_endpoint(endpoint);
+        }
+        if config.virtual_hosted_style {
+            builder = builder.with_virtual_hosted_style_request(true);
         }
 
         // ECS Fargate task role credentials
@@ -1969,8 +2224,28 @@ impl S3Backend {
 
         let store = Self::build_store(&config, None, None)?;
         let bulk_store = Self::build_bulk_store(&config, None, None)?;
+        let read_store = Self::build_read_store(&config, None, None)?;
 
         let signing_store = Self::build_signing_store(&config)?;
+
+        if config.virtual_hosted_style {
+            for (var, endpoint) in [
+                ("S3_ENDPOINT", &config.endpoint),
+                ("S3_PUBLIC_ENDPOINT", &config.public_endpoint),
+            ] {
+                if let Some(e) = endpoint {
+                    if endpoint_host_lacks_bucket(e, &config.bucket) {
+                        tracing::warn!(
+                            bucket = %config.bucket,
+                            endpoint = %e,
+                            "S3_VIRTUAL_HOSTED_STYLE is on but {} does not start with \
+                             '<bucket>.', requests go to that host as is (#6288)",
+                            var
+                        );
+                    }
+                }
+            }
+        }
 
         if config.redirect_downloads {
             tracing::info!(
@@ -1980,6 +2255,7 @@ impl S3Backend {
                 dedicated_signing_creds = config.presign_access_key.is_some()
                     && config.presign_secret_key.is_some(),
                 public_endpoint = config.public_endpoint.as_deref().unwrap_or("-"),
+                virtual_hosted_style = config.virtual_hosted_style,
                 "S3 redirect downloads enabled"
             );
             if config.endpoint.is_some()
@@ -2019,6 +2295,7 @@ impl S3Backend {
         Ok(Self {
             store,
             bulk_store,
+            read_store,
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: (config.bulk_timeout_secs > 0)
@@ -2117,7 +2394,7 @@ impl S3Backend {
         );
 
         let path: ObjectPath = fallback_full_key.into();
-        match self.bulk_store.get(&path).await {
+        match self.read_store.get(&path).await {
             Ok(result) => {
                 // STREAMING-EXEMPT: storage-internal object_store GetResult::bytes() full-body read — same exempt category as the S3/Azure/GCS get() fallbacks that back the streaming get impl; not one of the 3 clippy-gated shapes but tracked under #1608
                 let bytes = result.bytes().await.map_err(|e| {
@@ -2167,7 +2444,7 @@ impl S3Backend {
         );
 
         let path: ObjectPath = fallback_full_key.into();
-        match self.bulk_store.get_range(&path, range).await {
+        match self.read_store.get_range(&path, range).await {
             Ok(bytes) => {
                 tracing::info!(
                     key = %key,
@@ -2282,7 +2559,7 @@ impl super::StorageBackend for S3Backend {
         let full_key = self.full_key(key);
         let path: ObjectPath = full_key.into();
 
-        match self.bulk_store.get(&path).await {
+        match self.read_store.get(&path).await {
             Ok(result) => {
                 // STREAMING-EXEMPT: storage-internal object_store GetResult::bytes() full-body read — same exempt category as the S3/Azure/GCS get() fallbacks that back the streaming get impl; not one of the 3 clippy-gated shapes but tracked under #1608
                 let bytes = result.bytes().await.map_err(|e| {
@@ -2446,54 +2723,18 @@ impl super::StorageBackend for S3Backend {
         key: &str,
         expires_in: Duration,
     ) -> Result<Option<PresignedUrl>> {
-        if !self.redirect_downloads {
-            return Ok(None);
-        }
+        self.presign_get(key, expires_in, None).await
+    }
 
-        let full_key = self.full_key(key);
-
-        if let Some(cf) = &self.cloudfront {
-            let url = self.generate_cloudfront_signed_url(cf, &full_key, expires_in)?;
-            tracing::debug!(
-                key = %key, expires_in_secs = expires_in.as_secs(), source = "cloudfront",
-                "Generated CloudFront signed URL"
-            );
-            return Ok(Some(PresignedUrl {
-                url,
-                expires_in,
-                source: PresignedUrlSource::CloudFront,
-            }));
-        }
-
-        use object_store::signer::Signer;
-
-        let path: ObjectPath = full_key.into();
-        let signer = self.signing_store.as_ref().unwrap_or(&self.store);
-
-        // S3 enforces a maximum presigned URL expiry of 7 days
-        let clamped_expiry = Duration::from_secs(expires_in.as_secs().min(604800));
-
-        let presigned_url = signer
-            .signed_url(http::Method::GET, &path, clamped_expiry)
+    #[tracing::instrument(err(Display, level = "info"), skip(self), fields(otel.kind = "client", storage.system = "s3", storage.operation = "get_presigned_download_url"))]
+    async fn get_presigned_download_url(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: &str,
+    ) -> Result<Option<PresignedUrl>> {
+        self.presign_get(key, expires_in, Some(content_disposition))
             .await
-            .map_err(|e| {
-                s3_storage_error(
-                    format!("Failed to generate presigned URL for '{}'", key),
-                    &e,
-                )
-            })?;
-
-        tracing::debug!(
-            key = %key, expires_in_secs = clamped_expiry.as_secs(), source = "s3",
-            dedicated_signer = self.signing_store.is_some(),
-            "Generated S3 presigned URL"
-        );
-
-        Ok(Some(PresignedUrl {
-            url: presigned_url.to_string(),
-            expires_in: clamped_expiry,
-            source: PresignedUrlSource::S3,
-        }))
     }
 
     async fn list_keys(&self, prefix: &str) -> Result<Option<Vec<super::ListedKey>>> {
@@ -2518,7 +2759,7 @@ impl super::StorageBackend for S3Backend {
         let path: ObjectPath = full_key.into();
         let key_owned = key.to_string();
 
-        let result = match self.bulk_store.get(&path).await {
+        let result = match self.read_store.get(&path).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => {
                 // #2927: mirror `get()` / `get_range()` (and the GCS/Azure
@@ -2573,7 +2814,7 @@ impl super::StorageBackend for S3Backend {
         let full_key = self.full_key(key);
         let path: ObjectPath = full_key.into();
 
-        match self.bulk_store.get_range(&path, range.clone()).await {
+        match self.read_store.get_range(&path, range.clone()).await {
             Ok(bytes) => {
                 tracing::debug!(
                     key = %key,
@@ -2795,6 +3036,71 @@ impl super::StorageBackend for S3Backend {
 
 /// Extended S3 backend operations (for StorageService compatibility)
 impl S3Backend {
+    /// A presigned GET for `key`, answering `content_disposition` when set.
+    /// CloudFront URLs leave it out: the distribution decides which query
+    /// parameters reach the bucket
+    async fn presign_get(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: Option<&str>,
+    ) -> Result<Option<PresignedUrl>> {
+        if !self.redirect_downloads {
+            return Ok(None);
+        }
+
+        let full_key = self.full_key(key);
+
+        if let Some(cf) = &self.cloudfront {
+            let url = self.generate_cloudfront_signed_url(cf, &full_key, expires_in)?;
+            tracing::debug!(
+                key = %key, expires_in_secs = expires_in.as_secs(), source = "cloudfront",
+                "Generated CloudFront signed URL"
+            );
+            return Ok(Some(PresignedUrl {
+                url,
+                expires_in,
+                source: PresignedUrlSource::CloudFront,
+            }));
+        }
+
+        use object_store::signer::Signer;
+
+        let path: ObjectPath = full_key.into();
+        let signer = self.signing_store.as_ref().unwrap_or(&self.store);
+
+        // S3 enforces a maximum presigned URL expiry of 7 days
+        let clamped_expiry = Duration::from_secs(expires_in.as_secs().min(604800));
+
+        // CloudFront answered above, so only the S3 signer carries the override
+        let options = match content_disposition {
+            Some(value) => object_store::signer::SignedUrlOptions::new()
+                .with_query([("response-content-disposition", value)]),
+            None => object_store::signer::SignedUrlOptions::new(),
+        };
+        let presigned_url = signer
+            .signed_url_opts(http::Method::GET, &path, clamped_expiry, &options)
+            .await
+            .map_err(|e| {
+                s3_storage_error(
+                    format!("Failed to generate presigned URL for '{}'", key),
+                    &e,
+                )
+            })?;
+
+        tracing::debug!(
+            key = %key, expires_in_secs = clamped_expiry.as_secs(), source = "s3",
+            dedicated_signer = self.signing_store.is_some(),
+            "Generated S3 presigned URL"
+        );
+
+        Ok(Some(PresignedUrl {
+            url: presigned_url.to_string(),
+            expires_in: clamped_expiry,
+            source: PresignedUrlSource::S3,
+        }))
+    }
+
     /// List keys with optional prefix
     pub async fn list(&self, prefix: Option<&str>) -> Result<Vec<String>> {
         Ok(self
@@ -2803,6 +3109,89 @@ impl S3Backend {
             .into_iter()
             .map(|l| l.key)
             .collect())
+    }
+
+    /// The full listing prefix for a caller's `prefix`: composed through
+    /// `make_full_key` so a listing resolves the same physical location a
+    /// `get`/`put` of a key under it would (#3368).
+    fn search_prefix(&self, prefix: Option<&str>) -> String {
+        match (&self.prefix, prefix) {
+            (Some(_), Some(p)) => make_full_key(self.prefix.as_deref(), p),
+            (Some(base), None) => format!("{}/", base.trim_end_matches('/')),
+            (None, Some(p)) => p.to_string(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// One bounded page of [`Self::list`] (#6429): `ListObjectsV2` with
+    /// `start-after` set to the cursor, read only until the page is full, so a
+    /// page is one listing request. The cursor is the last key returned, in
+    /// the form `get`/`put` accept (prefix stripped, decoded), so it means the
+    /// same thing behind the #3593 REST fallback, which lists the whole prefix
+    /// and slices it. A full page always carries a cursor; the page after the
+    /// last full one may be empty.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::services::storage_service::KeyPage> {
+        use crate::services::storage_service::KeyPage;
+        let limit = limit.max(1);
+        if !self.list_fallback_latched.load(Ordering::Relaxed) {
+            let list_path: ObjectPath = self.search_prefix(Some(prefix)).into();
+            let mut stream = match cursor {
+                Some(c) => self
+                    .store
+                    .list_with_offset(Some(&list_path), &self.offset_path(c)),
+                None => self.store.list(Some(&list_path)),
+            };
+            let (mut keys, mut taken) = (Vec::new(), 0usize);
+            let mut last_stored: Option<String> = None;
+            let mut failed = None;
+            while taken < limit {
+                match stream.next().await {
+                    Some(Ok(meta)) => {
+                        taken += 1;
+                        let stored = meta.location.as_ref().to_owned();
+                        if let Some(listed) = self.listed_key(&stored, None) {
+                            keys.push(listed.key);
+                        }
+                        last_stored = Some(stored);
+                    }
+                    Some(Err(e)) => {
+                        failed = Some(e);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            match failed {
+                None => {
+                    // A key no `get` can read is skipped, but the walk still
+                    // moves past it.
+                    let next = (taken == limit).then(|| {
+                        keys.last().cloned().unwrap_or_else(|| {
+                            self.strip_prefix(last_stored.as_deref().unwrap_or_default())
+                        })
+                    });
+                    return Ok(KeyPage { keys, next });
+                }
+                Some(e) if list_response_is_unparsable(&e.to_string()) => {
+                    self.list_fallback_latched.store(true, Ordering::Relaxed);
+                }
+                Some(e) => return Err(s3_storage_error("Failed to list objects", &e)),
+            }
+        }
+        let mut keys = self.list(Some(prefix)).await?;
+        keys.sort_unstable();
+        Ok(KeyPage::from_sorted(keys, cursor, limit))
+    }
+
+    /// The `start-after` object path for a [`Self::list_page`] cursor: the
+    /// stored form of the cursor's full key.
+    fn offset_path(&self, cursor: &str) -> ObjectPath {
+        ObjectPath::from(make_full_key(self.prefix.as_deref(), cursor))
     }
 
     /// [`Self::list`] that also carries each object's last-modified time
@@ -2821,12 +3210,7 @@ impl S3Backend {
         // this arm with a reserved key today. It is kept so that the FIRST one
         // that does resolves the same object `get`/`put` would, rather than
         // silently listing an empty prefix.
-        let search_prefix = match (&self.prefix, prefix) {
-            (Some(_), Some(p)) => make_full_key(self.prefix.as_deref(), p),
-            (Some(base), None) => format!("{}/", base.trim_end_matches('/')),
-            (None, Some(p)) => p.to_string(),
-            (None, None) => String::new(),
-        };
+        let search_prefix = self.search_prefix(prefix);
 
         // Alibaba Cloud OSS returns a ListObjectsV2 body that object_store
         // 0.13's deserialiser rejects with "Got invalid list response:
@@ -2980,21 +3364,25 @@ impl S3Backend {
                 send = send.timeout(timeout);
             }
             let response = send.send().await.map_err(|e| {
-                AppError::Storage(format!(
-                    "Failed to list objects (REST fallback): {}",
-                    e.without_url()
-                ))
+                crate::storage::failure::transport_storage_error(
+                    "Failed to list objects (REST fallback)",
+                    e,
+                )
             })?;
 
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
             if !status.is_success() {
-                return Err(AppError::Storage(format!(
-                    "Failed to list objects (REST fallback): {} {}: {}",
+                return Err(crate::storage::failure::status_storage_error(
                     status.as_u16(),
-                    status.canonical_reason().unwrap_or(""),
-                    body
-                )));
+                    crate::storage::failure::xml_error_code(&body),
+                    format!(
+                        "Failed to list objects (REST fallback): {} {}: {}",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or(""),
+                        body
+                    ),
+                ));
             }
 
             let page = parse_list_bucket_result(&body)?;
@@ -3173,19 +3561,23 @@ impl S3Backend {
             send = send.timeout(timeout);
         }
         let response = send.send().await.map_err(|e| {
-            AppError::Storage(format!("{} failed to send: {}", what, e.without_url()))
+            crate::storage::failure::transport_storage_error(&format!("{what} failed to send"), e)
         })?;
 
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(AppError::Storage(format!(
-                "{} failed: {} {}: {}",
-                what,
+            return Err(crate::storage::failure::status_storage_error(
                 status.as_u16(),
-                status.canonical_reason().unwrap_or(""),
-                body
-            )));
+                crate::storage::failure::xml_error_code(&body),
+                format!(
+                    "{} failed: {} {}: {}",
+                    what,
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or(""),
+                    body
+                ),
+            ));
         }
         parse_copy_part_etag(&body).ok_or_else(|| {
             AppError::Storage(format!(
@@ -4425,6 +4817,61 @@ mod tests {
 
     // --- S3Config from_env tests ---
 
+    /// `S3_PREFIX=""` must not put a leading slash into the raw
+    /// `x-amz-copy-source` header. Reads and writes survive `Some("")` because
+    /// `ObjectPath::from` normalizes the key, the copy header does not, so a
+    /// server-side copy asked for `bucket//ab/cd/ef` and got `NoSuchKey`.
+    #[test]
+    fn copy_source_value_survives_an_empty_but_present_prefix() {
+        assert_eq!(
+            s3_copy_source_value("artifacts", &make_full_key(Some(""), "ab/cd/ef")),
+            "artifacts/ab/cd/ef",
+            "an empty prefix must not become a leading slash in the copy source"
+        );
+        assert_eq!(
+            s3_copy_source_value("artifacts", &make_full_key(None, "ab/cd/ef")),
+            "artifacts/ab/cd/ef"
+        );
+        assert_eq!(
+            s3_copy_source_value("artifacts", &make_full_key(Some("team-a"), "ab/cd/ef")),
+            "artifacts/team-a/ab/cd/ef"
+        );
+    }
+
+    /// `S3_PREFIX=""` means "no prefix", so it must not reach the backend as
+    /// `Some("")` at all.
+    #[test]
+    fn an_empty_s3_prefix_env_var_reads_as_no_prefix() {
+        let orig_bucket = std::env::var("S3_BUCKET").ok();
+        let orig_prefix = std::env::var("S3_PREFIX").ok();
+        std::env::set_var("S3_BUCKET", "empty-prefix-bucket");
+
+        for raw in ["", "/", "//"] {
+            std::env::set_var("S3_PREFIX", raw);
+            let config = S3Config::from_env().expect("from_env succeeds");
+            assert_eq!(
+                config.prefix, None,
+                "S3_PREFIX={raw:?} must be treated as unset, not as Some(\"\")"
+            );
+        }
+
+        std::env::set_var("S3_PREFIX", "team-a");
+        assert_eq!(
+            S3Config::from_env().expect("from_env succeeds").prefix,
+            Some("team-a".to_string()),
+            "a real prefix must still survive"
+        );
+
+        match orig_prefix {
+            Some(v) => std::env::set_var("S3_PREFIX", v),
+            None => std::env::remove_var("S3_PREFIX"),
+        }
+        match orig_bucket {
+            Some(v) => std::env::set_var("S3_BUCKET", v),
+            None => std::env::remove_var("S3_BUCKET"),
+        }
+    }
+
     #[test]
     fn test_s3_config_from_env_missing_bucket() {
         let original = std::env::var("S3_BUCKET").ok();
@@ -4782,6 +5229,93 @@ mod tests {
         );
     }
 
+    /// #6495: a browser download signs `response-content-disposition`, so the
+    /// bucket answers with the file name instead of the digest key
+    #[tokio::test]
+    async fn test_presigned_download_url_signs_the_content_disposition_6495() {
+        use crate::storage::StorageBackend as StorageBackendTrait;
+        let _env = AnonymousS3TestEnv::enter();
+        let mut config = S3Config::new(
+            "artifacts".into(),
+            "us-east-1".into(),
+            Some("http://storage-minio:9000".into()),
+            None,
+        );
+        config.redirect_downloads = true;
+        config.presign_access_key = Some(PUBLIC_TEST_AK.to_string());
+        config.presign_secret_key = Some(PUBLIC_TEST_SK.to_string());
+        let backend = S3Backend::new(config).await.expect("backend builds");
+        let disposition = "attachment; filename=\"example.tar.gz\"";
+        let presigned = StorageBackendTrait::get_presigned_download_url(
+            &backend,
+            "generic/ab/abcd",
+            Duration::from_secs(300),
+            disposition,
+        )
+        .await
+        .expect("presign ok")
+        .expect("redirects enabled");
+        let url = url::Url::parse(&presigned.url).expect("presigned URL parses");
+        let signed = url
+            .query_pairs()
+            .find(|(k, _)| k == "response-content-disposition")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(signed.as_deref(), Some(disposition));
+        assert!(
+            presigned_signature_valid_for_host(&url, "storage-minio:9000", PUBLIC_TEST_SK),
+            "the override is part of the signature, S3 refuses an unsigned one"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_virtual_hosted_style_puts_bucket_in_host() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new(
+            "artifacts".into(),
+            "us-east-1".into(),
+            None,
+            Some("artifact-keeper".into()),
+        )
+        .with_virtual_hosted_style(true);
+        let url = presign_with(config, "maven/a.jar").await;
+        let host = "artifacts.s3.us-east-1.amazonaws.com";
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some(host));
+        // Bucket in the host only, never repeated in the path.
+        assert_eq!(url.path(), "/artifact-keeper/maven/a.jar");
+        assert!(presigned_signature_valid_for_host(
+            &url,
+            host,
+            PUBLIC_TEST_SK
+        ));
+    }
+
+    #[test]
+    fn test_endpoint_host_lacks_bucket_6288() {
+        assert!(!endpoint_host_lacks_bucket(
+            "https://artifacts.s3.example.com",
+            "artifacts"
+        ));
+        assert!(endpoint_host_lacks_bucket(
+            "https://s3.example.com",
+            "artifacts"
+        ));
+        assert!(endpoint_host_lacks_bucket(
+            "https://artifacts-old.s3.example.com",
+            "artifacts"
+        ));
+        assert!(endpoint_host_lacks_bucket("not a url", "artifacts"));
+    }
+
+    #[tokio::test]
+    async fn test_presigned_url_default_is_path_style() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new("artifacts".into(), "us-east-1".into(), None, None);
+        let url = presign_with(config, "maven/a.jar").await;
+        assert_eq!(url.host_str(), Some("s3.us-east-1.amazonaws.com"));
+        assert_eq!(url.path(), "/artifacts/maven/a.jar");
+    }
+
     #[tokio::test]
     async fn test_presigned_url_without_public_endpoint_keeps_internal_host_4417() {
         let _env = AnonymousS3TestEnv::enter();
@@ -4989,6 +5523,44 @@ mod tests {
         .with_path_format(StoragePathFormat::Migration);
         let backend = S3Backend::new(config).await;
         assert!(backend.is_ok());
+    }
+
+    /// #6429: a `list_page` cursor is a key in the form `get`/`put` accept,
+    /// whether it came from a native page or the #3593 REST fallback, so its
+    /// `start-after` path is that key's stored full form: under `S3_PREFIX`
+    /// for artifact keys, at the bucket root for proxy-cache keys, percent-
+    /// encoded like a write. Listing that path back gives the cursor again.
+    #[tokio::test]
+    async fn test_list_page_cursor_is_the_logical_key_under_a_prefix_6429() {
+        let _env = AnonymousS3TestEnv::enter();
+        let config = S3Config::new(
+            "test-bucket".to_string(),
+            "us-east-1".to_string(),
+            Some("http://localhost:9999".to_string()),
+            Some("tenant".to_string()),
+        );
+        let backend = S3Backend::new(config).await.unwrap();
+        for (cursor, stored) in [
+            ("maven/a/a-1.0.jar", "tenant/maven/a/a-1.0.jar"),
+            ("proxy-cache/r/x/__content__", "proxy-cache/r/x/__content__"),
+            ("generic/uni-café.jar", "tenant/generic/uni-caf%C3%A9.jar"),
+        ] {
+            let offset = backend.offset_path(cursor);
+            assert_eq!(offset.as_ref(), stored, "{cursor}");
+            let listed = backend.listed_key(offset.as_ref(), None).expect("decodes");
+            assert_eq!(listed.key, cursor);
+        }
+        // The fallback slices logical keys with the same cursor.
+        let page = crate::services::storage_service::KeyPage::from_sorted(
+            vec![
+                "generic/a".into(),
+                "generic/uni-café.jar".into(),
+                "generic/z".into(),
+            ],
+            Some("generic/uni-café.jar"),
+            10,
+        );
+        assert_eq!(page.keys, vec!["generic/z".to_string()]);
     }
 
     #[tokio::test]
@@ -5871,9 +6443,13 @@ mod tests {
         let bulk_store =
             S3Backend::build_bulk_store(&config, Some("AKIAIOSFODNN7EXAMPLE"), Some("secret"))
                 .expect("build mock bulk store");
+        let read_store =
+            S3Backend::build_read_store(&config, Some("AKIAIOSFODNN7EXAMPLE"), Some("secret"))
+                .expect("build mock read store");
         S3Backend {
             store,
             bulk_store,
+            read_store,
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: Some(Duration::from_secs(S3_DEFAULT_BULK_TIMEOUT_SECS)),
@@ -5892,6 +6468,457 @@ mod tests {
             copy_length_fallback_latched: AtomicBool::new(false),
             disable_multi_delete,
         }
+    }
+
+    // --- #5649 / #5650: unreachable store and full bucket ---
+
+    /// An `S3Backend` for `endpoint` built through the production store
+    /// builders, so the connect timeout and retry budget in `config` are the
+    /// ones a deployment gets.
+    fn outage_backend(config: &S3Config) -> S3Backend {
+        let creds = (Some("AKIAIOSFODNN7EXAMPLE"), Some("secret"));
+        S3Backend {
+            store: S3Backend::build_store(config, creds.0, creds.1).expect("store"),
+            bulk_store: S3Backend::build_bulk_store(config, creds.0, creds.1).expect("bulk store"),
+            read_store: S3Backend::build_read_store(config, creds.0, creds.1).expect("read store"),
+            bucket: config.bucket.clone(),
+            region: config.region.clone(),
+            bulk_timeout: Some(Duration::from_secs(S3_DEFAULT_BULK_TIMEOUT_SECS)),
+            raw_http: S3Backend::build_raw_http_client(config).expect("raw client"),
+            max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
+            max_parts: S3_MULTIPART_MAX_PARTS,
+            sign_requests: true,
+            prefix: None,
+            redirect_downloads: false,
+            cloudfront: None,
+            path_format: StoragePathFormat::Native,
+            signing_store: None,
+            provider: S3Provider::Generic,
+            control_timeout: Some(S3_CONTROL_TIMEOUT),
+            list_fallback_latched: AtomicBool::new(false),
+            copy_length_fallback_latched: AtomicBool::new(false),
+            disable_multi_delete: false,
+        }
+    }
+
+    /// #5230: a cache hit whose pooled connection the far side dropped without
+    /// a reset waited out the operating system's timeout, 30 to 50 s. The
+    /// stand-in store accepts the first connection and never answers it, and
+    /// serves the object on the next one. The read store gives up on the
+    /// silent connection after its read timeout and the retry gets the bytes
+    #[tokio::test]
+    async fn test_get_retries_a_silent_connection_after_the_read_timeout_5230() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake s3");
+        let addr = listener.local_addr().expect("fake s3 addr");
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { return };
+                if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    held.push(stream);
+                    continue;
+                }
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"e5230\"\r\n\
+                      Last-Modified: Tue, 01 Jan 2030 00:00:00 GMT\r\n\
+                      Content-Type: application/octet-stream\r\n\r\nhello",
+                );
+                let _ = stream.flush();
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+
+        // The read timeout is short, the retry budget is not, as in production
+        // (`STORAGE_BULK_RETRY_TIMEOUT_SECS` defaults to 180 s)
+        let config = outage_config(&format!("http://{addr}"))
+            .with_storage_timeouts(crate::storage::StorageTimeouts {
+                connect: Duration::from_secs(1),
+                operation: Duration::from_secs(1),
+                bulk_retry: Duration::from_secs(10),
+            })
+            .with_read_timeout_secs(1);
+        let backend = outage_backend(&config);
+        let read = tokio::time::timeout(
+            Duration::from_secs(15),
+            crate::storage::StorageBackend::get(&backend, "cache/k"),
+        )
+        .await;
+
+        let bytes = read
+            .expect("the read must not wait out the silent connection")
+            .expect("the retry on a fresh connection serves the object");
+        assert_eq!(&bytes[..], b"hello");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the first connection stayed silent, the second served"
+        );
+    }
+
+    fn outage_config(endpoint: &str) -> S3Config {
+        S3Config::new(
+            "ak-quota-bucket-5650".to_string(),
+            "us-east-1".to_string(),
+            Some(endpoint.to_string()),
+            None,
+        )
+        .with_storage_timeouts(crate::storage::StorageTimeouts {
+            connect: Duration::from_secs(1),
+            operation: Duration::from_secs(1),
+            bulk_retry: Duration::from_secs(1),
+        })
+    }
+
+    /// The status and body an error answers a client with.
+    ///
+    /// streaming-invariant: test scaffolding exempt — an error body is a small
+    /// bounded JSON document, not an artifact path (#1608).
+    #[allow(clippy::disallowed_methods)]
+    async fn client_view(err: AppError) -> (axum::http::StatusCode, String, bool) {
+        use axum::response::IntoResponse;
+        let response = err.into_response();
+        let status = response.status();
+        let retry_after = response.headers().contains_key("retry-after");
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        (
+            status,
+            String::from_utf8_lossy(&body).into_owned(),
+            retry_after,
+        )
+    }
+
+    /// A local endpoint whose connection attempts hang: a listener with a
+    /// zero backlog whose accept queue is already full, so the kernel drops
+    /// further SYNs, which is what a client sees when the store's host has
+    /// gone (a stopped MinIO container, a dead node) rather than refusing.
+    /// The returned guards keep the queue full.
+    async fn blackholed_endpoint() -> (String, Vec<std::net::TcpStream>, tokio::net::TcpListener) {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.bind("127.0.0.1:0".parse().unwrap()).expect("bind");
+        let listener = socket.listen(0).expect("listen");
+        let addr = listener.local_addr().expect("addr");
+        let fillers = (0..4)
+            .filter_map(|_| {
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
+            })
+            .collect();
+        (format!("http://{addr}"), fillers, listener)
+    }
+
+    /// #5649 regression: with the store's host gone, every operation must fail
+    /// within the connect timeout and retry budget and answer
+    /// `503 STORAGE_UNAVAILABLE` + `Retry-After`. Before the fix each attempt
+    /// waited out `object_store`'s 5s connect timeout and the attempts were
+    /// retried for up to three minutes, so the request hung until the store
+    /// came back (clients gave up on their own 30s timeout).
+    #[tokio::test]
+    async fn test_unreachable_store_fails_fast_with_503_5649() {
+        use crate::storage::StorageBackend as _;
+        let (endpoint, _fillers, _listener) = blackholed_endpoint().await;
+        let backend = outage_backend(&outage_config(&endpoint));
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(25), async {
+            (
+                backend
+                    .put("generic/x.bin", Bytes::from_static(b"payload"))
+                    .await,
+                backend.exists("generic/x.bin").await,
+            )
+        })
+        .await
+        .expect("storage operations against a vanished store must not hang");
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "two operations took {:?}; each is bounded by about budget (1s) + connect \
+             (1s) + the 2s backoff cap",
+            started.elapsed()
+        );
+        let errors = [outcome.0.expect_err("put"), outcome.1.expect_err("exists")];
+        for err in errors {
+            assert_unavailable_to_the_client(err).await;
+        }
+    }
+
+    /// #5649: a refused connection (nothing listening) is reported the same.
+    #[tokio::test]
+    async fn test_refused_connection_is_503_5649() {
+        use crate::storage::StorageBackend as _;
+        let backend = outage_backend(&outage_config("http://127.0.0.1:1"));
+        let err = tokio::time::timeout(Duration::from_secs(20), backend.get("generic/x.bin"))
+            .await
+            .expect("must not hang")
+            .expect_err("nothing listens on port 1");
+        assert_unavailable_to_the_client(err).await;
+    }
+
+    async fn assert_unavailable_to_the_client(err: AppError) {
+        let label = err.to_string();
+        assert_eq!(
+            err.storage_failure(),
+            Some(crate::storage::StorageFailure::Unavailable),
+            "{label}"
+        );
+        let (status, body, retry_after) = client_view(err).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{label}"
+        );
+        assert!(retry_after, "{label}: 503 must carry Retry-After");
+        assert!(body.contains("STORAGE_UNAVAILABLE"), "{body}");
+        assert!(!body.contains("127.0.0.1"), "{body}");
+    }
+
+    /// #5649: a store that answers but keeps failing with 503 is retried only
+    /// for the budget, then reported unavailable.
+    #[tokio::test]
+    async fn test_store_answering_503_is_unavailable_within_budget_5649() {
+        use crate::storage::StorageBackend as _;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503).set_body_string(
+                "<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>",
+            ))
+            .mount(&server)
+            .await;
+        let backend = outage_backend(&outage_config(&server.uri()));
+        let err = tokio::time::timeout(
+            Duration::from_secs(20),
+            backend.put("generic/x.bin", Bytes::from_static(b"payload")),
+        )
+        .await
+        .expect("must not hang")
+        .expect_err("a 503 store refuses the write");
+        assert_eq!(
+            err.storage_failure(),
+            Some(crate::storage::StorageFailure::Unavailable),
+            "{err}"
+        );
+    }
+
+    /// #5650 regression: MinIO refuses a PUT into a bucket at its quota with
+    /// `400 XMinioAdminBucketQuotaExceeded`. That must answer
+    /// `507 STORAGE_FULL` with a neutral body: before the fix it was
+    /// `500 STORAGE_ERROR`, and the OCI routes echoed the XML (bucket name,
+    /// request ids) to the client.
+    #[tokio::test]
+    async fn test_bucket_quota_refusal_is_507_with_neutral_body_5650() {
+        use crate::storage::StorageBackend as _;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let quota = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error>\
+            <Code>XMinioAdminBucketQuotaExceeded</Code><Message>Bucket quota exceeded</Message>\
+            <BucketName>ak-quota-bucket-5650</BucketName><Resource>/ak-quota-bucket-5650/x.bin\
+            </Resource><RequestId>187A0F1E2D3C4B5A</RequestId><HostId>dd9025bab4ad464b\
+            </HostId></Error>";
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(400).set_body_string(quota))
+            .mount(&server)
+            .await;
+        let backend = outage_backend(&outage_config(&server.uri()));
+
+        for err in [
+            backend
+                .put("generic/x.bin", Bytes::from_static(b"payload"))
+                .await
+                .expect_err("quota refuses the put"),
+            backend
+                .put_stream(
+                    "generic/y.bin",
+                    Box::pin(futures::stream::once(async {
+                        Ok(Bytes::from_static(b"payload"))
+                    })),
+                )
+                .await
+                .expect_err("quota refuses the streamed put"),
+        ] {
+            let label = err.to_string();
+            assert_eq!(
+                err.storage_failure(),
+                Some(crate::storage::StorageFailure::Full),
+                "{label}"
+            );
+            let (status, body, _) = client_view(err).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::INSUFFICIENT_STORAGE,
+                "{label}"
+            );
+            assert!(body.contains("STORAGE_FULL"), "{body}");
+            for needle in [
+                "XMinio",
+                "ak-quota-bucket-5650",
+                "187A0F1E2D3C4B5A",
+                "<Error>",
+            ] {
+                assert!(!body.contains(needle), "{needle} leaked: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_s3_failure_class_reads_the_transport_kind_5649() {
+        use object_store::client::{HttpError, HttpErrorKind};
+        #[derive(Debug, thiserror::Error)]
+        #[error("boom")]
+        struct Boom;
+        for (kind, want) in [
+            (
+                HttpErrorKind::Connect,
+                Some(crate::storage::StorageFailure::Unavailable),
+            ),
+            (
+                HttpErrorKind::Timeout,
+                Some(crate::storage::StorageFailure::Unavailable),
+            ),
+            (HttpErrorKind::Decode, None),
+        ] {
+            let err = object_store::Error::Generic {
+                store: "S3",
+                source: Box::new(HttpError::new(kind, Boom)),
+            };
+            assert_eq!(s3_failure_class(&err), want, "{kind:?}");
+            assert_eq!(
+                crate::storage::StorageFailure::from_message(&classify_s3_error(&err)),
+                want,
+                "{kind:?}: the class must survive into the error text"
+            );
+        }
+    }
+
+    #[test]
+    fn test_retry_budget_comes_from_the_storage_timeouts_5649() {
+        let timeouts = crate::storage::StorageTimeouts {
+            connect: Duration::from_secs(2),
+            operation: Duration::from_secs(7),
+            bulk_retry: Duration::from_secs(150),
+        };
+        let control = s3_retry_config(&timeouts, S3Plane::Control);
+        assert_eq!(control.retry_timeout, Duration::from_secs(7));
+        assert_eq!(
+            control.max_retries,
+            object_store::RetryConfig::default().max_retries
+        );
+        let bulk = s3_retry_config(&timeouts, S3Plane::Bulk);
+        assert_eq!(bulk.retry_timeout, Duration::from_secs(150));
+        assert_eq!(bulk.max_retries, S3_BULK_MAX_RETRIES);
+        for retry in [control, bulk] {
+            assert_eq!(
+                retry.backoff.max_backoff,
+                crate::storage::STORAGE_MAX_RETRY_BACKOFF
+            );
+        }
+    }
+
+    /// #5649 review: `object_store` measures the retry budget from the start
+    /// of the request, so a payload request that fails after running longer
+    /// than the control-plane budget must still be retried. A PUT answered
+    /// `503 SlowDown` after 3s, then accepted, succeeds although the
+    /// control-plane budget is 1s.
+    #[tokio::test]
+    async fn test_slow_bulk_request_keeps_its_retries_5649() {
+        use crate::storage::StorageBackend as _;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .set_body_string("<Error><Code>SlowDown</Code></Error>")
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"ok\""))
+            .mount(&server)
+            .await;
+        let config =
+            outage_config(&server.uri()).with_storage_timeouts(crate::storage::StorageTimeouts {
+                connect: Duration::from_secs(1),
+                operation: Duration::from_secs(1),
+                ..Default::default()
+            });
+        let backend = outage_backend(&config);
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            backend.put("generic/x.bin", Bytes::from_static(b"payload")),
+        )
+        .await
+        .expect("must not hang")
+        .expect("the retried PUT succeeds");
+    }
+
+    /// #5649 review: with the long default payload budget, a gone store
+    /// still answers 503 promptly; the bulk retry count is what bounds it.
+    #[tokio::test]
+    async fn test_dead_store_bounds_a_bulk_put_by_its_retry_count_5649() {
+        use crate::storage::StorageBackend as _;
+        let (endpoint, _fillers, _listener) = blackholed_endpoint().await;
+        let config =
+            outage_config(&endpoint).with_storage_timeouts(crate::storage::StorageTimeouts {
+                connect: Duration::from_secs(1),
+                ..Default::default()
+            });
+        let backend = outage_backend(&config);
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(40),
+            backend.put("generic/x.bin", Bytes::from_static(b"payload")),
+        )
+        .await
+        .expect("a bulk PUT against a gone store must not hang")
+        .expect_err("nothing answers");
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "took {:?}: 6 attempts x (1s connect + 2s backoff cap) at most",
+            started.elapsed()
+        );
+        assert_unavailable_to_the_client(err).await;
+    }
+
+    /// #5650 review: classification never reads the object key. A key that
+    /// spells out codes, answered with a plain 400 `AccessDenied` whose body
+    /// quotes the key, stays a 500 and leaves the health signal alone.
+    #[tokio::test]
+    async fn test_key_naming_a_code_does_not_classify_5650() {
+        use crate::storage::StorageBackend as _;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        crate::storage::failure::reset_failure_signal();
+        let key = "generic/QuotaExceeded-SlowDown-ServerBusy-OperationTimedOut.bin";
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(400).set_body_string(format!(
+                "<?xml version=\"1.0\"?><Error><Code>AccessDenied</Code>\
+                 <Message>XMinioAdminBucketQuotaExceeded</Message><Key>{key}</Key>\
+                 <Resource>/b/{key}</Resource></Error>"
+            )))
+            .mount(&server)
+            .await;
+        let backend = outage_backend(&outage_config(&server.uri()));
+        let err = backend
+            .put(key, Bytes::from_static(b"payload"))
+            .await
+            .expect_err("access denied");
+        assert_eq!(err.storage_failure(), None, "{err}");
+        let (status, _, _) = client_view(err).await;
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !crate::storage::failure::refused_for_space_within(
+                crate::storage::failure::STORAGE_FULL_SIGNAL_WINDOW
+            ),
+            "a spoofing key must not flip the storage health check"
+        );
     }
 
     /// #4980: the upload commit guard's presence check never answers from the
@@ -6228,6 +7255,8 @@ mod tests {
                 store: S3Backend::build_store(&config, Some("AKIA"), Some("secret")).unwrap(),
                 bulk_store: S3Backend::build_bulk_store(&config, Some("AKIA"), Some("secret"))
                     .unwrap(),
+                read_store: S3Backend::build_read_store(&config, Some("AKIA"), Some("secret"))
+                    .unwrap(),
                 bucket: config.bucket.clone(),
                 region: config.region.clone(),
                 bulk_timeout: (config.bulk_timeout_secs > 0)
@@ -6313,6 +7342,7 @@ mod tests {
         let backend = S3Backend {
             store: S3Backend::build_store(&config, Some("AKIA"), Some("secret")).unwrap(),
             bulk_store: S3Backend::build_bulk_store(&config, Some("AKIA"), Some("secret")).unwrap(),
+            read_store: S3Backend::build_read_store(&config, Some("AKIA"), Some("secret")).unwrap(),
             bucket: config.bucket.clone(),
             region: config.region.clone(),
             bulk_timeout: (config.bulk_timeout_secs > 0)
@@ -6941,6 +7971,87 @@ mod tests {
         );
     }
 
+    /// #5862: a backend whose prefix is `Some("")` (what `S3_PREFIX=""` used to
+    /// produce) still names a single-slash source in its `UploadPartCopy`.
+    ///
+    /// The fixture models S3 the way it behaves for a doubled slash: only the
+    /// plain `bucket/key` source resolves, `bucket//key` answers `NoSuchKey`.
+    #[tokio::test]
+    async fn test_large_copy_with_an_empty_prefix_names_a_single_slash_source_5862() {
+        use wiremock::matchers::{header, method, query_param, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let size = 5_u64 * 1024 * 1024 * 1024 + 1;
+        let source = "ab/cd/ef0123";
+        let dest = "ab/cd/ef0123-copy";
+        let expected_source = "test-bucket/ab/cd/ef0123";
+
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Length", size.to_string())
+                    .insert_header("last-modified", "Fri, 07 Aug 2026 18:09:54 GMT")
+                    .insert_header("ETag", "\"large-source\""),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param_is_missing("uploadId"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<InitiateMultipartUploadResult><UploadId>copy-upload-id</UploadId></InitiateMultipartUploadResult>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(query_param("uploadId", "copy-upload-id"))
+            .and(header("x-amz-copy-source", expected_source))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<CopyPartResult><ETag>&#34;part-copy-etag&#34;</ETag></CopyPartResult>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(query_param("uploadId", "copy-upload-id"))
+            .respond_with(ResponseTemplate::new(404).set_body_string(
+                "<Error><Code>NoSuchKey</Code><Message>The specified key does not \
+                 exist.</Message></Error>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param("uploadId", "copy-upload-id"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<CompleteMultipartUploadResult><ETag>\"complete-copy\"</ETag></CompleteMultipartUploadResult>",
+            ))
+            .mount(&server)
+            .await;
+
+        let mut backend = mock_s3_backend(&server.uri(), false).await;
+        backend.prefix = Some(String::new());
+        S3Backend::copy(&backend, source, dest)
+            .await
+            .unwrap_or_else(|e| panic!("#5862: the copy must name '{expected_source}': {e}"));
+
+        let sources: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| {
+                r.headers
+                    .get("x-amz-copy-source")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            })
+            .collect();
+        assert!(!sources.is_empty(), "#5862: no part copy was sent");
+        assert!(
+            sources.iter().all(|s| s == expected_source),
+            "#5862: every part copy must name '{expected_source}', got {sources:?}"
+        );
+    }
+
     /// The integrity half of #3164: with the old restream shape, `dest` was
     /// already fully published (multipart upload completed) before any
     /// verification could run. With server-side part copies the publish point
@@ -7334,6 +8445,29 @@ mod tests {
             msg.contains("S3_CA_CERT_PATH"),
             "should mention CA fallback hint for timeout: {msg}"
         );
+    }
+
+    /// A reset connection is not a timeout, even though object_store prints
+    /// its `retry_timeout` setting on every retried error (#5858).
+    #[test]
+    fn test_classify_reset_connection_is_not_a_timeout_5858() {
+        let e = generic_err(
+            "Error performing HEAD <url> in 3.27s, after 10 retries, max_retries: 10, \
+             retry_timeout: 15s  - HTTP error: error sending request",
+        );
+        let msg = classify_s3_error(&e);
+        assert!(msg.starts_with("S3 connection reset"), "got: {msg}");
+        assert!(!msg.contains("timed out"), "got: {msg}");
+
+        let e = generic_err("connection reset by peer (os error 104)");
+        assert!(classify_s3_error(&e).starts_with("S3 connection reset"));
+
+        // A real timeout behind the same retry text is still a timeout.
+        let e = generic_err(
+            "Error performing GET <url> after 3 retries, retry_timeout: 15s - \
+             HTTP error: error sending request: operation timed out",
+        );
+        assert!(classify_s3_error(&e).starts_with("S3 connection timed out"));
     }
 
     #[test]

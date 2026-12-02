@@ -672,17 +672,24 @@ pub(crate) fn build_streams_index_json(products: &[String]) -> serde_json::Value
 /// staged file at `file`. Best-effort: #2561 permit-scoped decode, so a
 /// saturated server, an unparseable path or a tarball without
 /// `metadata.yaml` all yield the `{"file_type": "unknown"}` placeholder
-/// rather than failing an upload whose bytes are already staged.
+/// rather than failing an upload whose bytes are already staged. On
+/// saturation it waits briefly for a slot first (#6230): a fast-fail acquire
+/// always lost to queued uploads, so a burst left every image unlabelled.
 ///
 /// Shared by the monolithic and native chunked uploads and by the generic
 /// chunked completion (`/api/v1/uploads`, #1846), so all three record the
-/// same document for the same bytes. Synchronous (bounded decode); async
-/// callers that can afford it run it on the blocking pool.
-pub(crate) fn extract_image_metadata(artifact_path: &str, file: &Path) -> serde_json::Value {
-    crate::util::bounded_archive::with_ingest_extraction(|| {
-        IncusHandler::parse_metadata_from_file(artifact_path, file).ok()
+/// same document for the same bytes. The decode runs on the blocking pool
+/// with the permit held across the join.
+pub(crate) async fn extract_image_metadata(artifact_path: &str, file: &Path) -> serde_json::Value {
+    let (path, file) = (artifact_path.to_string(), file.to_path_buf());
+    crate::util::bounded_archive::with_ingest_extraction_async(|| {
+        tokio::task::spawn_blocking(move || {
+            IncusHandler::parse_metadata_from_file(&path, &file).ok()
+        })
     })
+    .await
     .ok()
+    .and_then(|joined| joined.ok())
     .flatten()
     .unwrap_or_else(|| serde_json::json!({"file_type": "unknown"}))
 }
@@ -765,12 +772,12 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
         .begin()
         .await
         .map_err(|e| format!("database error: {e}"))?;
-    if let Some(scope) =
+    if let Some(denial) =
         super::publish_quota::locked_quota_denial(&mut tx, db, repo_id, artifact_path, size_bytes)
             .await
             .map_err(|e| format!("database error: {e}"))?
     {
-        return Err(scope.exceeded_message().to_string());
+        return Err(denial.exceeded_message());
     }
     let artifact = sqlx::query(
         r#"
@@ -807,8 +814,9 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
     // upload path (artifact_service) and the npm/pypi/nuget handlers populate
     // these tables already; the Incus handler writes `artifacts` directly and
     // so must call it explicitly. Best-effort — a failure must not fail upload.
+    let published = crate::services::package_service::PublishedArtifact::new(artifact_id, user_id);
     crate::services::package_service::register_published_package(
-        db, event_bus, repo_id, "incus", product, version, size_bytes, checksum, None,
+        db, event_bus, published, repo_id, "incus", product, version, size_bytes, checksum, None,
     )
     .await;
 
@@ -1080,11 +1088,7 @@ async fn download_image(
         if msg.to_lowercase().contains("not found") {
             (StatusCode::NOT_FOUND, "Image file not found").into_response()
         } else {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate::api::handlers::storage_err_message(&msg),
-            )
-                .into_response()
+            crate::api::handlers::storage_err_plain(&msg)
         }
     })?;
 
@@ -1169,9 +1173,10 @@ async fn upload_image(
     let (size_bytes, checksum) = stream_body_to_file(body, &temp_path).await?;
 
     // Extract metadata from the file on disk. #2561: permit-scoped decode; the
-    // artifact is already staged, so a saturated server skips this best-effort
-    // extraction rather than shedding the upload.
-    let metadata = extract_image_metadata(&artifact_path, &temp_path);
+    // artifact is already staged, so a server still saturated after the brief
+    // wait (#6230) skips this best-effort extraction rather than shedding the
+    // upload.
+    let metadata = extract_image_metadata(&artifact_path, &temp_path).await;
 
     // Record an upload session in `finalizing` state, then push to the
     // StorageBackend on a background task and return 202. Doing the
@@ -2264,8 +2269,9 @@ async fn complete_chunked_upload(
     }
 
     // Extract metadata from the file on disk. #2561: permit-scoped decode; the
-    // artifact is already staged, so a saturated server skips this best-effort
-    // extraction rather than shedding the upload.
+    // artifact is already staged, so a server still saturated after the brief
+    // wait (#6230) skips this best-effort extraction rather than shedding the
+    // upload.
     //
     // The artifact is split across two files, so read from whichever holds
     // its head: the sealed chunks when any were committed, else the
@@ -2276,7 +2282,7 @@ async fn complete_chunked_upload(
     } else {
         &final_path
     };
-    let metadata = extract_image_metadata(&session.artifact_path, metadata_source);
+    let metadata = extract_image_metadata(&session.artifact_path, metadata_source).await;
 
     // Finalize asynchronously: push to the StorageBackend on a background
     // task and return 202. The assembled multi-GiB push can outlive an L7
@@ -2656,20 +2662,39 @@ async fn put_staged_upload_to_storage(
     committed: u64,
     final_path: Option<&Path>,
 ) -> Result<(), String> {
+    // The returned string is recorded as the session's `finalize_error`, which
+    // `GET /incus/{repo}/uploads/{id}` hands back to the client, so it carries
+    // fixed wording only (#5685): the raw errors name storage keys, staging
+    // paths and the object store's own XML, and a classified one carries the
+    // storage-class marker token. They are logged here instead.
     let storage = state
         .storage_for_repo(&repo.storage_location())
-        .map_err(|e| format!("storage backend resolution failed: {e}"))?;
+        .map_err(|e| finalize_storage_error("Could not resolve the storage backend", &e))?;
 
     let stream = open_finalize_stream(sealed_path, committed, final_path)
         .await
-        .map_err(|e| format!("reopen staged data for streaming put: {e}"))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Incus finalize: reopening staged data failed");
+            "Failed to reopen the staged upload".to_string()
+        })?;
 
     storage
         .put_stream(storage_key, stream)
         .await
-        .map_err(|e| format!("storage put_stream failed: {e}"))?;
+        .map_err(|e| finalize_storage_error("Could not write the image to storage", &e))?;
 
     Ok(())
+}
+
+/// The `finalize_error` for a failed storage step of a background finalize
+/// (#5685): the step, then the fixed message for the failure's class
+/// ([`crate::api::handlers::storage_err_message`], which logs the raw error),
+/// so a poller can tell a store that is down or full from any other failure.
+fn finalize_storage_error(step: &str, e: &dyn Display) -> String {
+    if let Some(class) = crate::storage::StorageFailure::from_message(&e.to_string()) {
+        crate::storage::failure::record_failure(class);
+    }
+    format!("{step}: {}", crate::api::handlers::storage_err_message(e))
 }
 
 /// Owned inputs for the background finalize task. Everything is owned (no
@@ -2727,7 +2752,7 @@ async fn run_finalize(
 ) -> Result<Uuid, String> {
     // Refuse an over-quota image before pushing its bytes to the backend
     // (#4422); the authoritative admission runs with the row INSERT.
-    if let Some(scope) = super::publish_quota::preflight_quota_denial(
+    if let Some(denial) = super::publish_quota::preflight_quota_denial(
         &state.db,
         p.repo_id,
         super::publish_quota::PublishAt::Path(&p.artifact_path),
@@ -2736,7 +2761,7 @@ async fn run_finalize(
     .await
     .map_err(|e| format!("database error: {e}"))?
     {
-        return Err(scope.exceeded_message().to_string());
+        return Err(denial.exceeded_message());
     }
     put_staged_upload_to_storage(
         state,
@@ -2866,7 +2891,7 @@ async fn finalize_upload(state: SharedState, repo: RepoInfo, params: FinalizePar
 // Tests
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4478,7 +4503,7 @@ mod tests {
 // `tdh::`-style suites).
 // ===========================================================================
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod cross_repo_session_regression_tests {
     use super::*;
@@ -4736,7 +4761,7 @@ mod cross_repo_session_regression_tests {
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod streaming_pipeline_regression_tests {
     use super::*;
@@ -4767,6 +4792,140 @@ mod streaming_pipeline_regression_tests {
             }
         }
         panic!("finalize did not reach a terminal status in time");
+    }
+
+    /// #5685: the download of a stored image (`download_image`'s
+    /// `get_stream`) whose store is down answers `503` with `Retry-After`,
+    /// and one whose store is full `507` without it, with the fixed message
+    /// and no backend text or storage-class marker; it answered a hard-coded
+    /// 500. And a monolithic PUT accepted with `202` whose background
+    /// finalize then fails its `put_stream` against the unreachable store
+    /// records a `finalize_error` (served by `GET /uploads/{id}`) that names
+    /// the step and the fixed message, never the backend's text or the
+    /// marker token (`finalize_storage_error`).
+    #[tokio::test]
+    async fn download_and_finalize_map_storage_outage_and_full_without_echoing_the_error_5685() {
+        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let payload: Vec<u8> = (0u32..4096).map(|i| (i % 251) as u8).collect();
+        let stored_uri = format!("/{}/images/ubuntu/5685/incus.tar.xz", f.repo_key);
+
+        // Publish while storage works.
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&stored_uri)
+            .body(Body::from(payload.clone()))
+            .expect("build PUT request");
+        let (status, body) = tdh::send(f.router_with_auth(router()), req).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let session_id: Uuid = serde_json::from_slice::<serde_json::Value>(&body)
+            .expect("parse upload response")["session_id"]
+            .as_str()
+            .expect("response has session_id")
+            .parse()
+            .expect("session_id is a UUID");
+        let progress = await_finalize(&f, session_id).await;
+        assert_eq!(progress["status"].as_str(), Some("completed"), "{progress}");
+
+        for (message, want, expected) in [
+            (
+                tdh::minio_unreachable_error(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::error::STORAGE_UNAVAILABLE_MESSAGE,
+            ),
+            (
+                tdh::minio_quota_exceeded_error(),
+                StatusCode::INSUFFICIENT_STORAGE,
+                crate::error::STORAGE_FULL_MESSAGE,
+            ),
+        ] {
+            let state =
+                tdh::route_repo_to_failing_storage(&f.pool, &f.state, f.repo_id, &message).await;
+            let app = tdh::router_with_auth(
+                router(),
+                state.clone(),
+                tdh::make_auth(f.user_id, &f.username),
+            );
+            let (status, body, headers) =
+                tdh::send_with_headers(app, tdh::get(stored_uri.clone())).await;
+            assert_eq!(
+                status,
+                want,
+                "GET image: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(
+                headers.contains_key(header::RETRY_AFTER),
+                want == StatusCode::SERVICE_UNAVAILABLE,
+                "GET image: Retry-After only on the 503"
+            );
+            tdh::assert_no_storage_backend_text("incus GET image", &body);
+            assert_eq!(&body[..], expected.as_bytes(), "GET image: fixed message");
+
+            if want != StatusCode::SERVICE_UNAVAILABLE {
+                continue;
+            }
+
+            // A new image accepted with 202 whose background push then
+            // meets the unreachable store.
+            let app = tdh::router_with_auth(
+                router(),
+                state.clone(),
+                tdh::make_auth(f.user_id, &f.username),
+            );
+            let req = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/{}/images/ubuntu/5685-outage/incus.tar.xz",
+                    f.repo_key
+                ))
+                .body(Body::from(payload.clone()))
+                .expect("build PUT request");
+            let (status, body) = tdh::send(app, req).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            let failed_session: Uuid = serde_json::from_slice::<serde_json::Value>(&body)
+                .expect("parse upload response")["session_id"]
+                .as_str()
+                .expect("response has session_id")
+                .parse()
+                .expect("session_id is a UUID");
+            let progress = await_finalize(&f, failed_session).await;
+            assert_eq!(progress["status"].as_str(), Some("failed"), "{progress}");
+
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/{}/uploads/{}", f.repo_key, failed_session))
+                .body(Body::empty())
+                .expect("build progress GET");
+            let (status, body) = tdh::send(f.router_with_auth(router()), req).await;
+            assert_eq!(status, StatusCode::OK);
+            tdh::assert_no_storage_backend_text("incus GET upload progress", &body);
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).expect("parse progress JSON");
+            assert_eq!(
+                json["finalize_error"].as_str(),
+                Some(
+                    format!(
+                        "Could not write the image to storage: {}",
+                        crate::error::STORAGE_UNAVAILABLE_MESSAGE
+                    )
+                    .as_str()
+                ),
+                "{json}"
+            );
+        }
+        f.teardown().await;
     }
 
     /// PUT a monolithic image, then GET it back. Exercises `upload_image`'s
@@ -5318,7 +5477,7 @@ mod streaming_pipeline_regression_tests {
         let (status, body) = tdh::send(f.router_with_auth(router()), req).await;
         assert_eq!(
             status,
-            StatusCode::INSUFFICIENT_STORAGE,
+            StatusCode::FORBIDDEN,
             "{}",
             String::from_utf8_lossy(&body)
         );

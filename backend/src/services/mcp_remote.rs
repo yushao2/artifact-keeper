@@ -68,6 +68,9 @@ pub const MAX_SUMMARY_VERSIONS: usize = 200;
 pub const MAX_BACKFILL_NAMES: i64 = 50;
 /// Ingested versions a run retries package resolution for.
 pub const MAX_RERESOLVE: i64 = 100;
+/// Failed backfill attempts of one row before it is retried only once a day
+/// (#5675): a name that cannot be stored no longer costs every sync.
+pub const MAX_BACKFILL_ATTEMPTS: i64 = 5;
 /// The watermark never runs closer to the run's start than this, so an
 /// upstream entry updated while a pass was paging past it is read again.
 pub const WATERMARK_OVERLAP_SECS: i64 = 600;
@@ -530,6 +533,10 @@ pub enum SyncError {
     /// Scheduled upstream jobs are paused on this instance (#5288): a manual
     /// trigger starts no pass either (#5404).
     Paused,
+    /// The pass no longer holds the repository's sync lock (its lock session
+    /// ended), so it stopped, or its outcome was not stored because a newer
+    /// pass has started (#6390).
+    LeaseLost,
 }
 
 impl std::fmt::Display for SyncError {
@@ -545,12 +552,103 @@ impl std::fmt::Display for SyncError {
                 "scheduled upstream jobs are paused on this instance (upstream_jobs_paused); \
                  no sync starts until the switch is off"
             ),
+            SyncError::LeaseLost => write!(
+                f,
+                "the sync pass lost its repository sync lock (its lock session ended) and stopped"
+            ),
         }
     }
 }
 
 fn db_err(e: impl std::fmt::Display) -> String {
     format!("database: {e}")
+}
+
+/// Why an ingest failed.
+///
+/// A failure to write the version's bytes to the repository's storage is
+/// kept apart from the rest (#5660): an approval answers it instead of
+/// reporting the approval done and deferring the ingest to the next sync,
+/// which is right for an unreachable upstream but hid a storage refusal that
+/// every retry repeats.
+#[derive(Debug)]
+pub enum IngestError {
+    /// Upstream unreachable or answering something unusable, a database
+    /// error: the next sync retries.
+    Deferred(String),
+    /// The version's bytes could not be stored (the cross-repository write
+    /// guard's 409, a quota refusal, a backend failure).
+    Store(crate::error::AppError),
+}
+
+impl std::fmt::Display for IngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deferred(e) => f.write_str(e),
+            Self::Store(e) => write!(f, "storage: {e}"),
+        }
+    }
+}
+
+impl From<String> for IngestError {
+    fn from(e: String) -> Self {
+        Self::Deferred(e)
+    }
+}
+
+impl From<IngestError> for String {
+    fn from(e: IngestError) -> Self {
+        e.to_string()
+    }
+}
+
+/// The error a failed storage write of `key` answered with `status`, as the
+/// service-layer error an approval returns.
+fn store_failure(key: &str, status: axum::http::StatusCode) -> crate::error::AppError {
+    use crate::error::AppError;
+    use axum::http::StatusCode;
+    let message = format!("storing '{key}' failed ({status})");
+    match status {
+        StatusCode::CONFLICT => AppError::Conflict(message),
+        // A size cap (the upload limit), not a quota: its own `400` code
+        // instead of `507 QUOTA_EXCEEDED` (#5675).
+        StatusCode::PAYLOAD_TOO_LARGE => AppError::CodedValidation {
+            code: "PAYLOAD_TOO_LARGE",
+            message,
+        },
+        // A storage quota refused the write (`403 QUOTA_EXCEEDED` /
+        // `STORAGE_QUOTA_EXCEEDED`; the only 403 the put answers).
+        StatusCode::FORBIDDEN => AppError::QuotaExceeded(message),
+        // The store itself is full: a server-side `507 STORAGE_FULL`.
+        StatusCode::INSUFFICIENT_STORAGE => {
+            AppError::Storage(crate::storage::StorageFailure::Full.tag(message))
+        }
+        _ => AppError::Storage(message),
+    }
+}
+
+/// Write the bytes of an ingested version under `key`.
+///
+/// The cross-repository write guard runs here first so its refusal keeps
+/// its message ("already owned by another repository") for the approval to
+/// answer; `put_artifact_bytes` runs it again, with the quota preflight.
+async fn store_version_bytes(
+    state: &SharedState,
+    repo: &RepoInfo,
+    key: &str,
+    bytes: axum::body::Bytes,
+) -> Result<(), IngestError> {
+    crate::services::artifact_service::guard_foreign_storage_key_for_backend(
+        &state.db,
+        repo.id,
+        &repo.storage_backend,
+        key,
+    )
+    .await
+    .map_err(IngestError::Store)?;
+    proxy_helpers::put_artifact_bytes(state, repo, key, bytes)
+        .await
+        .map_err(|r| IngestError::Store(store_failure(key, r.status())))
 }
 
 /// Everything one run (or one approval-triggered ingest) reads once.
@@ -568,6 +666,10 @@ pub struct RunCtx<'a> {
     /// carry only recently updated versions, so a name newly ingestible on
     /// one of them is ingested from its per-server version list.
     pub incremental: bool,
+    /// The `last_started_at` this pass stored when it began. Its later state
+    /// writes match on it, so a pass that lost its lock cannot overwrite the
+    /// state of a pass that started after it (#6390).
+    pub started_at: Option<DateTime<Utc>>,
 }
 
 impl<'a> RunCtx<'a> {
@@ -601,6 +703,7 @@ impl<'a> RunCtx<'a> {
             packages,
             protected,
             incremental: false,
+            started_at: None,
         })
     }
 
@@ -794,13 +897,17 @@ pub async fn upsert_row(
     .map_err(db_err)
 }
 
-/// Clear `metadata.needsIngest` on a row once its versions are in.
+/// Clear `metadata.needsIngest` (and the backfill attempt record) on a row
+/// once its versions are in.
 async fn clear_needs_ingest(db: &PgPool, id: Uuid) -> Result<(), String> {
-    sqlx::query("UPDATE curation_packages SET metadata = metadata - 'needsIngest' WHERE id = $1")
-        .bind(id)
-        .execute(db)
-        .await
-        .map_err(db_err)?;
+    sqlx::query(
+        "UPDATE curation_packages SET metadata = metadata - 'needsIngest' \
+         - 'backfillAttempts' - 'backfillAttemptedAt' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(db_err)?;
     Ok(())
 }
 
@@ -1012,22 +1119,28 @@ async fn insert_version(
     admitted: &Admitted,
     metadata: &serde_json::Value,
     pins: &[PackagePin],
-) -> Result<Uuid, String> {
+) -> Result<Uuid, IngestError> {
     let db = &run.state.db;
     let repo = run.repo;
     let name = &admitted.server.name;
     let version = &admitted.server.version;
     let path = fmt::storage_path(name, version);
-    let key = fmt::storage_key(name, version, &admitted.sha256);
+    // Repo-scoped on a shared cloud namespace (#5660): two Remotes of one
+    // upstream hold the same version without sharing its object.
+    let key = fmt::storage_key(
+        fmt::KeyScope::of(&repo.storage_backend, repo.id),
+        name,
+        version,
+        &admitted.sha256,
+    );
     let size = admitted.bytes.len() as i64;
-    proxy_helpers::put_artifact_bytes(
+    store_version_bytes(
         run.state,
         repo,
         &key,
         axum::body::Bytes::from(admitted.bytes.clone()),
     )
-    .await
-    .map_err(|r| format!("storage: {}", r.status()))?;
+    .await?;
     let mut tx =
         crate::api::handlers::publish_quota::begin_admitted_publish(db, repo.id, &path, size)
             .await
@@ -1240,7 +1353,7 @@ async fn mark_drifted(db: &PgPool, id: Uuid) -> Result<(), String> {
 pub async fn ingest_entry(
     run: &RunCtx<'_>,
     entry: &UpstreamEntry,
-) -> Result<IngestOutcome, String> {
+) -> Result<IngestOutcome, IngestError> {
     let admitted = match admit_upstream(entry) {
         Ok(a) => a,
         Err(e) => {
@@ -1333,7 +1446,7 @@ pub async fn ingest_entry(
 /// lacks and that is not stored yet is read on its own with
 /// `include_deleted=true`: a version already deleted upstream is then stored
 /// with status `deleted`, as in `mirror` mode.
-pub async fn ingest_name(run: &RunCtx<'_>, name: &str) -> Result<SyncSummary, String> {
+pub async fn ingest_name(run: &RunCtx<'_>, name: &str) -> Result<SyncSummary, IngestError> {
     // A name whose every version is deleted upstream has no list (`404`):
     // its summarised versions are still read one by one.
     let (page, list_err) = match run.fetch(&versions_path(name)).await {
@@ -1386,7 +1499,7 @@ pub async fn ingest_name(run: &RunCtx<'_>, name: &str) -> Result<SyncSummary, St
         }
     }
     match list_err {
-        Some(e) if read_alone == 0 => Err(e),
+        Some(e) if read_alone == 0 => Err(e.into()),
         _ => Ok(summary),
     }
 }
@@ -1427,7 +1540,7 @@ pub async fn ingest_version(
     run: &RunCtx<'_>,
     name: &str,
     version: &str,
-) -> Result<IngestOutcome, String> {
+) -> Result<IngestOutcome, IngestError> {
     let bytes = run.fetch(&version_path(name, version)).await?;
     let doc: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("upstream sent invalid JSON: {e}"))?;
@@ -1576,7 +1689,7 @@ async fn apply_page(
                 Err(e) => {
                     // An approved name retries through `backfill`.
                     mark_needs_ingest(&run.state.db, row.id).await?;
-                    summary.errors.push(e);
+                    summary.errors.push(e.into());
                 }
             }
         }
@@ -1735,16 +1848,7 @@ fn absorb(into: &mut SyncSummary, from: &SyncSummary) {
 /// Names (and pins) an approval flagged `needsIngest` that no page carried:
 /// ingest them from their per-server version list.
 async fn backfill(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), String> {
-    let pending: Vec<StoredRow> = sqlx::query_as(
-        "SELECT id, package_name, version, status, metadata FROM curation_packages \
-         WHERE staging_repo_id = $1 AND format = 'mcp' AND status = 'approved' \
-           AND metadata ? 'needsIngest' ORDER BY package_name, version LIMIT $2",
-    )
-    .bind(run.repo.id)
-    .bind(MAX_BACKFILL_NAMES)
-    .fetch_all(&run.state.db)
-    .await
-    .map_err(db_err)?;
+    let pending = backfill_candidates(&run.state.db, run.repo.id, MAX_BACKFILL_NAMES).await?;
     for row in pending {
         if run.denied(&row.package_name) {
             continue;
@@ -1766,9 +1870,55 @@ async fn backfill(run: &RunCtx<'_>, summary: &mut SyncSummary) -> Result<(), Str
                 summary.backfilled_names += 1;
                 clear_needs_ingest(&run.state.db, row.id).await?;
             }
-            Err(e) => summary.errors.push(e),
+            Err(e) => {
+                record_backfill_failure(&run.state.db, row.id).await?;
+                summary.errors.push(e.into());
+            }
         }
     }
+    Ok(())
+}
+
+/// The rows [`backfill`] attempts this run (#5675): least recently
+/// attempted first (never attempted before any), so rows that keep failing
+/// cannot starve the rest once they fill the batch; a row that failed
+/// [`MAX_BACKFILL_ATTEMPTS`] times is picked again only a day after its last
+/// attempt.
+async fn backfill_candidates(
+    db: &PgPool,
+    repo_id: Uuid,
+    limit: i64,
+) -> Result<Vec<StoredRow>, String> {
+    sqlx::query_as(
+        "SELECT id, package_name, version, status, metadata FROM curation_packages \
+         WHERE staging_repo_id = $1 AND format = 'mcp' AND status = 'approved' \
+           AND metadata ? 'needsIngest' \
+           AND (COALESCE((metadata->>'backfillAttempts')::bigint, 0) < $3 \
+                OR (metadata->>'backfillAttemptedAt')::timestamptz < now() - interval '1 day') \
+         ORDER BY (metadata->>'backfillAttemptedAt')::timestamptz ASC NULLS FIRST, \
+                  package_name, version \
+         LIMIT $2",
+    )
+    .bind(repo_id)
+    .bind(limit)
+    .bind(MAX_BACKFILL_ATTEMPTS)
+    .fetch_all(db)
+    .await
+    .map_err(db_err)
+}
+
+/// Count a failed backfill attempt of a row and stamp when it was made.
+async fn record_backfill_failure(db: &PgPool, id: Uuid) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE curation_packages SET metadata = metadata || jsonb_build_object( \
+           'backfillAttempts', COALESCE((metadata->>'backfillAttempts')::bigint, 0) + 1, \
+           'backfillAttemptedAt', now()) \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map_err(db_err)?;
     Ok(())
 }
 
@@ -1881,25 +2031,36 @@ pub async fn load_state(db: &PgPool, repo_id: Uuid) -> Result<SyncState, String>
     }))
 }
 
-async fn mark_started(db: &PgPool, repo_id: Uuid) -> Result<(), String> {
-    sqlx::query(
+/// Stamp this pass's start; returns the stored `last_started_at`, the
+/// pass's identity for its later writes (#6390).
+async fn mark_started(db: &PgPool, repo_id: Uuid) -> Result<DateTime<Utc>, String> {
+    sqlx::query_scalar(
         "INSERT INTO mcp_remote_sync_state (repository_id, last_started_at) VALUES ($1, now()) \
-         ON CONFLICT (repository_id) DO UPDATE SET last_started_at = now()",
+         ON CONFLICT (repository_id) DO UPDATE SET last_started_at = now() \
+         RETURNING last_started_at",
     )
     .bind(repo_id)
-    .execute(db)
+    .fetch_one(db)
     .await
-    .map_err(db_err)?;
-    Ok(())
+    .map_err(db_err)
 }
 
-async fn save_state(db: &PgPool, repo_id: Uuid, s: &SyncState, ok: bool) -> Result<(), String> {
-    sqlx::query(
+/// Store the pass's outcome, only while the row still records this pass's
+/// start (`started`): `false` when a newer pass has started meanwhile, whose
+/// state is then left alone (#6390).
+async fn save_state(
+    db: &PgPool,
+    repo_id: Uuid,
+    started: DateTime<Utc>,
+    s: &SyncState,
+    ok: bool,
+) -> Result<bool, String> {
+    let done = sqlx::query(
         "UPDATE mcp_remote_sync_state SET updated_since = $2, resume_cursor = $3, \
              resume_since = $4, last_finished_at = now(), \
              last_succeeded_at = CASE WHEN $5 THEN now() ELSE last_succeeded_at END, \
              last_error = $6, last_summary = $7 \
-         WHERE repository_id = $1",
+         WHERE repository_id = $1 AND last_started_at = $8",
     )
     .bind(repo_id)
     .bind(s.updated_since)
@@ -1908,14 +2069,15 @@ async fn save_state(db: &PgPool, repo_id: Uuid, s: &SyncState, ok: bool) -> Resu
     .bind(ok)
     .bind(&s.last_error)
     .bind(&s.last_summary)
+    .bind(started)
     .execute(db)
     .await
     .map_err(db_err)?;
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }
 
 /// The advisory-lock object id of a repository's sync lock.
-fn lock_object_id(repo_id: Uuid) -> i32 {
+pub(crate) fn lock_object_id(repo_id: Uuid) -> i32 {
     crate::services::cluster_lock::lease_object_id(&format!("mcp-remote-sync/{repo_id}"))
 }
 
@@ -1947,27 +2109,160 @@ pub async fn sync_running(db: &PgPool, repo_id: Uuid) -> Result<bool, String> {
     .map_err(db_err)
 }
 
-/// Record a background pass that ended before it stored its own outcome
-/// (a database error, or the repository changed under it), so its poller
-/// sees it end instead of an unchanged state. An unreadable first page is
-/// already stored by the pass itself.
-async fn record_failure(db: &PgPool, repo_id: Uuid, e: &SyncError) {
+/// Record a pass (manual or scheduled) that ended before it stored its own
+/// outcome (a database error, a lost lock, or the repository changed under
+/// it), so its poller sees it end instead of an unchanged state. An
+/// unreadable first page is already stored by the pass itself (#6249,
+/// #6390).
+///
+/// `started` is the pass's own start. With it, the record is written only
+/// while the row still holds that start, so it never lands on a newer pass.
+/// Without it (the pass failed before stamping its start) the caller has
+/// checked that it still holds the sync lock.
+async fn record_failure(db: &PgPool, repo_id: Uuid, e: &SyncError, started: Option<DateTime<Utc>>) {
     if matches!(e, SyncError::Upstream(_)) {
         return;
     }
-    let stored = sqlx::query(
-        "INSERT INTO mcp_remote_sync_state (repository_id, last_started_at, last_finished_at, last_error) \
-         VALUES ($1, now(), now(), $2) \
-         ON CONFLICT (repository_id) DO UPDATE SET \
-             last_started_at = COALESCE(mcp_remote_sync_state.last_started_at, now()), \
-             last_finished_at = now(), last_error = $2",
-    )
-    .bind(repo_id)
-    .bind(e.to_string())
-    .execute(db)
-    .await;
+    let stored = match started {
+        Some(started) => sqlx::query(
+            "UPDATE mcp_remote_sync_state SET last_finished_at = now(), last_error = $2 \
+             WHERE repository_id = $1 AND last_started_at = $3",
+        )
+        .bind(repo_id)
+        .bind(e.to_string())
+        .bind(started)
+        .execute(db)
+        .await,
+        None => sqlx::query(
+            "INSERT INTO mcp_remote_sync_state (repository_id, last_started_at, last_finished_at, last_error) \
+             VALUES ($1, now(), now(), $2) \
+             ON CONFLICT (repository_id) DO UPDATE SET \
+                 last_started_at = COALESCE(mcp_remote_sync_state.last_started_at, now()), \
+                 last_finished_at = now(), last_error = $2",
+        )
+        .bind(repo_id)
+        .bind(e.to_string())
+        .execute(db)
+        .await,
+    };
     if let Err(err) = stored {
         tracing::warn!(repository_id = %repo_id, error = %err, "MCP remote sync failure not recorded");
+    }
+}
+
+/// `lastError` of a pass that ended without recording an outcome (#6390).
+pub const INTERRUPTED_PASS_ERROR: &str = "the sync pass ended without recording an outcome: \
+     its sync lock was released while it ran (its process exited or its lock session was lost)";
+
+/// How often a running pass checks that it still holds its sync lock; a pass
+/// that lost it stops (#6390).
+const LEASE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(test)]
+static LEASE_CHECK_OVERRIDE_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Test hook: check the lease every `secs` (0 restores the default). Each
+/// nextest test runs in its own process.
+#[cfg(test)]
+pub(crate) fn set_lease_check_interval_for_tests(secs: u64) {
+    LEASE_CHECK_OVERRIDE_SECS.store(secs, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn lease_check_interval() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let secs = LEASE_CHECK_OVERRIDE_SECS.load(std::sync::atomic::Ordering::SeqCst);
+        if secs > 0 {
+            return std::time::Duration::from_secs(secs);
+        }
+    }
+    LEASE_CHECK_INTERVAL
+}
+
+/// Run a pass under `lease`, stopping it with [`SyncError::LeaseLost`] as
+/// soon as the lease is found lost (checked every [`LEASE_CHECK_INTERVAL`]),
+/// then record a failure (guarded by the pass's own start) and release.
+async fn run_under_lease(
+    run: &mut RunCtx<'_>,
+    mut lease: crate::services::cluster_lock::ClusterLease,
+) -> Result<SyncSummary, SyncError> {
+    let db = run.state.db.clone();
+    let repo_id = run.repo.id;
+    let result = {
+        let pass = run_locked(run);
+        tokio::pin!(pass);
+        let mut check = tokio::time::interval(lease_check_interval());
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        check.tick().await;
+        loop {
+            tokio::select! {
+                r = &mut pass => break r,
+                _ = check.tick() => {
+                    if !lease.is_held().await {
+                        tracing::warn!(repository_id = %repo_id, "MCP remote sync pass lost its sync lock; stopping it");
+                        break Err(SyncError::LeaseLost);
+                    }
+                }
+            }
+        }
+    };
+    // Record the failure before releasing the lock, so a poller that sees
+    // `running: false` also sees this pass's outcome (#6249). The record
+    // matches this pass's own start, so it never lands on a newer pass.
+    if let Err(e) = &result {
+        let started = run.started_at;
+        if started.is_some() || lease.is_held().await {
+            record_failure(&db, repo_id, e, started).await;
+        }
+    }
+    lease.release().await;
+    result
+}
+
+/// Record the pass that started at `started` as ended, when it holds no
+/// sync lock but stored no outcome (#6390). That is a pass killed by a
+/// panic, a cancellation or the loss of its process: its lock went with
+/// its connection, and nothing wrote `last_finished_at`, so a poll would
+/// otherwise pair `running: false` with the previous pass's outcome.
+///
+/// One conditional UPDATE, so it cannot overwrite a pass that started
+/// meanwhile: the lock is checked in the statement, and a pass that took it
+/// and stamped `last_started_at` first no longer matches `started`. `true`
+/// when the row was written.
+pub async fn record_interrupted_pass(
+    db: &PgPool,
+    repo_id: Uuid,
+    started: DateTime<Utc>,
+) -> Result<bool, String> {
+    let done = sqlx::query(
+        "UPDATE mcp_remote_sync_state SET last_finished_at = now(), last_error = $3 \
+         WHERE repository_id = $1 AND last_started_at = $2 \
+           AND (last_finished_at IS NULL OR last_finished_at < last_started_at) \
+           AND NOT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+               AND classid::bigint = $4 AND objid::bigint = $5 AND objsubid = 2 AND granted)",
+    )
+    .bind(repo_id)
+    .bind(started)
+    .bind(INTERRUPTED_PASS_ERROR)
+    .bind(i64::from(SYNC_LOCK_CLASS))
+    .bind(i64::from(lock_object_id(repo_id) as u32))
+    .execute(db)
+    .await
+    .map_err(db_err)?;
+    if done.rows_affected() > 0 {
+        tracing::warn!(repository_id = %repo_id, started_at = %started, "MCP remote sync pass ended without recording an outcome");
+    }
+    Ok(done.rows_affected() > 0)
+}
+
+/// The start of the last pass `st` records, when that pass never recorded
+/// how it ended (no `last_finished_at` at or after its `last_started_at`).
+pub fn pass_unfinished(st: &SyncState) -> Option<DateTime<Utc>> {
+    let started = st.last_started_at?;
+    match st.last_finished_at {
+        Some(finished) if finished >= started => None,
+        _ => Some(started),
     }
 }
 
@@ -1992,13 +2287,17 @@ pub async fn start_sync(state: &SharedState, repo: RepoInfo) -> Result<(), SyncE
     let state = state.clone();
     tokio::spawn(async move {
         let result = match RunCtx::load(&state, &repo).await {
-            Ok(mut run) => run_locked(&mut run).await,
-            Err(e) => Err(e),
+            Ok(mut run) => run_under_lease(&mut run, lease).await,
+            Err(e) => {
+                // Nothing started; the lock is still ours (#6249).
+                let mut lease = lease;
+                if lease.is_held().await {
+                    record_failure(&state.db, repo.id, &e, None).await;
+                }
+                lease.release().await;
+                Err(e)
+            }
         };
-        lease.release().await;
-        if let Err(e) = &result {
-            record_failure(&state.db, repo.id, e).await;
-        }
         match result {
             Ok(s) => tracing::info!(
                 repository = %repo.key,
@@ -2024,9 +2323,10 @@ pub async fn sync_repo(state: &SharedState, repo: &RepoInfo) -> Result<SyncSumma
     }
     let mut run = RunCtx::load(state, repo).await?;
     let lease = lock_repo(&state.db, repo.id).await?;
-    let result = run_locked(&mut run).await;
-    lease.release().await;
-    result
+    // As the manual trigger does (#6249): a failure is recorded while the
+    // lock is still held, so a poll during a scheduled pass that ends on a
+    // database error sees it end (#6390).
+    run_under_lease(&mut run, lease).await
 }
 
 async fn run_locked(run: &mut RunCtx<'_>) -> Result<SyncSummary, SyncError> {
@@ -2036,9 +2336,10 @@ async fn run_locked(run: &mut RunCtx<'_>) -> Result<SyncSummary, SyncError> {
     let mut st = load_state(&db, repo.id)
         .await
         .map_err(SyncError::Database)?;
-    mark_started(&db, repo.id)
+    let pass_start = mark_started(&db, repo.id)
         .await
         .map_err(SyncError::Database)?;
+    run.started_at = Some(pass_start);
     let since = if st.resume_cursor.is_some() {
         st.resume_since
     } else {
@@ -2059,7 +2360,7 @@ async fn run_locked(run: &mut RunCtx<'_>) -> Result<SyncSummary, SyncError> {
             Err(e) if summary.pages == 0 => {
                 st.last_error = Some(e.clone());
                 st.last_summary = serde_json::to_value(&summary).unwrap_or_default();
-                let _ = save_state(&db, repo.id, &st, false).await;
+                let _ = save_state(&db, repo.id, pass_start, &st, false).await;
                 return Err(SyncError::Upstream(e));
             }
             Err(e) => {
@@ -2111,9 +2412,14 @@ async fn run_locked(run: &mut RunCtx<'_>) -> Result<SyncSummary, SyncError> {
     }
     st.last_error = summary.errors.first().cloned();
     st.last_summary = serde_json::to_value(&summary).unwrap_or_default();
-    save_state(&db, repo.id, &st, summary.errors.is_empty())
+    if !save_state(&db, repo.id, pass_start, &st, summary.errors.is_empty())
         .await
-        .map_err(SyncError::Database)?;
+        .map_err(SyncError::Database)?
+    {
+        // A newer pass started after this one lost its lock: its state
+        // stands (#6390).
+        return Err(SyncError::LeaseLost);
+    }
     audit(
         &db,
         AuditAction::McpMirrorSynced,
@@ -2139,7 +2445,7 @@ pub async fn ingest_after_approval(
     repo: &RepoInfo,
     name: &str,
     version: &str,
-) -> Result<SyncSummary, String> {
+) -> Result<SyncSummary, IngestError> {
     let run = RunCtx::load(state, repo).await.map_err(|e| e.to_string())?;
     if run.denied(name) {
         return Ok(SyncSummary::default());
@@ -2325,6 +2631,138 @@ mod tests {
             ak_sha256: None,
             ak_source: false,
         }
+    }
+
+    /// #5675: a storage `413` is a size cap with its own `400` code, not a
+    /// quota refusal; a quota refusal (`403`) stays one, and a full store
+    /// (`507`) stays the server-side `STORAGE_FULL`.
+    #[test]
+    fn store_failure_maps_413_to_its_own_code_5675() {
+        use crate::error::AppError;
+        use axum::http::StatusCode;
+        let too_large = store_failure("k", StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            matches!(
+                too_large,
+                AppError::CodedValidation {
+                    code: "PAYLOAD_TOO_LARGE",
+                    ..
+                }
+            ),
+            "{too_large:?}"
+        );
+        assert!(matches!(
+            store_failure("k", StatusCode::FORBIDDEN),
+            AppError::QuotaExceeded(_)
+        ));
+        let full = store_failure("k", StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            full.storage_failure(),
+            Some(crate::storage::StorageFailure::Full),
+            "{full:?}"
+        );
+        assert!(matches!(
+            store_failure("k", StatusCode::CONFLICT),
+            AppError::Conflict(_)
+        ));
+        assert!(matches!(
+            store_failure("k", StatusCode::INTERNAL_SERVER_ERROR),
+            AppError::Storage(_)
+        ));
+    }
+
+    /// #5675: backfill picks never-attempted rows first, then the least
+    /// recently attempted, so failing rows cannot starve later names; a
+    /// row that failed [`MAX_BACKFILL_ATTEMPTS`] times waits a day; a
+    /// success clears the attempt record.
+    #[tokio::test]
+    async fn backfill_rotates_and_caps_failing_rows_5675() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo, _key, dir) = tdh::create_repo(&pool, "remote", "mcp").await;
+        let mut ids = std::collections::HashMap::new();
+        for name in ["io.a/fails", "io.b/once", "io.c/fresh"] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO curation_packages (staging_repo_id, remote_repo_id, format, \
+                 package_name, version, upstream_path, status, metadata) \
+                 VALUES ($1, $1, 'mcp', $2, '1.0.0', $2, 'approved', '{\"needsIngest\": true}') \
+                 RETURNING id",
+            )
+            .bind(repo)
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            ids.insert(name, id);
+        }
+        let picked = |limit| {
+            let pool = pool.clone();
+            async move {
+                backfill_candidates(&pool, repo, limit)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.package_name)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(picked(10).await, ["io.a/fails", "io.b/once", "io.c/fresh"]);
+        record_backfill_failure(&pool, ids["io.b/once"])
+            .await
+            .unwrap();
+        // The failed row goes to the back; with a batch of two the fresh
+        // name behind it is reached.
+        assert_eq!(picked(2).await, ["io.a/fails", "io.c/fresh"]);
+        for _ in 0..MAX_BACKFILL_ATTEMPTS {
+            record_backfill_failure(&pool, ids["io.a/fails"])
+                .await
+                .unwrap();
+        }
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT (metadata->>'backfillAttempts')::bigint FROM curation_packages WHERE id = $1",
+        )
+        .bind(ids["io.a/fails"])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, MAX_BACKFILL_ATTEMPTS);
+        assert_eq!(
+            picked(10).await,
+            ["io.c/fresh", "io.b/once"],
+            "capped row waits"
+        );
+        sqlx::query(
+            "UPDATE curation_packages SET metadata = jsonb_set(metadata, '{backfillAttemptedAt}', \
+             to_jsonb(now() - interval '2 days')) WHERE id = $1",
+        )
+        .bind(ids["io.a/fails"])
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            picked(10).await,
+            ["io.c/fresh", "io.a/fails", "io.b/once"],
+            "a day later the capped row is retried"
+        );
+        clear_needs_ingest(&pool, ids["io.b/once"]).await.unwrap();
+        let meta: serde_json::Value =
+            sqlx::query_scalar("SELECT metadata FROM curation_packages WHERE id = $1")
+                .bind(ids["io.b/once"])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            meta.get("needsIngest").is_none() && meta.get("backfillAttempts").is_none(),
+            "{meta}"
+        );
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2798,6 +3236,7 @@ mod tests {
             (SyncError::Upstream("x".into()), "upstream"),
             (SyncError::Database("x".into()), "database"),
             (SyncError::Paused, "paused"),
+            (SyncError::LeaseLost, "lost its repository sync lock"),
         ] {
             assert!(e.to_string().contains(needle));
         }

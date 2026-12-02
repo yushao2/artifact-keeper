@@ -31,6 +31,7 @@ const QUEUE_RESTORED_PUSH_SQL: &str = r#"
         status = 'pending',
         priority = GREATEST(sync_tasks.priority, 0),
         retry_count = 0,
+        unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
         completed_at = NULL,
@@ -52,15 +53,82 @@ const QUEUE_RESTORED_PUSH_SQL: &str = r#"
 /// was disabled or removed, and that peer gets no push to replace it. A worker
 /// that already claimed a delete is left alone: its push is queued as well and
 /// delivered after the in-flight delete finishes.
+///
+/// Only the restored artifact's own deletes (`artifact_id = $1`) are
+/// superseded (#5699). A delete left by a purged artifact that held the same
+/// path (`artifact_id` NULL, addressed by key and path, #5624) is a different
+/// artifact's delete and stays queued: the peer still holds the purged bytes
+/// there, and a peer refuses a push onto a live path with `409` (immutable),
+/// so the push cannot replace them. The sync worker sends that delete first
+/// and holds the push until it is delivered.
 const CANCEL_SUPERSEDED_DELETE_TASKS_SQL: &str = r#"
     UPDATE sync_tasks
     SET status = 'cancelled',
         completed_at = NOW(),
         error_message = 'superseded by artifact restore'
-    WHERE artifact_id = $1
-      AND peer_instance_id = ANY($2)
+    WHERE peer_instance_id = ANY($2)
       AND task_type = 'delete'
       AND status IN ('pending', 'failed')
+      AND artifact_id = $1
+    "#;
+
+/// Fill in the peer address of the delete tasks already queued for the
+/// artifacts `$1` of repository `$2` (key `$3`) that do not carry one yet (a
+/// task queued before migration 340, or by an older replica), so they still
+/// reach the peer once the row is gone (#5624). Scoped by peer so the
+/// `(peer_instance_id, artifact_id, task_type)` index serves it.
+const ADDRESS_QUEUED_DELETE_TASKS_SQL: &str = r#"
+    UPDATE sync_tasks st
+    SET target_repository_id = $2,
+        target_repository_key = $3,
+        target_path = a.path
+    FROM artifacts a
+    WHERE st.peer_instance_id = ANY(SELECT id FROM peer_instances WHERE is_local = false)
+      AND st.artifact_id = ANY($1)
+      AND st.task_type = 'delete'
+      AND st.target_path IS NULL
+      AND a.id = st.artifact_id
+    "#;
+
+/// Queue an addressed delete for every artifact `$1` of repository `$2` (key
+/// `$3`) to every push/mirror subscriber, before the rows are hard-deleted
+/// (#5624). A finished delete of a trashed artifact is kept (the peer already
+/// removed it); any other delete that is not in flight is re-armed.
+const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
+    INSERT INTO sync_tasks (
+        peer_instance_id, artifact_id, task_type, status, priority,
+        target_repository_id, target_repository_key, target_path
+    )
+    SELECT prs.peer_instance_id, a.id, 'delete', 'pending', 0, $2, $3, a.path
+    FROM artifacts a
+    JOIN peer_repo_subscriptions prs ON prs.repository_id = a.repository_id
+    JOIN peer_instances pi ON pi.id = prs.peer_instance_id
+    WHERE a.id = ANY($1)
+      AND a.repository_id = $2
+      AND pi.is_local = false
+      AND prs.sync_enabled = true
+      AND prs.replication_mode::text IN ('push', 'mirror')
+    ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
+        status = 'pending',
+        retry_count = 0,
+        unreachable_since = NULL,
+        error_message = NULL,
+        started_at = NULL,
+        completed_at = NULL,
+        claimed_by = NULL,
+        claim_token = NULL,
+        claim_expires_at = NULL,
+        target_repository_id = EXCLUDED.target_repository_id,
+        target_repository_key = EXCLUDED.target_repository_key,
+        target_path = EXCLUDED.target_path
+    WHERE sync_tasks.status <> 'in_progress'
+      AND (
+          sync_tasks.status <> 'completed'
+          OR EXISTS (
+              SELECT 1 FROM artifacts x
+              WHERE x.id = sync_tasks.artifact_id AND x.is_deleted = false
+          )
+      )
     "#;
 
 /// Queue one pending sync task per artifact of repository `$2` for peer `$1`,
@@ -74,6 +142,7 @@ const QUEUE_REPOSITORY_SYNC_TASKS_SQL: &str = r#"
         SELECT $1, a.id, 100
         FROM artifacts a
         WHERE a.repository_id = $2
+          AND a.is_deleted = false
         ON CONFLICT (peer_instance_id, artifact_id, task_type) DO NOTHING
         RETURNING id
     )
@@ -165,6 +234,7 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
     UPDATE sync_tasks st
     SET status = 'pending',
         retry_count = 0,
+        unreachable_since = NULL,
         error_message = NULL,
         started_at = NULL,
         completed_at = NULL,
@@ -1106,15 +1176,15 @@ impl PeerInstanceService {
 
     /// Mark stale nodes as offline
     pub async fn mark_stale_offline(&self, stale_threshold_minutes: i32) -> Result<u64> {
-        let result = sqlx::query!(
+        let result = sqlx::query(
             r#"
             UPDATE peer_instances
-            SET status = 'offline'
-            WHERE status = 'online'
+            SET status = 'offline', updated_at = NOW()
+            WHERE status IN ('online', 'syncing', 'degraded')
               AND last_heartbeat_at < NOW() - make_interval(mins => $1)
             "#,
-            stale_threshold_minutes
         )
+        .bind(stale_threshold_minutes)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1271,6 +1341,41 @@ impl PeerInstanceService {
         Ok(queued)
     }
 
+    /// Make sure the peers lose `artifact_ids` (rows of repository
+    /// `repository_id`, addressed on the peers as `repository_key`) when the
+    /// caller hard-deletes them in the same transaction (#5624): queue an
+    /// addressed delete per push/mirror subscriber, and address the deletes
+    /// already queued for other peers (a policy-scoped delete, say). The
+    /// tasks outlive the rows (`ON DELETE SET NULL`), so the sync worker
+    /// delivers them after the rows are gone. Returns the tasks queued or
+    /// re-armed.
+    pub async fn queue_deletes_before_removal(
+        conn: &mut sqlx::PgConnection,
+        repository_id: Uuid,
+        repository_key: &str,
+        artifact_ids: &[Uuid],
+    ) -> Result<u64> {
+        if artifact_ids.is_empty() {
+            return Ok(0);
+        }
+        sqlx::query(ADDRESS_QUEUED_DELETE_TASKS_SQL)
+            .bind(artifact_ids)
+            .bind(repository_id)
+            .bind(repository_key)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let queued = sqlx::query(QUEUE_REMOVAL_DELETE_TASKS_SQL)
+            .bind(artifact_ids)
+            .bind(repository_id)
+            .bind(repository_key)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .rows_affected();
+        Ok(queued)
+    }
+
     /// Put a finished push task back to `pending` when the artifact it
     /// delivered has since changed. `sent_checksum` and `sent_metadata`
     /// describe what the finished push carried (its content checksum and
@@ -1302,7 +1407,7 @@ impl PeerInstanceService {
             SyncTask,
             r#"
             SELECT
-                st.id, st.peer_instance_id, st.artifact_id,
+                st.id, st.peer_instance_id, st.artifact_id as "artifact_id!",
                 st.status as "status: SyncStatus",
                 st.priority, st.bytes_transferred, st.error_message,
                 st.started_at, st.completed_at, st.created_at,
@@ -1817,6 +1922,40 @@ mod tests {
         for peer_id in peers {
             cleanup_assign(&pool, peer_id, repo_id).await;
         }
+    }
+
+    #[tokio::test]
+    async fn run_subscription_now_skips_soft_deleted_artifacts() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let suffix = Uuid::new_v4();
+        let svc = PeerInstanceService::new(pool.clone());
+        let peer_id = register_test_peer(&svc, &suffix).await;
+        let repo_id = insert_test_repo(&pool, &suffix).await;
+        svc.assign_repository(
+            peer_id,
+            repo_id,
+            true,
+            Some(ReplicationMode::Push),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let live = insert_test_artifact(&pool, repo_id, "pkg/live.tgz").await;
+        let deleted = insert_test_artifact(&pool, repo_id, "pkg/deleted.tgz").await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(deleted)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(svc.run_subscription_now(peer_id, repo_id).await.unwrap(), 1);
+        assert_eq!(queued_push_peers(&pool, live).await, vec![peer_id]);
+        assert!(queued_push_peers(&pool, deleted).await.is_empty());
+
+        cleanup_assign(&pool, peer_id, repo_id).await;
     }
 
     #[tokio::test]

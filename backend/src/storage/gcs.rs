@@ -199,16 +199,59 @@ fn is_transient_status(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
-/// Map a failed upstream status to the right `AppError`. Transient statuses
-/// (429/5xx) become `ServiceUnavailable` (HTTP 503, retryable by callers);
-/// everything else stays `Storage` (HTTP 500).
+/// GCS error `reason`s that mean "retry later": rate limits, and
+/// `quotaExceeded`, which GCS also answers for API-usage quotas, so it is not
+/// proof the bucket is full (#5650 review).
+const GCS_RETRYABLE_REASONS: &[&str] = &[
+    "quotaExceeded",
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+];
+
+/// The `reason` of each entry in a GCS JSON error body
+/// (`{"error":{"errors":[{"reason":...}]}}`). Only these exact values are
+/// read, never the rest of the body, which can quote the object name.
+fn gcs_error_reasons(body: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.pointer("/error/errors").cloned())
+        .and_then(|errors| errors.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e.get("reason").and_then(|r| r.as_str()).map(str::to_string))
+        .collect()
+}
+
+/// Map a failed upstream status to the right `AppError` (#5649, #5650): 507
+/// is out of space (`507 STORAGE_FULL`); a transient status (429/5xx) or a
+/// rate / usage-quota `reason` is retryable (`503 STORAGE_UNAVAILABLE`);
+/// everything else stays `Storage` (500). The body is kept for the log only:
+/// a classified error answers the client with a fixed message.
 fn map_status_error(status: u16, context: &str, body: &str) -> AppError {
+    use crate::storage::StorageFailure;
     let msg = format!("{} (status {}): {}", context, status, body);
-    if is_transient_status(status) {
-        AppError::ServiceUnavailable(msg)
+    let class = if status == 507 {
+        Some(StorageFailure::Full)
+    } else if is_transient_status(status)
+        || gcs_error_reasons(body)
+            .iter()
+            .any(|r| GCS_RETRYABLE_REASONS.contains(&r.as_str()))
+    {
+        Some(StorageFailure::Unavailable)
     } else {
-        AppError::Storage(msg)
+        None
+    };
+    match class {
+        Some(class) => AppError::Storage(class.tag(msg)),
+        None => AppError::Storage(msg),
     }
+}
+
+/// A GCS failure that is retryable without a response to classify (a
+/// network error mid-upload, exhausted chunk retries): `503
+/// STORAGE_UNAVAILABLE`, with `message` kept for the log.
+fn gcs_unavailable(message: String) -> AppError {
+    AppError::Storage(crate::storage::StorageFailure::Unavailable.tag(message))
 }
 
 /// Map a reqwest error to a storage error without the request URL. A
@@ -217,7 +260,8 @@ fn map_status_error(status: u16, context: &str, body: &str) -> AppError {
 /// responses and the health check, so only the operation and the error kind
 /// are kept.
 fn request_error(operation: &str, e: reqwest::Error) -> AppError {
-    AppError::Storage(format!("{}: {}", operation, e.without_url()))
+    // #5649: a refused connection or a timeout is tagged unavailable (503).
+    crate::storage::failure::transport_storage_error(operation, e)
 }
 
 /// Check that an HTTP response indicates success; return an error with context otherwise.
@@ -594,6 +638,23 @@ impl GcsConfig {
 // Backend
 // ---------------------------------------------------------------------------
 
+/// One object of a GCS `objects.list` response.
+#[derive(serde::Deserialize)]
+struct GcsObject {
+    name: String,
+    #[serde(default)]
+    updated: Option<String>,
+}
+
+/// A GCS `objects.list` response page.
+#[derive(serde::Deserialize)]
+struct GcsListResponse {
+    #[serde(default)]
+    items: Vec<GcsObject>,
+    #[serde(rename = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
 /// Google Cloud Storage backend.
 pub struct GcsBackend {
     config: GcsConfig,
@@ -627,8 +688,13 @@ impl GcsBackend {
         // single-shot puts of single-MB OCI layers. JWT token exchange
         // (service-account-key mode) rides this client too; ADC metadata
         // token fetches do NOT (see metadata_server_client).
+        // #5649: one connection attempt is bounded by
+        // STORAGE_CONNECT_TIMEOUT_SECS on both clients, so a stopped endpoint
+        // is reported unavailable instead of stalling for the whole timeout.
+        let connect_timeout = crate::storage::StorageTimeouts::from_env().connect;
         let client = crate::services::http_client::base_client_builder()
             .timeout(Duration::from_secs(30))
+            .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| AppError::Storage(format!("Failed to create HTTP client: {}", e)))?;
 
@@ -638,6 +704,7 @@ impl GcsBackend {
         // object can legitimately run long.
         let stream_client = crate::services::http_client::base_client_builder()
             .timeout(Duration::from_secs(1800))
+            .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| {
                 AppError::Storage(format!("Failed to create streaming HTTP client: {}", e))
@@ -988,60 +1055,13 @@ impl GcsBackend {
 
     /// [`Self::list`] that also carries each object's `updated` time.
     pub async fn list_with_modified(&self, prefix: Option<&str>) -> Result<Vec<super::ListedKey>> {
-        #[derive(serde::Deserialize)]
-        struct GcsObject {
-            name: String,
-            #[serde(default)]
-            updated: Option<String>,
-        }
-        #[derive(serde::Deserialize)]
-        struct GcsListResponse {
-            #[serde(default)]
-            items: Vec<GcsObject>,
-            #[serde(rename = "nextPageToken")]
-            next_page_token: Option<String>,
-        }
-
         let mut all_keys = Vec::new();
         let mut page_token: Option<String> = None;
-
         loop {
-            let token = self.get_bearer_token().await?;
-            let base = format!(
-                "{}/storage/v1/b/{}/o",
-                self.base_url,
-                urlencoding::encode(&self.config.bucket)
-            );
-
-            let mut params = Vec::new();
-            if let Some(p) = prefix {
-                params.push(format!("prefix={}", urlencoding::encode(p)));
-            }
-            if let Some(ref pt) = page_token {
-                params.push(format!("pageToken={}", urlencoding::encode(pt)));
-            }
-
-            let url = if params.is_empty() {
-                base
-            } else {
-                format!("{}?{}", base, params.join("&"))
-            };
-
-            let response = self
-                .client
-                .get(&url)
-                .header("Authorization", format!("Bearer {}", token))
-                .send()
-                .await
-                .map_err(|e| request_error("GCS list failed", e))?;
-
-            let response = require_success(response, "GCS list failed").await?;
-            let list_response: GcsListResponse = response
-                .json()
-                .await
-                .map_err(|e| request_error("Failed to parse GCS list response", e))?;
-
-            all_keys.extend(list_response.items.into_iter().map(|o| {
+            let page = self
+                .list_request(prefix, page_token.as_deref(), None, None)
+                .await?;
+            all_keys.extend(page.items.into_iter().map(|o| {
                 super::ListedKey {
                     key: o.name,
                     last_modified: o
@@ -1051,14 +1071,88 @@ impl GcsBackend {
                         .map(|d| d.with_timezone(&chrono::Utc)),
                 }
             }));
-
-            match list_response.next_page_token {
+            match page.next_page_token {
                 Some(pt) => page_token = Some(pt),
                 None => break,
             }
         }
-
         Ok(all_keys)
+    }
+
+    /// One bounded page of [`Self::list`] (#6429): `startOffset` set to the
+    /// cursor (the last name listed) and `maxResults` to the page size, so a
+    /// page reads about one page of the bucket listing.
+    pub async fn list_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::services::storage_service::KeyPage> {
+        let limit = limit.max(1);
+        let mut names = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let max = (limit + 2 - names.len()).to_string();
+            let page = self
+                .list_request(Some(prefix), page_token.as_deref(), cursor, Some(&max))
+                .await?;
+            // `startOffset` is inclusive; the cursor itself was on the last page.
+            names.extend(
+                page.items
+                    .into_iter()
+                    .map(|o| o.name)
+                    .filter(|n| Some(n.as_str()) != cursor),
+            );
+            match page.next_page_token {
+                Some(pt) if names.len() <= limit => page_token = Some(pt),
+                _ => break,
+            }
+        }
+        Ok(crate::services::storage_service::KeyPage::from_sorted(
+            names, None, limit,
+        ))
+    }
+
+    /// One `objects.list` request.
+    async fn list_request(
+        &self,
+        prefix: Option<&str>,
+        page_token: Option<&str>,
+        start_offset: Option<&str>,
+        max_results: Option<&str>,
+    ) -> Result<GcsListResponse> {
+        let token = self.get_bearer_token().await?;
+        let base = format!(
+            "{}/storage/v1/b/{}/o",
+            self.base_url,
+            urlencoding::encode(&self.config.bucket)
+        );
+        let params: Vec<String> = [
+            ("prefix", prefix),
+            ("pageToken", page_token),
+            ("startOffset", start_offset),
+            ("maxResults", max_results),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|v| format!("{name}={}", urlencoding::encode(v))))
+        .collect();
+        let url = if params.is_empty() {
+            base
+        } else {
+            format!("{}?{}", base, params.join("&"))
+        };
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| request_error("GCS list failed", e))?;
+        let response = require_success(response, "GCS list failed").await?;
+        response
+            .json()
+            .await
+            .map_err(|e| request_error("Failed to parse GCS list response", e))
     }
 
     /// Issue a single GCS `rewriteTo` POST with a freshly obtained bearer token.
@@ -1168,6 +1262,47 @@ impl GcsBackend {
     ///
     /// Reference: <https://cloud.google.com/storage/docs/access-control/signing-urls-manually>
     pub fn generate_signed_url(&self, key: &str, expires_in: Duration) -> Result<String> {
+        self.signed_get_url(key, expires_in, None)
+    }
+
+    /// A signed GET for a client redirect, `None` when this backend does not
+    /// redirect
+    fn presigned(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: Option<&str>,
+    ) -> Result<Option<PresignedUrl>> {
+        if !matches!(self.auth, GcsAuthMode::ServiceAccountKey { .. }) {
+            return Ok(None);
+        }
+
+        if !self.config.redirect_downloads {
+            return Ok(None);
+        }
+
+        let url = self.signed_get_url(key, expires_in, content_disposition)?;
+
+        tracing::debug!(
+            key = %key,
+            expires_in = ?expires_in,
+            "Generated GCS signed URL"
+        );
+
+        Ok(Some(PresignedUrl {
+            url,
+            expires_in,
+            source: PresignedUrlSource::Gcs,
+        }))
+    }
+
+    /// [`Self::generate_signed_url`], answering `content_disposition` when set
+    fn signed_get_url(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: Option<&str>,
+    ) -> Result<String> {
         let signing_key = match &self.auth {
             GcsAuthMode::ServiceAccountKey { signing_key, .. } => signing_key,
             GcsAuthMode::Adc { .. } => {
@@ -1204,13 +1339,18 @@ impl GcsBackend {
         let signed_headers = "host";
 
         // Build canonical query string (alphabetically sorted)
-        let query_params = [
+        // Sorted by name as the canonical query requires, `response-...`
+        // sorts after every `X-Goog-...`
+        let mut query_params = vec![
             ("X-Goog-Algorithm", "GOOG4-RSA-SHA256".to_string()),
             ("X-Goog-Credential", credential.clone()),
             ("X-Goog-Date", request_timestamp.clone()),
             ("X-Goog-Expires", expiry_seconds.to_string()),
             ("X-Goog-SignedHeaders", signed_headers.to_string()),
         ];
+        if let Some(value) = content_disposition {
+            query_params.push(("response-content-disposition", value.to_string()));
+        }
 
         let canonical_query_string: String = query_params
             .iter()
@@ -1409,7 +1549,7 @@ impl GcsBackend {
             .send()
             .await
             .map_err(|e| {
-                AppError::ServiceUnavailable(format!(
+                gcs_unavailable(format!(
                     "GCS resumable finalize (range {}) network error: {}",
                     range,
                     e.without_url()
@@ -1495,13 +1635,13 @@ impl GcsBackend {
                 }
                 Err(e) => {
                     if attempt < CHUNK_MAX_ATTEMPTS {
-                        last_err = Some(AppError::ServiceUnavailable(format!(
+                        last_err = Some(gcs_unavailable(format!(
                             "GCS resumable PUT (range {}) network error: {}",
                             range,
                             e.without_url()
                         )));
                     } else {
-                        return Err(AppError::ServiceUnavailable(format!(
+                        return Err(gcs_unavailable(format!(
                             "GCS resumable PUT (range {}) network error: {}",
                             range,
                             e.without_url()
@@ -1549,9 +1689,8 @@ impl GcsBackend {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            AppError::ServiceUnavailable("GCS resumable PUT exhausted retries".to_string())
-        }))
+        Err(last_err
+            .unwrap_or_else(|| gcs_unavailable("GCS resumable PUT exhausted retries".to_string())))
     }
 
     /// Drive the resumable upload loop after the session is initiated.
@@ -1937,27 +2076,17 @@ impl StorageBackend for GcsBackend {
         key: &str,
         expires_in: Duration,
     ) -> Result<Option<PresignedUrl>> {
-        if !matches!(self.auth, GcsAuthMode::ServiceAccountKey { .. }) {
-            return Ok(None);
-        }
+        self.presigned(key, expires_in, None)
+    }
 
-        if !self.config.redirect_downloads {
-            return Ok(None);
-        }
-
-        let url = self.generate_signed_url(key, expires_in)?;
-
-        tracing::debug!(
-            key = %key,
-            expires_in = ?expires_in,
-            "Generated GCS signed URL"
-        );
-
-        Ok(Some(PresignedUrl {
-            url,
-            expires_in,
-            source: PresignedUrlSource::Gcs,
-        }))
+    #[tracing::instrument(err(Display, level = "info"), skip(self), fields(otel.kind = "client", storage.system = "gcs", storage.operation = "get_presigned_download_url"))]
+    async fn get_presigned_download_url(
+        &self,
+        key: &str,
+        expires_in: Duration,
+        content_disposition: &str,
+    ) -> Result<Option<PresignedUrl>> {
+        self.presigned(key, expires_in, Some(content_disposition))
     }
 
     async fn list_keys(&self, prefix: &str) -> Result<Option<Vec<super::ListedKey>>> {
@@ -2148,28 +2277,61 @@ mod tests {
         assert!(!is_transient_status(404));
     }
 
+    /// #5649 review: a transient status answers `503 STORAGE_UNAVAILABLE`
+    /// with a fixed message, no longer `SERVICE_UNAVAILABLE` echoing the GCS
+    /// body.
     #[test]
-    fn test_map_status_error_transient_is_service_unavailable() {
-        assert!(matches!(
-            map_status_error(503, "ctx", "body"),
-            AppError::ServiceUnavailable(_)
-        ));
-        assert!(matches!(
-            map_status_error(429, "ctx", "body"),
-            AppError::ServiceUnavailable(_)
-        ));
+    fn test_map_status_error_transient_is_storage_unavailable() {
+        use crate::storage::StorageFailure;
+        for status in [503, 429, 500] {
+            let err =
+                map_status_error(status, "ctx", "{\"error\":{\"message\":\"secret-object\"}}");
+            assert_eq!(
+                err.storage_failure(),
+                Some(StorageFailure::Unavailable),
+                "{err}"
+            );
+            let response = axum::response::IntoResponse::into_response(err);
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
     }
 
     #[test]
     fn test_map_status_error_permanent_is_storage() {
-        assert!(matches!(
-            map_status_error(400, "ctx", "body"),
-            AppError::Storage(_)
-        ));
-        assert!(matches!(
-            map_status_error(403, "ctx", "body"),
-            AppError::Storage(_)
-        ));
+        for status in [400, 403] {
+            let err = map_status_error(status, "ctx", "body");
+            assert!(matches!(err, AppError::Storage(_)));
+            assert_eq!(err.storage_failure(), None);
+        }
+    }
+
+    /// #5650 review: only 507 is "full". `quotaExceeded` is also GCS's answer
+    /// to an API-usage quota, so it is retryable (503), not 507; and a body
+    /// that merely quotes a reason (an object named after one) is neither.
+    #[test]
+    fn test_map_status_error_out_of_space_is_full_5650() {
+        use crate::storage::StorageFailure;
+        let insufficient = map_status_error(507, "GCS upload", "");
+        assert_eq!(insufficient.storage_failure(), Some(StorageFailure::Full));
+        let quota = map_status_error(
+            403,
+            "GCS upload",
+            r#"{"error":{"errors":[{"reason":"quotaExceeded"}]}}"#,
+        );
+        assert_eq!(
+            quota.storage_failure(),
+            Some(StorageFailure::Unavailable),
+            "{quota}"
+        );
+        let spoof = map_status_error(
+            403,
+            "GCS upload",
+            r#"{"error":{"errors":[{"reason":"forbidden","message":"quotaExceeded.bin"}]}}"#,
+        );
+        assert_eq!(spoof.storage_failure(), None, "{spoof}");
     }
 
     #[tokio::test]
@@ -2303,6 +2465,69 @@ mod tests {
     }
 
     // ---- V4 signed URL generation ----
+
+    /// #6495: the disposition override sits in the canonical query in sorted
+    /// order, so the V4 signature covers it
+    #[tokio::test]
+    async fn test_presigned_download_url_signs_the_content_disposition_6495() {
+        use rsa::signature::Verifier;
+        let backend = create_test_backend().await;
+        let disposition = "attachment; filename=\"example.tar.gz\"";
+        let presigned = backend
+            .get_presigned_download_url("generic/ab/abcd", Duration::from_secs(300), disposition)
+            .await
+            .unwrap()
+            .expect("redirects enabled");
+        let url = url::Url::parse(&presigned.url).unwrap();
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(param("response-content-disposition"), disposition);
+
+        let mut pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(k, _)| k != "X-Goog-Signature")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.sort();
+        let query = pairs
+            .iter()
+            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let canonical_request = format!(
+            "GET\n{}\n{}\nhost:storage.googleapis.com\n\nhost\nUNSIGNED-PAYLOAD",
+            url.path(),
+            query
+        );
+        let scope = param("X-Goog-Credential")
+            .split_once('/')
+            .map(|(_, s)| s.to_string())
+            .unwrap_or_default();
+        let string_to_sign = format!(
+            "GOOG4-RSA-SHA256\n{}\n{}\n{}",
+            param("X-Goog-Date"),
+            scope,
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+        let GcsAuthMode::ServiceAccountKey { signing_key, .. } = &backend.auth else {
+            panic!("the test config signs with a service account key");
+        };
+        let verifying = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(signing_key.to_public_key());
+        let signature = rsa::pkcs1v15::Signature::try_from(
+            hex::decode(param("X-Goog-Signature")).unwrap().as_slice(),
+        )
+        .unwrap();
+        assert!(
+            verifying
+                .verify(string_to_sign.as_bytes(), &signature)
+                .is_ok(),
+            "the override is part of the signature"
+        );
+    }
 
     #[tokio::test]
     async fn test_signed_url_generation() {
@@ -3844,7 +4069,10 @@ mod tests {
         assert!(
             matches!(
                 &result,
-                Err(AppError::ServiceUnavailable(message)) if message.contains("503")
+                Err(err @ AppError::Storage(message))
+                    if message.contains("503")
+                        && err.storage_failure()
+                            == Some(crate::storage::StorageFailure::Unavailable)
             ),
             "fallback operational failures must not become false misses: {result:?}"
         );
@@ -3924,6 +4152,40 @@ mod tests {
         let backend = mock_backend(&server.uri()).await;
         let keys = backend.list(None).await.unwrap();
         assert_eq!(keys, vec!["a.txt", "b.txt", "c.txt"]);
+    }
+
+    /// #6429: `list_page` asks for one page from the cursor on and drops the
+    /// cursor itself (`startOffset` is inclusive).
+    #[tokio::test]
+    async fn test_list_page_starts_after_the_cursor_6429() {
+        use wiremock::matchers::{method, path_regex, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/storage/v1/b/.*/o"))
+            .and(query_param("prefix", "proxy-cache/r/"))
+            .and(query_param("startOffset", "proxy-cache/r/b"))
+            .and(query_param("maxResults", "4"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [
+                    {"name": "proxy-cache/r/b"},
+                    {"name": "proxy-cache/r/c"},
+                    {"name": "proxy-cache/r/d"},
+                    {"name": "proxy-cache/r/e"}
+                ],
+                "nextPageToken": "more"
+            })))
+            .mount(&server)
+            .await;
+
+        let backend = mock_backend(&server.uri()).await;
+        let page = backend
+            .list_page("proxy-cache/r/", Some("proxy-cache/r/b"), 2)
+            .await
+            .unwrap();
+        assert_eq!(page.keys, vec!["proxy-cache/r/c", "proxy-cache/r/d"]);
+        assert_eq!(page.next.as_deref(), Some("proxy-cache/r/d"));
     }
 
     #[tokio::test]

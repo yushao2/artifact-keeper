@@ -609,7 +609,7 @@ fn extract_bearer_jwt(headers: &HeaderMap) -> Result<&str> {
 )]
 pub struct CiAuthApiDoc;
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod tests {
     use super::{
@@ -925,6 +925,7 @@ mod tests {
             groups: vec!["ci".to_string()],
             required_admin_group: None,
             auto_create_users: true,
+            provider_id: None,
         };
         let remaining = |token: &str| {
             let claims = auth_service

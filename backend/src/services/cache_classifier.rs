@@ -298,6 +298,16 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // packages are version-pinned — both immutable.
         RepositoryFormat::Rpm => classify_rpm(&lower),
 
+        // -- NuGet family ---------------------------------------------------
+        // nuget.org never accepts a second push of an id + version, even
+        // after a delete, so the files of one version (the flat-container `.nupkg`
+        // and `.nuspec`, the V2 package download) are immutable. The service
+        // index, version lists, registrations, search and OData queries
+        // change with every publish.
+        RepositoryFormat::Nuget | RepositoryFormat::Chocolatey | RepositoryFormat::Powershell => {
+            classify_nuget(&lower)
+        }
+
         // The VS Code gateway owns this version- and target-platform-qualified
         // cache layout. It is the only Vscode cache path safe to retain
         // forever; hosted and future metadata paths stay mutable by default.
@@ -350,6 +360,62 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // serving a stale index forever.
         _ => Mutability::mutable_default(),
     }
+}
+
+/// [`classify`] for a path in a repository's own stored layout (#5626).
+///
+/// [`classify`] keys on the upstream URL shapes the proxy cache stores under.
+/// The hosted npm and cargo publish routes store a release under
+/// `<name>/<version>/<file>` instead (npm `<pkg>/<ver>/<pkg>-<ver>.tgz`,
+/// scoped `@scope/<pkg>/<ver>/<pkg>-<ver>.tgz`; cargo
+/// `<crate>/<ver>/<crate>-<ver>.crate`), which carries neither npm's `/-/`
+/// segment nor cargo's `crates/` one, so [`classify`] alone calls a hosted
+/// release mutable. This also recognises those stored shapes as immutable.
+pub fn classify_stored(format: &RepositoryFormat, path: &str) -> Mutability {
+    let classified = classify(format, path);
+    if classified.is_immutable() {
+        return classified;
+    }
+    let stored_release = match format {
+        RepositoryFormat::Npm
+        | RepositoryFormat::Yarn
+        | RepositoryFormat::Pnpm
+        | RepositoryFormat::Bower => crate::formats::npm::tarball_url_path_from_stored(path)
+            .is_some_and(|url| classify(format, &url).is_immutable()),
+        RepositoryFormat::Cargo => is_stored_cargo_crate(&path.to_ascii_lowercase()),
+        RepositoryFormat::Go => go_download_path_from_stored(path)
+            .is_some_and(|url| classify(format, &url).is_immutable()),
+        _ => false,
+    };
+    if stored_release {
+        Mutability::Immutable
+    } else {
+        classified
+    }
+}
+
+/// The `@v/` download path of a hosted Go module file, which the upload
+/// route stores as `<module>/<ver>/<ver>.zip` and `<module>/<ver>/go.mod`
+fn go_download_path_from_stored(path: &str) -> Option<String> {
+    let (module_version, file) = path.trim_start_matches('/').rsplit_once('/')?;
+    let (module, version) = module_version.rsplit_once('/')?;
+    if file == format!("{version}.zip") {
+        Some(format!("{module}/@v/{version}.zip"))
+    } else if file == "go.mod" {
+        Some(format!("{module}/@v/{version}.mod"))
+    } else {
+        None
+    }
+}
+
+/// Whether a (lower-cased) path is a hosted cargo release as the cargo
+/// publish route stores it: `<crate>/<ver>/<crate>-<ver>.crate`.
+fn is_stored_cargo_crate(lower: &str) -> bool {
+    let parts: Vec<&str> = lower.trim_start_matches('/').split('/').collect();
+    let [name, version, file] = parts[..] else {
+        return false;
+    };
+    !name.is_empty() && !version.is_empty() && file == format!("{name}-{version}.crate")
 }
 
 /// Whether `path` is a *known* mutable index / pointer file for `format` — i.e.
@@ -789,6 +855,50 @@ fn classify_rpm(lower: &str) -> Mutability {
     Mutability::mutable_default()
 }
 
+/// NuGet: only the proxy-cache keys of one exact package version are
+/// immutable.
+///
+/// - `v3/flatcontainer/{id}/{version}/{id}.{version}.nupkg` and
+///   `v3/flatcontainer/{id}/{version}/{id}.nuspec`, the PackageBaseAddress
+///   files, whose segments the protocol defines as lowercase. The `.nuspec`
+///   is the manifest inside that `.nupkg`. A private feed that lets a
+///   version be overwritten breaks that rule; `cache/invalidate` evicts such
+///   an entry.
+/// - `v2/package/{id}/{version}/package.nupkg`, the key a V2 upstream's
+///   `package/{id}/{version}` download is cached under.
+///
+/// Everything else stays mutable: `v3/index.json`,
+/// `v3/flatcontainer/{id}/index.json` (the version list),
+/// `v3/registration/...`, search, autocomplete and the V2 OData queries. So
+/// does any other file under a version directory, such as a symbols package.
+/// The hosted artifact path (`{id}/{version}/{file}`) does not match either
+/// shape: `classify` also drives the hosted delete guard, which this leaves
+/// unchanged.
+fn classify_nuget(lower: &str) -> Mutability {
+    let package_file = if let Some(rest) = lower.strip_prefix("v3/flatcontainer/") {
+        match rest.split('/').collect::<Vec<_>>().as_slice() {
+            [id, version, file] => {
+                !id.is_empty()
+                    && !version.is_empty()
+                    && (*file == format!("{id}.{version}.nupkg") || *file == format!("{id}.nuspec"))
+            }
+            _ => false,
+        }
+    } else if let Some(rest) = lower.strip_prefix("v2/package/") {
+        matches!(
+            rest.split('/').collect::<Vec<_>>().as_slice(),
+            [id, version, "package.nupkg"] if !id.is_empty() && !version.is_empty()
+        )
+    } else {
+        false
+    };
+    if package_file {
+        Mutability::Immutable
+    } else {
+        Mutability::mutable_default()
+    }
+}
+
 /// Open VSX gallery assets are immutable only for the two exact AK-owned
 /// cache-key shapes. Every other VS Code path remains mutable conservatively.
 fn classify_vscode_gallery_asset(lower: &str) -> Mutability {
@@ -990,6 +1100,77 @@ fn hf_revision_verdict(rev: &str) -> HfPath {
     }
 }
 
+/// Whether `path` is a package's version listing: an npm packument, a PyPI
+/// simple page, a `maven-metadata.xml` (or one of its checksums) or a Cargo
+/// sparse index file (#5933). Upstream rewrites these on every publish, so the
+/// Package Age Policy holds the files they point at, never the listing.
+/// Narrower than "not immutable": a mutable payload (a SNAPSHOT jar, a Cargo
+/// `download` redirect) is still held.
+pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
+    let lower = path.trim_start_matches('/').to_ascii_lowercase();
+    match format {
+        RepositoryFormat::Npm | RepositoryFormat::Yarn | RepositoryFormat::Pnpm => {
+            is_npm_packument_path(&lower)
+        }
+        RepositoryFormat::Pypi | RepositoryFormat::Poetry | RepositoryFormat::Jupyter => {
+            is_pypi_simple_page_path(&lower)
+        }
+        RepositoryFormat::Maven | RepositoryFormat::Gradle | RepositoryFormat::Sbt => {
+            leaf(&lower).starts_with("maven-metadata.xml")
+        }
+        RepositoryFormat::Cargo => {
+            is_cargo_sparse_index_path(lower.strip_prefix("index/").unwrap_or(&lower))
+        }
+        _ => false,
+    }
+}
+
+/// A packument key: `<name>`, `@scope/<name>` or `@scope%2f<name>`, with no
+/// `-` segment. Positive on purpose (#5933): a tarball (`<name>/-/<file>`),
+/// a registry endpoint (`-/...`) or any other shape stays under the hold.
+fn is_npm_packument_path(lower: &str) -> bool {
+    let valid_name = |name: &str| !name.is_empty() && name != "-" && !name.ends_with(".tgz");
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        [name] => valid_name(name) && !name.starts_with('-'),
+        [scope, name] => scope.len() > 1 && scope.starts_with('@') && valid_name(name),
+        _ => false,
+    }
+}
+
+/// A PEP 503 simple page or its PEP 691 JSON sibling: `simple`, `simple/`,
+/// `simple/<project>`, `simple/<project>/`, and `simple/index.v1+json` or
+/// `simple/<project>/index.v1+json`. Positive on purpose (#5933): any other
+/// file under `simple/<project>/`, whatever its extension, stays under the
+/// hold.
+fn is_pypi_simple_page_path(lower: &str) -> bool {
+    const JSON: &str = "index.v1+json";
+    let project = |p: &str| !p.is_empty() && p != JSON && !is_pypi_package_file(p, true);
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        ["simple"] | ["simple", ""] | ["simple", "index.v1+json"] => true,
+        ["simple", p] | ["simple", p, ""] => project(p),
+        ["simple", p, leaf] => project(p) && *leaf == JSON,
+        _ => false,
+    }
+}
+
+/// `config.json` or `1/<n>`, `2/<n>`, `3/<n0>/<n>`, `<n0n1>/<n2n3>/<n>`.
+fn is_cargo_sparse_index_path(lower: &str) -> bool {
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        ["config.json"] => true,
+        ["1", name] => name.len() == 1,
+        ["2", name] => name.len() == 2,
+        ["3", first, name] => name.len() == 3 && name.starts_with(first) && first.len() == 1,
+        [a, b, name] => {
+            a.len() == 2
+                && b.len() == 2
+                && name.len() >= 4
+                && name.get(..2) == Some(*a)
+                && name.get(2..4) == Some(*b)
+        }
+        _ => false,
+    }
+}
+
 /// The final path segment (after the last `/`), or the whole string.
 fn leaf(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -1084,6 +1265,94 @@ fn is_pypi_package_file(leaf: &str, pep658: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_listings_are_the_metadata_files_only() {
+        let listing = [
+            (RepositoryFormat::Npm, "@babel%2fcore"),
+            (RepositoryFormat::Npm, "@babel/core"),
+            (RepositoryFormat::Npm, "lodash"),
+            (RepositoryFormat::Yarn, "left-pad"),
+            (RepositoryFormat::Pypi, "simple/requests/"),
+            (RepositoryFormat::Pypi, "simple/"),
+            (RepositoryFormat::Poetry, "/simple/flask/"),
+            (RepositoryFormat::Pypi, "simple"),
+            (RepositoryFormat::Pypi, "simple/requests"),
+            (RepositoryFormat::Pypi, "simple/index.v1+json"),
+            (RepositoryFormat::Pypi, "simple/requests/index.v1+json"),
+            (RepositoryFormat::Npm, "@types/node"),
+            (
+                RepositoryFormat::Maven,
+                "org/example/app/maven-metadata.xml",
+            ),
+            (
+                RepositoryFormat::Gradle,
+                "org/example/app/maven-metadata.xml.sha1",
+            ),
+            (RepositoryFormat::Cargo, "config.json"),
+            (RepositoryFormat::Cargo, "1/a"),
+            (RepositoryFormat::Cargo, "2/io"),
+            (RepositoryFormat::Cargo, "3/s/syn"),
+            (RepositoryFormat::Cargo, "se/rd/serde"),
+            (RepositoryFormat::Cargo, "index/to/ki/tokio"),
+        ];
+        for (format, path) in listing {
+            assert!(is_version_listing(&format, path), "{format:?} {path}");
+        }
+        let payload = [
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21.tgz"),
+            (RepositoryFormat::Npm, "@babel/core/-/core-8.0.0.tgz"),
+            (RepositoryFormat::Npm, ""),
+            // Positive rules (#5933): these used to fail open.
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21.tar.gz"),
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21"),
+            (RepositoryFormat::Npm, "@scope/pkg/-/pkg-1.0.0.bin"),
+            (RepositoryFormat::Npm, "-/npm/v1/security/advisories/bulk"),
+            (RepositoryFormat::Npm, "-/v1/search"),
+            (RepositoryFormat::Npm, "pkg/download/pkg-1.0.0"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0.tar.xz"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0.exe"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0.msi"),
+            (RepositoryFormat::Pypi, "simple/foo/foo-1.0-1.noarch.rpm"),
+            (RepositoryFormat::Pypi, "simple/foo/sub/foo-1.0.tar.gz"),
+            (RepositoryFormat::Pypi, "simple//"),
+            (RepositoryFormat::Poetry, "simple/foo/foo-1.0.tar.xz"),
+            (
+                RepositoryFormat::Pypi,
+                "packages/ab/cd/requests-2.32.0.tar.gz",
+            ),
+            (
+                RepositoryFormat::Pypi,
+                "simple/requests/requests-2.32.0-py3-none-any.whl",
+            ),
+            (
+                RepositoryFormat::Pypi,
+                "simple/requests/requests-2.32.0-py3-none-any.whl.metadata",
+            ),
+            (RepositoryFormat::Maven, "org/example/app/1.0/app-1.0.jar"),
+            (RepositoryFormat::Maven, "org/example/app/1.0/app-1.0.pom"),
+            (
+                RepositoryFormat::Maven,
+                "org/example/app/1.0-SNAPSHOT/app-1.0-SNAPSHOT.jar",
+            ),
+            (
+                RepositoryFormat::Cargo,
+                "api/v1/crates/serde/1.0.0/download",
+            ),
+            (RepositoryFormat::Cargo, "crates/serde/serde-1.0.0.crate"),
+            (RepositoryFormat::Cargo, "se/rd/tokio"),
+            (RepositoryFormat::Cargo, "3/t/syn"),
+            (RepositoryFormat::Bower, "jquery"),
+            (RepositoryFormat::Generic, "pkg/listing"),
+            (
+                RepositoryFormat::Docker,
+                "v2/library/alpine/manifests/latest",
+            ),
+        ];
+        for (format, path) in payload {
+            assert!(!is_version_listing(&format, path), "{format:?} {path}");
+        }
+    }
     use chrono::Duration;
 
     // ----- is_explicitly_mutable_index(): release-immutability oracle ------
@@ -1482,6 +1751,71 @@ mod tests {
             (Debian, "amd64/kubectl_1.34.0-1.1_amd64.deb", true),
             (Debian, "foo_1.0_all.deb", true),
             (Debian, "by-hash/SHA256/abc123def456", true),
+            // NuGet: the files of one package version are immutable; the
+            // service index, version lists, registrations and queries are not.
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+                true,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.nuspec",
+                true,
+            ),
+            (
+                Nuget,
+                "/v3/flatcontainer/Newtonsoft.Json/13.0.3/Newtonsoft.Json.13.0.3.nupkg",
+                true,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/serilog/4.0.0-dev-02108/serilog.4.0.0-dev-02108.nupkg",
+                true,
+            ),
+            (Nuget, "v2/package/newtonsoft.json/13.0.3/package.nupkg", true),
+            (Chocolatey, "v2/package/chocolatey/2.2.2/package.nupkg", true),
+            (
+                Powershell,
+                "v3/flatcontainer/pester/5.6.1/pester.5.6.1.nupkg",
+                true,
+            ),
+            (Nuget, "v3/index.json", false),
+            (Nuget, "v3/flatcontainer/newtonsoft.json/index.json", false),
+            (Nuget, "v3/registration/newtonsoft.json/index.json", false),
+            (
+                Nuget,
+                "v3/registration/newtonsoft.json/page/13.0.1/13.0.3.json",
+                false,
+            ),
+            (Nuget, "v3/search/0f1e2d3c", false),
+            (Nuget, "v3/autocomplete/0f1e2d3c", false),
+            (Nuget, "v2/FindPackagesById__id_newtonsoft.json_", false),
+            (Nuget, "v2/continuation/0f1e2d3c", false),
+            // Not the file of that version, or not a flat-container shape.
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.2.nupkg",
+                false,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.snupkg",
+                false,
+            ),
+            (
+                Nuget,
+                "v3/flatcontainer/newtonsoft.json/13.0.3/extra/newtonsoft.json.13.0.3.nupkg",
+                false,
+            ),
+            (Nuget, "v3/flatcontainer//13.0.3/.13.0.3.nupkg", false),
+            (Nuget, "v2/package/newtonsoft.json/13.0.3", false),
+            // The hosted artifact path keeps its current (mutable) class.
+            (
+                Nuget,
+                "newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
+                false,
+            ),
             // GitHub-shaped paths must not change generic write permissions.
             (
                 Generic,
@@ -2159,5 +2493,50 @@ mod tests {
             "docker-compose.test.yml NEG_TTL_SECONDS must equal \
              cache_classifier::NEGATIVE_CACHE_TTL_SECS"
         );
+    }
+
+    /// #5626: the hosted npm and cargo publish routes store a release under
+    /// `<name>/<version>/<file>`; that stored shape is a release, while the
+    /// packument, the sparse index and look-alike paths stay mutable.
+    #[test]
+    fn classify_stored_recognises_hosted_npm_and_cargo_releases_5626() {
+        let immutable = [
+            (RepositoryFormat::Npm, "lodash/4.17.21/lodash-4.17.21.tgz"),
+            (RepositoryFormat::Npm, "@acme/widget/1.0.0/widget-1.0.0.tgz"),
+            (RepositoryFormat::Npm, "lodash/-/lodash-4.17.21.tgz"),
+            (RepositoryFormat::Yarn, "left-pad/1.3.0/left-pad-1.3.0.tgz"),
+            (RepositoryFormat::Cargo, "serde/1.0.0/serde-1.0.0.crate"),
+            (RepositoryFormat::Cargo, "/Serde/1.0.0/serde-1.0.0.crate"),
+            (RepositoryFormat::Cargo, "crates/serde/serde-1.0.0.crate"),
+            (RepositoryFormat::Go, "example.com/mod/v1.2.3/v1.2.3.zip"),
+            (RepositoryFormat::Go, "example.com/mod/v1.2.3/go.mod"),
+        ];
+        for (format, path) in immutable {
+            assert!(
+                classify_stored(&format, path).is_immutable(),
+                "{format:?} {path} is a release"
+            );
+        }
+        let mutable = [
+            (RepositoryFormat::Npm, "lodash"),
+            (RepositoryFormat::Npm, "lodash/4.17.21/other-4.17.21.tgz"),
+            (RepositoryFormat::Npm, "lodash/4.17.21/lodash-4.17.22.tgz"),
+            (RepositoryFormat::Cargo, "config.json"),
+            (RepositoryFormat::Cargo, "se/rd/serde"),
+            (RepositoryFormat::Cargo, "serde/1.0.0/other-1.0.0.crate"),
+            (RepositoryFormat::Cargo, "serde/serde-1.0.0.crate"),
+            (RepositoryFormat::Generic, "serde/1.0.0/serde-1.0.0.crate"),
+            (RepositoryFormat::Go, "example.com/mod/master/master.zip"),
+            (RepositoryFormat::Go, "example.com/mod/v1.2.3/other.zip"),
+            (RepositoryFormat::Go, "go.mod"),
+        ];
+        for (format, path) in mutable {
+            assert!(
+                !classify_stored(&format, path).is_immutable(),
+                "{format:?} {path} is not a release"
+            );
+        }
+        // Anything `classify` already calls a release stays one.
+        assert!(classify_stored(&RepositoryFormat::Maven, "a/b/1.0/b-1.0.jar").is_immutable());
     }
 }

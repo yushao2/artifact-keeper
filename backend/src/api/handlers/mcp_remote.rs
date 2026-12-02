@@ -258,6 +258,9 @@ pub struct DecisionRequest {
         (status = 200, body = DecisionResult),
         (status = 403, description = "Repository admin required"),
         (status = 404, description = "Unknown row"),
+        (status = 409, description = "Approved, but the ingested version's storage key is held by another repository"),
+        (status = 500, description = "Approved, but the ingested version could not be stored"),
+        (status = 507, description = "Approved, but storing the ingested version exceeds a quota"),
     )
 )]
 pub async fn decide(
@@ -459,7 +462,13 @@ pub struct PinRequest {
     tag = "mcp",
     params(("key" = String, Path, description = "Remote MCP repository key")),
     request_body = PinRequest,
-    responses((status = 200, body = DecisionResult), (status = 404, description = "Name not in the catalog"))
+    responses(
+        (status = 200, body = DecisionResult),
+        (status = 404, description = "Name not in the catalog"),
+        (status = 409, description = "Pinned, but the ingested version's storage key is held by another repository"),
+        (status = 500, description = "Pinned, but the ingested version could not be stored"),
+        (status = 507, description = "Pinned, but storing the ingested version exceeds a quota"),
+    )
 )]
 pub async fn create_pin(
     State(state): State<SharedState>,
@@ -634,7 +643,9 @@ pub struct SyncStatusResponse {
     /// A pass of this repository (manual or scheduled, on any replica) holds
     /// its sync lock right now (#5404). Once it is `false` again,
     /// `lastFinishedAt`, `lastError` and `lastSummary` describe the pass that
-    /// ended last.
+    /// ended last. A pass that ended without recording an outcome (its
+    /// process exited, or it panicked or was cancelled) is reported as
+    /// finished with `lastError` saying so (#6390).
     pub running: bool,
 }
 
@@ -654,12 +665,36 @@ pub async fn sync_status(
 ) -> Result<Json<SyncStatusResponse>> {
     let auth = require_auth(auth)?;
     let repo = readable_repo(&state, &auth, &key).await?;
-    let stored = mcp_remote::load_state(&state.db, repo.id)
+    // The lock first, then the state. A pass commits its outcome before it
+    // releases the lock, so a `running: false` read here is followed by a
+    // state read that already holds that outcome. Read the other way round,
+    // a pass could record and release between the two reads, and the poll
+    // would pair the previous pass's state with `running: false` (#6249).
+    let mut running = mcp_remote::sync_running(&state.db, repo.id)
         .await
         .map_err(AppError::Database)?;
-    let running = mcp_remote::sync_running(&state.db, repo.id)
+    let mut stored = mcp_remote::load_state(&state.db, repo.id)
         .await
         .map_err(AppError::Database)?;
+    // #6390: no lock, but the last pass that started recorded no outcome.
+    // It was killed (panic, cancellation, process loss) and its lock went
+    // with its connection: record that it ended, so the poll does not pair
+    // `running: false` with the previous pass's outcome. The record is
+    // conditional on the lock still being free and on no newer start, so a
+    // pass that began between the two reads above is reported running.
+    if !running {
+        if let Some(started) = mcp_remote::pass_unfinished(&stored) {
+            mcp_remote::record_interrupted_pass(&state.db, repo.id, started)
+                .await
+                .map_err(AppError::Database)?;
+            running = mcp_remote::sync_running(&state.db, repo.id)
+                .await
+                .map_err(AppError::Database)?;
+            stored = mcp_remote::load_state(&state.db, repo.id)
+                .await
+                .map_err(AppError::Database)?;
+        }
+    }
     Ok(Json(SyncStatusResponse {
         state: stored,
         running,
@@ -758,7 +793,7 @@ pub fn sync_error(e: SyncError) -> AppError {
         SyncError::Busy | SyncError::Paused => AppError::Conflict(e.to_string()),
         SyncError::NotRemote => AppError::Validation(e.to_string()),
         SyncError::NoProxy | SyncError::Upstream(_) => AppError::BadGateway(e.to_string()),
-        SyncError::Database(_) => AppError::Database(e.to_string()),
+        SyncError::Database(_) | SyncError::LeaseLost => AppError::Database(e.to_string()),
     }
 }
 
@@ -796,13 +831,14 @@ pub async fn trigger_sync(
     ))
 }
 
-#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -855,6 +891,17 @@ mod tests {
 
     impl Env {
         async fn new() -> Option<Self> {
+            Self::setup(None).await.map(|(env, _)| env)
+        }
+
+        /// An [`Env`] whose repositories store on the in-memory shared
+        /// cloud backend `s3`, the deployment shape of #5660.
+        async fn new_cloud() -> Option<(Self, Arc<tdh::MemStorage>)> {
+            let (env, mem) = Self::setup(Some("s3")).await?;
+            Some((env, mem.expect("cloud backend")))
+        }
+
+        async fn setup(cloud: Option<&str>) -> Option<(Self, Option<Arc<tdh::MemStorage>>)> {
             let fx = tdh::Fixture::setup("remote", "mcp").await?;
             let (upstream, guard) = tdh::non_loopback_mock_server().await;
             sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
@@ -864,24 +911,43 @@ mod tests {
                 .await
                 .unwrap();
             let dir = fx.storage_dir.to_string_lossy().to_string();
-            let state = tdh::build_state_with_proxy_and_age_gate(
-                fx.pool.clone(),
-                &dir,
-                tdh::build_proxy_service_with_fs(fx.pool.clone(), &dir),
-            );
+            let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &dir);
+            let (state, mem) = match cloud {
+                None => (
+                    tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &dir, proxy),
+                    None,
+                ),
+                Some(backend) => {
+                    sqlx::query(
+                        "UPDATE repositories SET storage_backend = $2, storage_path = key \
+                         WHERE id = $1",
+                    )
+                    .bind(fx.repo_id)
+                    .bind(backend)
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+                    let (state, mem) =
+                        tdh::build_state_with_cloud_and_proxy(fx.pool.clone(), backend, proxy);
+                    (state, Some(mem))
+                }
+            };
             let mut admin = tdh::make_auth(fx.user_id, &fx.username);
             admin.is_admin = true;
             // Another test may be toggling the shared `upstream_jobs_paused`
             // setting right now; this process reads only the env default.
             crate::services::upstream_pause::ignore_stored_setting_for_tests();
-            Some(Self {
-                fx,
-                upstream,
-                _guard: guard,
-                state,
-                admin,
-                extra: Vec::new(),
-            })
+            Some((
+                Self {
+                    fx,
+                    upstream,
+                    _guard: guard,
+                    state,
+                    admin,
+                    extra: Vec::new(),
+                },
+                mem,
+            ))
         }
 
         fn app(&self, auth: Option<AuthExtension>) -> Router {
@@ -1884,6 +1950,379 @@ mod tests {
         env.teardown().await;
     }
 
+    /// #6249: a background pass that fails on a database error records the
+    /// failure before it releases the sync lock, so no poll sees
+    /// `running: false` beside the previous pass's state. A trigger makes the
+    /// pass's own start write fail (a database error) and holds the failure
+    /// record for three seconds, which is where the old order showed the lock
+    /// free with nothing recorded.
+    #[tokio::test]
+    async fn manual_sync_failure_is_recorded_before_the_lock_is_released_6249() {
+        let Some(env) = Env::new().await else { return };
+        let func = format!("ak_test_6249_{}", Uuid::new_v4().simple());
+        let pool = env.fx.pool.clone();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+             BEGIN \
+               IF NEW.repository_id = '{repo}'::uuid THEN \
+                 IF position('ak-test-6249' IN coalesce(NEW.last_error, '')) = 0 THEN \
+                   RAISE EXCEPTION 'ak-test-6249 injected failure'; \
+                 END IF; \
+                 PERFORM pg_sleep(3); \
+               END IF; \
+               RETURN NEW; \
+             END $f$",
+            repo = env.fx.repo_id
+        )))
+        .execute(&pool)
+        .await
+        .expect("create trigger function");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON mcp_remote_sync_state \
+             FOR EACH ROW EXECUTE FUNCTION {func}()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("create trigger");
+
+        let (s, b) = env.admin("POST", "/sync", None).await;
+        let mut ended = None;
+        if s == StatusCode::ACCEPTED {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                let (_, st) = env.admin("GET", "/sync", None).await;
+                if st["running"] == false {
+                    ended = Some(st);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            &pool,
+            "mcp_remote_sync_state",
+            &func,
+            &func,
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
+            .bind(env.fx.repo_id)
+            .execute(&pool)
+            .await;
+
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        let st = ended.expect("the failed pass never released its lock");
+        assert!(
+            st["lastFinishedAt"].is_string(),
+            "the lock was free before the failed pass was recorded: {st}"
+        );
+        assert!(
+            st["lastError"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ak-test-6249"),
+            "the lock was free before the failed pass was recorded: {st}"
+        );
+        env.teardown().await;
+    }
+
+    #[test]
+    fn pass_unfinished_compares_start_and_finish_6390() {
+        use crate::services::mcp_remote::{pass_unfinished, SyncState};
+        let t = |s: i64| chrono::DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
+        let st = |started, finished| SyncState {
+            last_started_at: started,
+            last_finished_at: finished,
+            ..Default::default()
+        };
+        assert_eq!(pass_unfinished(&st(None, None)), None);
+        assert_eq!(pass_unfinished(&st(None, Some(t(0)))), None);
+        assert_eq!(pass_unfinished(&st(Some(t(5)), None)), Some(t(5)));
+        assert_eq!(pass_unfinished(&st(Some(t(5)), Some(t(1)))), Some(t(5)));
+        assert_eq!(pass_unfinished(&st(Some(t(5)), Some(t(5)))), None);
+        assert_eq!(pass_unfinished(&st(Some(t(5)), Some(t(9)))), None);
+    }
+
+    /// #6390 case 1: a pass that loses its process mid-run releases its sync
+    /// lock with its connection and records nothing. The poll must report it
+    /// ended, not `running: false` beside the previous pass's state. The
+    /// first page never answers during the test, so the pass is in flight;
+    /// terminating the session that holds its lock is what the loss of the
+    /// pod does to it. While the lock is held, nothing is recorded.
+    #[tokio::test]
+    async fn pass_that_lost_its_lock_is_reported_ended_6390() {
+        let Some(env) = Env::new().await else { return };
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(vec![]))
+                    .set_delay(std::time::Duration::from_secs(120)),
+            )
+            .mount(&env.upstream)
+            .await;
+        let pool = env.fx.pool.clone();
+        let lock = (
+            i64::from(crate::services::mcp_remote::SYNC_LOCK_CLASS),
+            i64::from(crate::services::mcp_remote::lock_object_id(env.fx.repo_id) as u32),
+        );
+
+        let (s, b) = env.admin("POST", "/sync", None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let running = loop {
+            let (_, st) = env.admin("GET", "/sync", None).await;
+            if st["running"] == true && st["lastStartedAt"].is_string() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass never started: {st}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(running["lastFinishedAt"].is_null(), "{running}");
+        let started =
+            chrono::DateTime::parse_from_rfc3339(running["lastStartedAt"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&chrono::Utc);
+        let recorded_while_held =
+            crate::services::mcp_remote::record_interrupted_pass(&pool, env.fx.repo_id, started)
+                .await
+                .unwrap();
+
+        let killed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_locks \
+             WHERE locktype = 'advisory' AND classid::bigint = $1 AND objid::bigint = $2 \
+               AND objsubid = 2 AND granted",
+        )
+        .bind(lock.0)
+        .bind(lock.1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let ended = loop {
+            let (_, st) = env.admin("GET", "/sync", None).await;
+            if st["running"] == false || std::time::Instant::now() > deadline {
+                break st;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let (_, again) = env.admin("GET", "/sync", None).await;
+        // The pass itself is still running (its process was not lost): it
+        // finds its lease gone at its next check and stops, recording that it
+        // lost its lock, on its own start only.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let stopped = loop {
+            let (_, st) = env.admin("GET", "/sync", None).await;
+            let lost = st["lastError"]
+                .as_str()
+                .is_some_and(|e| e.contains("lost its repository sync lock"));
+            if lost || std::time::Instant::now() > deadline {
+                break st;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let _ = sqlx::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
+            .bind(env.fx.repo_id)
+            .execute(&pool)
+            .await;
+        env.teardown().await;
+
+        assert!(
+            stopped["lastError"]
+                .as_str()
+                .is_some_and(|e| e.contains("lost its repository sync lock")),
+            "the pass that lost its lock did not stop and say so: {stopped}"
+        );
+        assert_eq!(
+            stopped["lastStartedAt"], running["lastStartedAt"],
+            "{stopped}"
+        );
+        assert!(
+            !recorded_while_held,
+            "a pass holding its lock was recorded as ended"
+        );
+        assert_eq!(killed, 1, "the pass's lock session");
+        assert_eq!(ended["running"], false, "{ended}");
+        assert_eq!(
+            ended["lastError"],
+            crate::services::mcp_remote::INTERRUPTED_PASS_ERROR,
+            "the pass that lost its lock is reported with the previous pass's state: {ended}"
+        );
+        assert_eq!(ended["lastStartedAt"], running["lastStartedAt"], "{ended}");
+        assert!(ended["lastFinishedAt"].is_string(), "{ended}");
+        assert_eq!(
+            again["lastFinishedAt"], ended["lastFinishedAt"],
+            "recorded once: {again}"
+        );
+    }
+
+    /// #6390 review: a pass A that lost its lock but keeps running must not
+    /// overwrite the state of a pass B that started and finished after it.
+    /// A's first page answers after 2 s; its lock session is terminated at
+    /// once, B (the scheduled path) runs and completes on a fast page, then
+    /// A's page arrives and A finishes. The lease check is slowed to 60 s so
+    /// A is not stopped first: what is tested is that A's own writes match
+    /// only its own start.
+    #[tokio::test]
+    async fn stale_pass_does_not_overwrite_a_newer_pass_6390() {
+        let Some(env) = Env::new().await else { return };
+        crate::services::mcp_remote::set_lease_check_interval_for_tests(60);
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(vec![]))
+                    .set_delay(std::time::Duration::from_secs(2)),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&env.upstream)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page(vec![])))
+            .with_priority(2)
+            .mount(&env.upstream)
+            .await;
+        let pool = env.fx.pool.clone();
+        let lock = (
+            i64::from(crate::services::mcp_remote::SYNC_LOCK_CLASS),
+            i64::from(crate::services::mcp_remote::lock_object_id(env.fx.repo_id) as u32),
+        );
+
+        let (s, b) = env.admin("POST", "/sync", None).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let a = loop {
+            let (_, st) = env.admin("GET", "/sync", None).await;
+            if st["running"] == true && st["lastStartedAt"].is_string() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "A never started: {st}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let killed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_locks \
+             WHERE locktype = 'advisory' AND classid::bigint = $1 AND objid::bigint = $2 \
+               AND objsubid = 2 AND granted",
+        )
+        .bind(lock.0)
+        .bind(lock.1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // Wait for the lock to be gone, then B runs to the end.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::services::mcp_remote::sync_running(&pool, env.fx.repo_id)
+            .await
+            .unwrap()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let repo =
+            proxy_helpers::resolve_repo_by_key(&env.fx.pool, &env.fx.repo_key, &["mcp"], "x")
+                .await
+                .ok()
+                .unwrap();
+        let b_result = crate::services::mcp_remote::sync_repo(&env.state, &repo).await;
+        let (_, after_b) = env.admin("GET", "/sync", None).await;
+        // A's delayed page arrives 2 s after A asked; give A time to finish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while env.upstream_requests().await < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let (_, after_a) = env.admin("GET", "/sync", None).await;
+        let _ = sqlx::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
+            .bind(env.fx.repo_id)
+            .execute(&pool)
+            .await;
+        env.teardown().await;
+
+        assert_eq!(killed, 1, "A's lock session");
+        assert!(b_result.is_ok(), "{b_result:?}");
+        assert_ne!(
+            after_b["lastStartedAt"], a["lastStartedAt"],
+            "B started: {after_b}"
+        );
+        assert!(after_b["lastError"].is_null(), "{after_b}");
+        assert!(after_b["lastFinishedAt"].is_string(), "{after_b}");
+        assert_eq!(
+            after_a, after_b,
+            "the stale pass A overwrote the newer pass B's state when it finished"
+        );
+    }
+
+    /// #6390 case 2: a scheduled pass (`sync_repo`) that fails on a database
+    /// error records the failure, as the manual trigger does (#6249), so a
+    /// poll does not see `running: false` with the previous pass's state.
+    /// A trigger makes the pass's own start write fail.
+    #[tokio::test]
+    async fn scheduled_pass_database_failure_is_recorded_6390() {
+        let Some(env) = Env::new().await else { return };
+        let func = format!("ak_test_6390_{}", Uuid::new_v4().simple());
+        let pool = env.fx.pool.clone();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+             BEGIN \
+               IF NEW.repository_id = '{repo}'::uuid \
+                  AND position('ak-test-6390' IN coalesce(NEW.last_error, '')) = 0 THEN \
+                 RAISE EXCEPTION 'ak-test-6390 injected failure'; \
+               END IF; \
+               RETURN NEW; \
+             END $f$",
+            repo = env.fx.repo_id
+        )))
+        .execute(&pool)
+        .await
+        .expect("create trigger function");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER {func} BEFORE INSERT OR UPDATE ON mcp_remote_sync_state \
+             FOR EACH ROW EXECUTE FUNCTION {func}()"
+        )))
+        .execute(&pool)
+        .await
+        .expect("create trigger");
+
+        let repo =
+            proxy_helpers::resolve_repo_by_key(&env.fx.pool, &env.fx.repo_key, &["mcp"], "x")
+                .await
+                .ok()
+                .unwrap();
+        let result = crate::services::mcp_remote::sync_repo(&env.state, &repo).await;
+        let (_, st) = env.admin("GET", "/sync", None).await;
+        crate::api::handlers::test_db_helpers::drop_test_trigger(
+            &pool,
+            "mcp_remote_sync_state",
+            &func,
+            &func,
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM mcp_remote_sync_state WHERE repository_id = $1")
+            .bind(env.fx.repo_id)
+            .execute(&pool)
+            .await;
+        env.teardown().await;
+
+        assert!(
+            matches!(&result, Err(SyncError::Database(m)) if m.contains("ak-test-6390")),
+            "{result:?}"
+        );
+        assert_eq!(st["running"], false, "{st}");
+        assert!(
+            st["lastError"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ak-test-6390"),
+            "the scheduled pass's failure was not recorded: {st}"
+        );
+        assert!(st["lastFinishedAt"].is_string(), "{st}");
+    }
+
     impl Env {
         /// Create a Remote MCP repository of this test's upstream through
         /// `POST /api/v1/repositories` with the extra create-body fields.
@@ -2401,5 +2840,251 @@ mod tests {
         tdh::cleanup_user(&env.fx.pool, foreign).await;
         tdh::cleanup_user(&env.fx.pool, reader).await;
         env.teardown().await;
+    }
+
+    // -----------------------------------------------------------------------
+    // #5660: repo-scoped storage keys, and an approval that cannot store
+    // -----------------------------------------------------------------------
+
+    impl Env {
+        /// `/r/{key}/mcp{tail}` as the instance administrator.
+        async fn admin_at(
+            &self,
+            key: &str,
+            verb: &str,
+            tail: &str,
+            body: Option<serde_json::Value>,
+        ) -> (StatusCode, serde_json::Value) {
+            let uri = format!("/r/{key}/mcp{tail}");
+            self.call(Some(self.admin.clone()), verb, &uri, body).await
+        }
+
+        /// Run one sync of the Remote `key` to its end.
+        async fn sync_at(&self, key: &str) {
+            let (s, b) = self.admin_at(key, "POST", "/sync", None).await;
+            assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let (_, st) = self.admin_at(key, "GET", "/sync", None).await;
+                if st["running"] == false && st["lastFinishedAt"].is_string() {
+                    assert!(st["lastError"].is_null(), "{st}");
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "sync of {key}: {st}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+
+        /// Approve the catalog name `name` of the Remote `key`.
+        async fn approve_at(&self, key: &str, name: &str) -> (StatusCode, serde_json::Value) {
+            let (s, item) = self
+                .admin_at(key, "GET", &format!("/catalog/servers/{name}"), None)
+                .await;
+            assert_eq!(s, StatusCode::OK, "{item}");
+            let id = item["id"].as_str().expect("catalog id").to_string();
+            self.admin_at(key, "POST", &format!("/catalog/{id}/approve"), None)
+                .await
+        }
+
+        /// The names served by the MCP registry surface of `key`.
+        async fn listed_at(&self, key: &str) -> Vec<String> {
+            let uri = format!("/mcp/{key}/v0.1/servers");
+            let (s, b) = self.call(None, "GET", &uri, None).await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            b["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["server"]["name"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// A second Remote MCP repository of this test's upstream, on the
+        /// same storage backend as the first.
+        async fn second_remote(&mut self) -> (Uuid, String) {
+            let (id, key, dir) = tdh::create_repo(&self.fx.pool, "remote", "mcp").await;
+            sqlx::query(
+                "UPDATE repositories SET upstream_url = $2, storage_backend = r.storage_backend, \
+                 storage_path = repositories.key \
+                 FROM repositories r WHERE repositories.id = $1 AND r.id = $3",
+            )
+            .bind(id)
+            .bind(self.upstream.uri())
+            .bind(self.fx.repo_id)
+            .execute(&self.fx.pool)
+            .await
+            .unwrap();
+            tdh::grant_repo_access(&self.fx.pool, id, self.fx.user_id).await;
+            self.extra.push((id, dir));
+            (id, key)
+        }
+
+        async fn server_row_key(&self, repo_id: Uuid) -> Option<String> {
+            sqlx::query_scalar(
+                "SELECT storage_key FROM artifacts WHERE repository_id = $1 \
+                 AND path LIKE 'servers/%/server.json' AND is_deleted = false",
+            )
+            .bind(repo_id)
+            .fetch_optional(&self.fx.pool)
+            .await
+            .unwrap()
+        }
+    }
+
+    const SHARED: &str = "io.github.acme/shared";
+
+    /// Serve one version of [`SHARED`] from the upstream, and return the
+    /// entry as listed.
+    async fn serve_shared(env: &Env) -> serde_json::Value {
+        let shared = entry(server(SHARED, "1.0.0", serde_json::json!({})), T1);
+        env.serve(
+            Mock::given(method("GET")).and(path("/v0.1/servers")),
+            vec![shared.clone()],
+        )
+        .await;
+        env.serve_versions(SHARED, vec![shared.clone()]).await;
+        shared
+    }
+
+    /// Two Remote MCP registries of one upstream on a shared cloud namespace
+    /// both approve, store and serve the same server version. On main the
+    /// second approval answered 200 while its store failed the
+    /// cross-repository write guard (409, logged only), and the version was
+    /// never served from it.
+    #[tokio::test]
+    async fn same_version_approves_into_two_cloud_remotes_5660() {
+        let Some((mut env, mem)) = Env::new_cloud().await else {
+            return;
+        };
+        serve_shared(&env).await;
+        let first = (env.fx.repo_id, env.fx.repo_key.clone());
+        let second = env.second_remote().await;
+
+        for (repo_id, key) in [&first, &second] {
+            env.sync_at(key).await;
+            let (s, b) = env.approve_at(key, SHARED).await;
+            assert_eq!(s, StatusCode::OK, "approve in {key}: {b}");
+            assert!(b["ingestError"].is_null(), "approve in {key}: {b}");
+            assert_eq!(env.listed_at(key).await, [SHARED], "served from {key}");
+            let row_key = env.server_row_key(*repo_id).await.expect("ingested row");
+            assert!(
+                row_key.starts_with(&format!("mcp/{repo_id}/{SHARED}/1.0.0/")),
+                "{row_key} must be repo-scoped"
+            );
+            assert!(
+                mem.objects.lock().unwrap().contains_key(&row_key),
+                "{row_key} must be written"
+            );
+        }
+        let objects: Vec<String> = mem.objects.lock().unwrap().keys().cloned().collect();
+        assert!(
+            !objects
+                .iter()
+                .any(|k| k.starts_with(&format!("mcp/{SHARED}/"))),
+            "the legacy flat key must not be written on a cloud backend: {objects:?}"
+        );
+        env.teardown().await;
+    }
+
+    /// An approval whose ingest cannot store the version answers the storage
+    /// error (409 with the guard's message), never 200; nothing is served.
+    /// The conflict is forced by a row of another repository already holding
+    /// the exact key the approving repository writes.
+    #[tokio::test]
+    async fn approval_answers_the_storage_conflict_5660() {
+        let Some((mut env, _mem)) = Env::new_cloud().await else {
+            return;
+        };
+        let shared = serve_shared(&env).await;
+        env.sync_at(&env.fx.repo_key.clone()).await;
+        squat_shared_key(&mut env, &shared).await;
+
+        let (s, b) = env.approve_at(&env.fx.repo_key.clone(), SHARED).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{b}");
+        assert!(
+            b["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("already owned by another repository"),
+            "{b}"
+        );
+        assert!(env.listed_at(&env.fx.repo_key.clone()).await.is_empty());
+        assert_eq!(env.server_row_key(env.fx.repo_id).await, None);
+        // The decision stands and the next sync retries the ingest.
+        assert_eq!(env.item(SHARED).await["status"], "approved");
+        env.teardown().await;
+    }
+
+    /// #5675: a seed whose pin is approved but cannot be stored reports
+    /// "approved, but not ingested yet" with the storage error, as a
+    /// deferred ingest does, instead of the bare storage error.
+    #[tokio::test]
+    async fn seed_keeps_the_approved_context_on_a_store_error_5675() {
+        let Some((mut env, _mem)) = Env::new_cloud().await else {
+            return;
+        };
+        let shared = serve_shared(&env).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v0.1/servers/{}/versions/1.0.0",
+                urlencoding::encode(SHARED)
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(shared.clone()))
+            .mount(&env.upstream)
+            .await;
+        squat_shared_key(&mut env, &shared).await;
+        let body = serde_json::json!({"servers": [{"name": SHARED, "version": "1.0.0"}]});
+        let (s, b) = env.admin("POST", "/seed", Some(body)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+        let job = settled_seed(&env, b["statusUrl"].as_str().unwrap()).await;
+        let item = &job["items"][0];
+        assert_eq!(item["state"], "failed", "{job}");
+        let reason = item["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.starts_with("approved, but not ingested yet (storage: "),
+            "{job}"
+        );
+        assert!(
+            reason.contains("already owned by another repository"),
+            "{job}"
+        );
+        assert!(reason.ends_with("the next sync retries it"), "{job}");
+        // The pin itself stands (the "approved" wording is only given when
+        // the re-read item holds the approved pin).
+        let item = env.item(SHARED).await;
+        assert!(item.to_string().contains("approved"), "{item}");
+        env.teardown().await;
+    }
+
+    /// Make the exact key this test's repository writes [`SHARED`]@1.0.0
+    /// under owned by a row of a second Remote, so the store is refused by
+    /// the cross-repository write guard.
+    async fn squat_shared_key(env: &mut Env, shared: &serde_json::Value) {
+        let admitted = crate::services::mcp_remote::admit_upstream(
+            &crate::services::mcp_remote::parse_entry(shared).expect("entry"),
+        )
+        .expect("admitted");
+        let key = crate::formats::mcp::storage_key(
+            crate::formats::mcp::KeyScope {
+                scheme: crate::storage::StorageKeyScheme::RepoScoped,
+                storage_backend: "s3",
+                repository_id: env.fx.repo_id,
+            },
+            SHARED,
+            "1.0.0",
+            &admitted.sha256,
+        );
+        let (other, _) = env.second_remote().await;
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key) \
+             VALUES ($1, 'squatter/server.json', 'squatter', '1', 1, $2, 'application/json', $3)",
+        )
+        .bind(other)
+        .bind(&admitted.sha256)
+        .bind(&key)
+        .execute(&env.fx.pool)
+        .await
+        .unwrap();
     }
 }

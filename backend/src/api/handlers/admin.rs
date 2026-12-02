@@ -627,6 +627,14 @@ pub struct RestoreResponse {
     /// `manifest` (the archive's own checksum -- detects corruption, not
     /// tampering), or `waived` (`allow_unverified_archive` was set).
     pub integrity_anchor: String,
+    /// `completed` when nothing is missing, `partial` when `errors` names
+    /// something the restore could not bring back (#5654). Clients must read
+    /// this, not just the HTTP code.
+    pub status: String,
+    /// Categories of data the archive does not carry, so this restore did not
+    /// restore them (#5654): e.g. `webhook_deliveries`, `package_metadata`.
+    /// See `docs/operations/backup-and-restore.md`.
+    pub excluded: Vec<String>,
 }
 
 /// Restore from backup
@@ -640,7 +648,11 @@ pub struct RestoreResponse {
     ),
     request_body = RestoreRequest,
     responses(
-        (status = 200, description = "Backup restored", body = RestoreResponse),
+        (status = 200, description = "Restore ran; `status` is `completed` only when nothing \
+                                      is missing, `partial` when `errors` names what did not \
+                                      come back (e.g. artifact or blob bytes the archive lacks, \
+                                      or the images of an archive from before 1.12.0)",
+         body = RestoreResponse),
         (status = 400, description = "Archive integrity could not be established, or an \
                                       unsupported option was supplied"),
         (status = 404, description = "Backup not found"),
@@ -683,6 +695,8 @@ pub async fn restore_backup(
         artifacts_restored: result.artifacts_restored,
         errors: result.errors,
         integrity_anchor: result.integrity_anchor.to_string(),
+        status: result.status.to_string(),
+        excluded: result.excluded,
     }))
 }
 
@@ -745,21 +759,104 @@ pub async fn delete_backup(
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// `GET /api/v1/admin/settings` (#5652): the settings in force. Every field is
+/// the value the server applies, not merely what was last stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct SystemSettings {
+    /// Read-only (`STORAGE_BACKEND`).
     pub storage_backend: String,
+    /// Read-only (`STORAGE_PATH`).
     pub storage_path: String,
     /// Read-only deployment environment name, sourced from the `ENVIRONMENT`
-    /// config value. Defaulted on deserialization so it is not required in the
-    /// update-settings request body.
+    /// config value.
     #[serde(default)]
     pub environment: String,
-    pub allow_anonymous_download: bool,
+    /// Read-only: the upload size limit in force, from `MAX_UPLOAD_SIZE`
+    /// (bytes, `0` = no limit). It cannot be changed through this API.
     pub max_upload_size_bytes: i64,
+    /// Backup retention window in days, applied by `POST /api/v1/admin/cleanup`
+    /// with `cleanup_old_backups`: completed backups older than this, beyond
+    /// the newest `backup_retention_count`, are deleted. `0..=36500`.
     pub retention_days: i32,
+    /// `audit_log` retention in days, applied hourly; `0` = off. `0..=36500`.
     pub audit_retention_days: i32,
+    /// Completed backups `POST /api/v1/admin/cleanup` always keeps. `1..=10000`.
     pub backup_retention_count: i32,
+    /// Minutes without a heartbeat after which a peer is marked offline, by
+    /// the background detector and by `POST /api/v1/admin/cleanup`.
+    /// `1..=10080`. `PEER_STALE_THRESHOLD_MINUTES` pins it when set.
     pub edge_stale_threshold_minutes: i32,
+    /// Build records that finished (or, never finished, were created) more
+    /// than this many days ago are deleted hourly, `0` = off. `0..=36500`.
+    #[serde(default)]
+    pub build_retention_days: i32,
+    /// Only the newest this many finished builds per build name and owner are kept,
+    /// applied hourly, `0` = off. `0..=100000`.
+    #[serde(default)]
+    pub build_retention_keep_last: i32,
+}
+
+/// `POST /api/v1/admin/settings` body (#5652). Every field is optional: an
+/// absent one keeps its value. The read-only fields of [`SystemSettings`] may
+/// be sent back unchanged (so a client can post the `GET` body); a different
+/// value is refused with `400`. `allow_anonymous_download` was never enforced
+/// and has been removed: sending it is a `400` (use the guest-access setting).
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct UpdateSystemSettingsRequest {
+    // `storage_backend`, `storage_path` and `environment` are read-only and
+    // ignored when sent (like any other unknown field).
+    /// Read-only: accepted only when equal to the value in force.
+    pub max_upload_size_bytes: Option<i64>,
+    pub retention_days: Option<i32>,
+    pub audit_retention_days: Option<i32>,
+    pub backup_retention_count: Option<i32>,
+    pub edge_stale_threshold_minutes: Option<i32>,
+    pub build_retention_days: Option<i32>,
+    pub build_retention_keep_last: Option<i32>,
+}
+
+/// Fields removed from `POST /api/v1/admin/settings` (#5652), with the reason
+/// the `400` gives.
+const REMOVED_SETTINGS: &[(&str, &str)] = &[(
+    "allow_anonymous_download",
+    "allow_anonymous_download was never enforced and has been removed; anonymous \
+     access is the guest-access setting (PATCH /api/v1/admin/settings/system \
+     `guest_access_enabled`, or AK_GUEST_ACCESS_ENABLED)",
+)];
+
+/// The writable settings: `(key, min, max)`.
+const SETTING_RANGES: &[(&str, i64, i64)] = &[
+    ("retention_days", 0, 36_500),
+    ("audit_retention_days", 0, 36_500),
+    ("backup_retention_count", 1, 10_000),
+    ("edge_stale_threshold_minutes", 1, 10_080),
+    (
+        crate::services::build_retention::BUILD_RETENTION_DAYS_SETTING,
+        0,
+        crate::services::build_retention::BUILD_RETENTION_MAX_DAYS as i64,
+    ),
+    (
+        crate::services::build_retention::BUILD_RETENTION_KEEP_LAST_SETTING,
+        0,
+        100_000,
+    ),
+];
+
+/// Defaults for a writable setting that was never stored.
+const DEFAULT_RETENTION_DAYS: i32 = 365;
+/// #4718: retention is off (0) until a period is saved.
+const DEFAULT_AUDIT_RETENTION_DAYS: i32 = 0;
+const DEFAULT_BACKUP_RETENTION_COUNT: i32 = 10;
+
+fn effective_upload_limit(state: &SharedState) -> i64 {
+    i64::try_from(state.config.max_upload_size_bytes).unwrap_or(i64::MAX)
+}
+
+fn stored_i32(value: &serde_json::Value, default: i32) -> i32 {
+    value
+        .as_i64()
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(default)
 }
 
 /// Get system settings
@@ -769,7 +866,7 @@ pub struct SystemSettings {
     context_path = "/api/v1/admin",
     tag = "admin",
     responses(
-        (status = 200, description = "System settings", body = SystemSettings),
+        (status = 200, description = "System settings in force", body = SystemSettings),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -794,55 +891,48 @@ pub async fn get_settings(State(state): State<SharedState>) -> Result<Json<Syste
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    let env_threshold = crate::services::sync_worker::stale_threshold_from_env();
+    let mut stored_threshold = None;
     let mut result = SystemSettings {
         storage_backend: state.config.storage_backend.clone(),
         storage_path: state.config.storage_path.clone(),
         environment: state.config.environment.clone(),
-        allow_anonymous_download: false,
-        max_upload_size_bytes: 100 * 1024 * 1024, // 100MB default
-        retention_days: 365,
-        // #4718: report the EFFECTIVE audit retention. Retention is off (0)
-        // until a period is saved; a displayed default of 90 was never applied.
-        audit_retention_days: 0,
-        backup_retention_count: 10,
-        edge_stale_threshold_minutes: 5,
+        // #5652: the limit in force, not a stored value nothing reads.
+        max_upload_size_bytes: effective_upload_limit(&state),
+        retention_days: DEFAULT_RETENTION_DAYS,
+        audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
+        backup_retention_count: DEFAULT_BACKUP_RETENTION_COUNT,
+        edge_stale_threshold_minutes: 0,
+        build_retention_days: 0,
+        build_retention_keep_last: 0,
     };
+
+    let build_retention = crate::services::build_retention::configured_policy(&state.db).await?;
+    result.build_retention_days = build_retention.days.unwrap_or(0);
+    result.build_retention_keep_last = build_retention.keep_last.unwrap_or(0);
 
     for row in settings {
         match row.key.as_str() {
-            "allow_anonymous_download" => {
-                result.allow_anonymous_download = row.value.as_bool().unwrap_or(false);
-            }
-            "max_upload_size_bytes" => {
-                result.max_upload_size_bytes =
-                    row.value.as_i64().unwrap_or(result.max_upload_size_bytes);
-            }
             "retention_days" => {
-                result.retention_days =
-                    row.value.as_i64().unwrap_or(result.retention_days as i64) as i32;
+                result.retention_days = stored_i32(&row.value, result.retention_days);
             }
             "audit_retention_days" => {
-                result.audit_retention_days =
-                    row.value
-                        .as_i64()
-                        .unwrap_or(result.audit_retention_days as i64) as i32;
+                result.audit_retention_days = stored_i32(&row.value, result.audit_retention_days);
             }
             "backup_retention_count" => {
                 result.backup_retention_count =
-                    row.value
-                        .as_i64()
-                        .unwrap_or(result.backup_retention_count as i64) as i32;
+                    stored_i32(&row.value, result.backup_retention_count);
             }
-            "edge_stale_threshold_minutes" => {
-                result.edge_stale_threshold_minutes = row
-                    .value
-                    .as_i64()
-                    .unwrap_or(result.edge_stale_threshold_minutes as i64)
-                    as i32;
-            }
+            "edge_stale_threshold_minutes" => stored_threshold = Some(row.value),
+            // `allow_anonymous_download` and `max_upload_size_bytes` rows
+            // were never read by anything (#5652); left in place, ignored.
             _ => {}
         }
     }
+    result.edge_stale_threshold_minutes = crate::services::sync_worker::resolve_stale_threshold(
+        env_threshold,
+        stored_threshold.as_ref(),
+    );
 
     Ok(Json(result))
 }
@@ -852,65 +942,163 @@ struct SystemSettingsRow {
     value: serde_json::Value,
 }
 
+/// Validate an update against the settings in force; `400` naming the field.
+fn validate_settings_update(
+    body: &serde_json::Value,
+    request: &UpdateSystemSettingsRequest,
+    current: &SystemSettings,
+    stale_threshold_pinned: bool,
+) -> Result<()> {
+    if let Some(obj) = body.as_object() {
+        for (field, reason) in REMOVED_SETTINGS {
+            if obj.contains_key(*field) {
+                return Err(AppError::Validation((*reason).to_string()));
+            }
+        }
+    }
+    if let Some(bytes) = request.max_upload_size_bytes {
+        if bytes != current.max_upload_size_bytes {
+            return Err(AppError::Validation(format!(
+                "max_upload_size_bytes is read-only: the upload limit is set by the \
+                 MAX_UPLOAD_SIZE environment variable (in force: {} bytes)",
+                current.max_upload_size_bytes
+            )));
+        }
+    }
+    // Only a value that changes is range-checked (and written): posting back
+    // a `GET` body that carries an out-of-range value stored before 1.12.0
+    // changes nothing and is not refused for it.
+    for (key, _, v) in changed_settings(request, current) {
+        let Some((_, min, max)) = SETTING_RANGES.iter().find(|(k, _, _)| *k == key) else {
+            continue;
+        };
+        if i64::from(v) < *min || i64::from(v) > *max {
+            return Err(AppError::Validation(format!(
+                "{key} must be between {min} and {max}, got {v}"
+            )));
+        }
+    }
+    if let Some(v) = request.edge_stale_threshold_minutes {
+        if stale_threshold_pinned && v != current.edge_stale_threshold_minutes {
+            return Err(AppError::Validation(format!(
+                "edge_stale_threshold_minutes is pinned by the PEER_STALE_THRESHOLD_MINUTES \
+                 environment variable (in force: {} minutes)",
+                current.edge_stale_threshold_minutes
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The writable settings the update changes: `(key, before, after)`.
+fn changed_settings(
+    request: &UpdateSystemSettingsRequest,
+    current: &SystemSettings,
+) -> Vec<(&'static str, i32, i32)> {
+    [
+        (
+            "retention_days",
+            current.retention_days,
+            request.retention_days,
+        ),
+        (
+            "audit_retention_days",
+            current.audit_retention_days,
+            request.audit_retention_days,
+        ),
+        (
+            "backup_retention_count",
+            current.backup_retention_count,
+            request.backup_retention_count,
+        ),
+        (
+            "edge_stale_threshold_minutes",
+            current.edge_stale_threshold_minutes,
+            request.edge_stale_threshold_minutes,
+        ),
+        (
+            crate::services::build_retention::BUILD_RETENTION_DAYS_SETTING,
+            current.build_retention_days,
+            request.build_retention_days,
+        ),
+        (
+            crate::services::build_retention::BUILD_RETENTION_KEEP_LAST_SETTING,
+            current.build_retention_keep_last,
+            request.build_retention_keep_last,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, before, after)| match after {
+        Some(after) if after != before => Some((key, before, after)),
+        _ => None,
+    })
+    .collect()
+}
+
+/// `SETTING_CHANGED` details for one `POST /api/v1/admin/settings` field.
+fn system_setting_audit_details(key: &str, before: i32, after: i32) -> serde_json::Value {
+    serde_json::json!({
+        "key": key,
+        "old_value": before.to_string(),
+        "new_value": after.to_string(),
+        "setting": key,
+        "from": before,
+        "to": after,
+    })
+}
+
 /// Update system settings
+///
+/// Partial update: absent fields keep their value. Values are range-checked,
+/// read-only fields may only be echoed back unchanged, and each changed field
+/// writes one `SETTING_CHANGED` audit row (#5652).
 #[utoipa::path(
     post,
     path = "/settings",
     context_path = "/api/v1/admin",
     tag = "admin",
-    request_body = SystemSettings,
+    request_body = UpdateSystemSettingsRequest,
     responses(
-        (status = 200, description = "Settings updated", body = SystemSettings),
+        (status = 200, description = "Settings updated; the settings in force", body = SystemSettings),
+        (status = 400, description = "A value is out of range, a read-only field differs from the value in force, or a removed field was sent", body = crate::api::openapi::ErrorResponse),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn update_settings(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
-    Json(settings): Json<SystemSettings>,
+    Extension(auth): Extension<AuthExtension>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<SystemSettings>> {
-    // Update each setting
-    let settings_to_update = vec![
-        (
-            "allow_anonymous_download",
-            serde_json::json!(settings.allow_anonymous_download),
-        ),
-        (
-            "max_upload_size_bytes",
-            serde_json::json!(settings.max_upload_size_bytes),
-        ),
-        ("retention_days", serde_json::json!(settings.retention_days)),
-        (
-            "audit_retention_days",
-            serde_json::json!(settings.audit_retention_days),
-        ),
-        (
-            "backup_retention_count",
-            serde_json::json!(settings.backup_retention_count),
-        ),
-        (
-            "edge_stale_threshold_minutes",
-            serde_json::json!(settings.edge_stale_threshold_minutes),
-        ),
-    ];
+    let request: UpdateSystemSettingsRequest = serde_json::from_value(body.clone())
+        .map_err(|e| AppError::Validation(format!("invalid settings body: {e}")))?;
+    let current = get_settings(State(state.clone())).await?.0;
+    let pinned = crate::services::sync_worker::stale_threshold_from_env().is_some();
+    validate_settings_update(&body, &request, &current, pinned)?;
 
-    for (setting_key, setting_value) in settings_to_update {
+    for (key, before, after) in changed_settings(&request, &current) {
         sqlx::query!(
             r#"
             INSERT INTO system_settings (key, value)
             VALUES ($1, $2)
             ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()
             "#,
-            setting_key,
-            setting_value
+            key,
+            serde_json::json!(after)
         )
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        audit_setting_changed(
+            &state,
+            &auth,
+            key,
+            system_setting_audit_details(key, before, after),
+        )
+        .await;
     }
 
-    Ok(Json(settings))
+    get_settings(State(state)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,6 +1779,15 @@ pub struct SystemStats {
     /// the bytes here therefore do NOT compose the same way — only the count
     /// is disjoint.
     pub proxy_storage_bytes: i64,
+    /// The instance storage quota against `total_storage_bytes`
+    /// (`STORAGE_QUOTA_BYTES`; `enabled: false` when unset).
+    pub storage_quota: crate::services::quota::StorageQuotaStatus,
+    /// This month's download transfer against `TRANSFER_QUOTA_BYTES`.
+    pub transfer_quota: crate::services::quota::TransferQuotaStatus,
+    /// `MAX_UPLOAD_SIZE` in bytes (`0` = no limit).
+    pub max_upload_bytes: u64,
+    /// `QUOTA_HELP_URL`, when configured.
+    pub quota_help_url: Option<String>,
 }
 
 /// Get system statistics
@@ -1617,7 +1814,14 @@ pub async fn get_system_stats(
         .acquire()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    collect_system_stats(&mut conn).await.map(Json)
+    let mut stats = collect_system_stats(&mut conn).await?;
+    drop(conn);
+    let quotas = crate::services::quota::QuotaOverview::collect(&state).await?;
+    stats.storage_quota = quotas.storage_quota;
+    stats.transfer_quota = quotas.transfer_quota;
+    stats.max_upload_bytes = quotas.max_upload_bytes;
+    stats.quota_help_url = quotas.quota_help_url;
+    Ok(Json(stats))
 }
 
 /// The queries behind [`get_system_stats`], run over one connection.
@@ -1625,19 +1829,23 @@ pub async fn get_system_stats(
 /// Taking a connection rather than the pool lets a test run the handler's
 /// exact queries inside its own REPEATABLE READ transaction, where rows
 /// other tests commit concurrently are invisible, so its before/after deltas
-/// are exact (#4250). The queries run one after another either way.
+/// are exact (#4250).
+///
+/// #3094: two statements, neither of which reads a large table. The four
+/// counts that used to be a `COUNT(*)` over the catalogue and the download
+/// history (`artifacts`, `proxy_cache_artifacts`, `download_statistics`,
+/// `proxy_download_statistics`) come from the trigger-kept
+/// `row_count_deltas` (migration 414, [`crate::services::row_counts`]). They
+/// are exact, the same figures the live counts return; a table not seeded
+/// yet (the first moments after the upgrade) falls back to its live count.
+/// Everything else is small or indexed and is read in one statement: the
+/// repository, user and online-peer counts, the pending sync tasks (a
+/// partial index on `status = 'pending'`), and the byte totals from the
+/// usage ledger (one row per repository).
 async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemStats> {
-    let repo_count = sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM repositories")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    use crate::services::row_counts;
 
-    let artifact_count = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) as "count!" FROM artifacts WHERE is_deleted = false"#
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    let counted = row_counts::read(&mut *conn).await?;
 
     // #3134: byte totals come from the usage ledger, not a raw `artifacts`
     // aggregate. The `artifacts` table holds no OCI layer/config blobs (only
@@ -1654,67 +1862,82 @@ async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemSta
     // counts once per repository, matching quota; physical dedup on shared
     // backends is the storage-GC footprint report's concern. Virtual
     // repositories own no rows in the source tables, so nothing is
-    // double-counted (#2785). Also the O(repositories) shape #3094 asks for.
-    let storage_totals = sqlx::query!(
+    // double-counted (#2785).
+    let (
+        repo_count,
+        user_count,
+        active_edge_count,
+        pending_sync_count,
+        storage_total,
+        storage_proxy,
+    ): (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
         r#"
         SELECT
-            COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT as "total!",
-            COALESCE(SUM(proxy_bytes), 0)::BIGINT as "proxy!"
+            (SELECT COUNT(*) FROM repositories),
+            (SELECT COUNT(*) FROM users),
+            (SELECT COUNT(*) FROM peer_instances WHERE status = 'online'),
+            (SELECT COUNT(*) FROM sync_tasks WHERE status = 'pending'),
+            COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT,
+            COALESCE(SUM(proxy_bytes), 0)::BIGINT
         FROM repository_usage_ledger
-        "#
+        "#,
     )
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let proxy_count =
-        sqlx::query_scalar!(r#"SELECT COUNT(*) as "count!" FROM proxy_cache_artifacts"#)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let hosted_download_count =
-        sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM download_statistics")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-    let proxy_download_count =
-        sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM proxy_download_statistics")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let user_count = sqlx::query_scalar!("SELECT COUNT(*) as \"count!\" FROM users")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let active_edge_count = sqlx::query_scalar!(
-        "SELECT COUNT(*) as \"count!\" FROM peer_instances WHERE status = 'online'"
+    let artifact_count = counted_or_live(conn, counted.artifacts, row_counts::ARTIFACTS).await?;
+    let proxy_count = counted_or_live(
+        conn,
+        counted.proxy_cache_artifacts,
+        row_counts::PROXY_CACHE_ARTIFACTS,
     )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    let pending_sync_count = sqlx::query_scalar!(
-        "SELECT COUNT(*) as \"count!\" FROM sync_tasks WHERE status = 'pending'"
+    .await?;
+    let hosted_download_count = counted_or_live(
+        conn,
+        counted.download_statistics,
+        row_counts::DOWNLOAD_STATISTICS,
     )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
+    .await?;
+    let proxy_download_count = counted_or_live(
+        conn,
+        counted.proxy_download_statistics,
+        row_counts::PROXY_DOWNLOAD_STATISTICS,
+    )
+    .await?;
     Ok(SystemStats {
         total_repositories: repo_count,
         total_artifacts: artifact_count,
-        total_storage_bytes: storage_totals.total,
+        total_storage_bytes: storage_total,
         total_downloads: hosted_download_count + proxy_download_count,
         proxy_download_count,
         total_users: user_count,
         active_peers: active_edge_count,
         pending_sync_tasks: pending_sync_count,
         proxy_artifact_count: proxy_count,
-        proxy_storage_bytes: storage_totals.proxy,
+        proxy_storage_bytes: storage_proxy,
+        // Filled in by `get_system_stats`, which holds the configuration.
+        storage_quota: crate::services::quota::StorageQuotaStatus::unset(storage_total),
+        transfer_quota: crate::services::quota::TransferQuotaStatus::unset(),
+        max_upload_bytes: 0,
+        quota_help_url: None,
     })
+}
+
+/// A trigger-kept count, or the live `COUNT(*)` for a table that has not
+/// been seeded yet (#3094).
+async fn counted_or_live(
+    conn: &mut sqlx::PgConnection,
+    counted: Option<i64>,
+    table: crate::services::row_counts::CountedTable,
+) -> Result<i64> {
+    match counted {
+        Some(n) => Ok(n),
+        None => sqlx::query_scalar(table.live_count_sql)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| AppError::Database(e.to_string())),
+    }
 }
 
 /// One repository's before/after in a ledger backfill (#3650).
@@ -2430,6 +2653,7 @@ pub struct ReindexResponse {
     responses(
         (status = 200, description = "Reindex completed", body = ReindexResponse),
         (status = 401, description = "Admin privileges required"),
+        (status = 409, description = "A full reindex is already running"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -2449,9 +2673,11 @@ pub async fn trigger_reindex(
         .as_ref()
         .ok_or_else(|| AppError::Internal("Search engine is not configured".to_string()))?;
 
-    // `abort: None` — this operator-invoked reindex is not guarded by the
-    // bootstrap scheduler lease, so there is no lease-loss token (#3502).
-    let (artifacts, repositories) = search.full_reindex(&state.db, None).await?;
+    let lease = crate::services::opensearch_service::acquire_reindex_lease(&state.db)
+        .await
+        .map_err(super::search::reindex_lease_unavailable)?
+        .ok_or_else(super::search::reindex_running)?;
+    let (artifacts, repositories) = search.full_reindex_leased(&state.db, lease).await?;
 
     Ok(Json(ReindexResponse {
         message: "Full reindex completed successfully".to_string(),
@@ -2572,6 +2798,21 @@ pub async fn rescan_for_inventory(
         "admin.rescan_for_inventory: dispatching background rescans"
     );
 
+    if state.config.scan_queue_enabled {
+        crate::services::scan_queue::ScanQueue::new(state.db.clone())
+            // Behind new uploads, like a repository rescan
+            .enqueue_hosted_rescans(
+                &artifact_ids,
+                true,
+                crate::services::scan_queue::PRIORITY_BACKFILL,
+            )
+            .await?;
+        return Ok(Json(RescanForInventoryResponse {
+            artifacts_enqueued: enqueued,
+            limit,
+        }));
+    }
+
     let semaphore = rescan_inflight_semaphore().clone();
     for artifact_id in artifact_ids {
         let scanner_for_spawn = scanner.clone();
@@ -2650,6 +2891,17 @@ pub struct ProxyScanVerdictItem {
     pub medium_count: i32,
     pub low_count: i32,
     pub max_severity: Option<String>,
+    /// Highest CVSS base score among the verdict's findings above `info`
+    /// that carry one (#5263): what a repository's numeric `cvss_threshold`
+    /// is compared with. `null` when none carries a score.
+    pub max_cvss_score: Option<f64>,
+    /// Highest severity among the verdict's findings above `info` that carry
+    /// no CVSS score (#5263): those are graded by `severity_threshold` even
+    /// under a numeric threshold. `null` when every one is scored. Both this
+    /// and `max_cvss_score` are `null` on a verdict recorded before scores
+    /// were kept; a numeric threshold blocks such a verdict until the digest
+    /// is scanned again.
+    pub max_unscored_severity: Option<String>,
     pub scanner_version: Option<String>,
     pub scanned_at: chrono::DateTime<chrono::Utc>,
 }
@@ -2666,6 +2918,8 @@ impl From<crate::services::proxy_scan_service::ProxyScanRow> for ProxyScanVerdic
             medium_count: r.medium_count,
             low_count: r.low_count,
             max_severity: r.max_severity,
+            max_cvss_score: r.max_cvss_score,
+            max_unscored_severity: r.max_unscored_severity,
             scanner_version: r.scanner_version,
             scanned_at: r.scanned_at,
         }
@@ -2863,6 +3117,7 @@ pub async fn delete_proxy_scan_verdicts(
         RestoreRequest,
         RestoreResponse,
         SystemSettings,
+        UpdateSystemSettingsRequest,
         TotpPolicyResponse,
         UpdateTotpPolicyRequest,
         TotpPolicy,
@@ -3139,51 +3394,27 @@ mod tests {
         assert!(!audit_cleanup_applies(None, 90));
     }
 
-    #[test]
-    fn test_system_settings_defaults() {
-        let settings = SystemSettings {
+    fn sample_settings() -> SystemSettings {
+        SystemSettings {
             storage_backend: "filesystem".to_string(),
             storage_path: "/data/artifacts".to_string(),
-            environment: "development".to_string(),
-            allow_anonymous_download: false,
-            max_upload_size_bytes: 100 * 1024 * 1024,
+            environment: "production".to_string(),
+            max_upload_size_bytes: 10_737_418_240,
             retention_days: 365,
-            audit_retention_days: 90,
+            audit_retention_days: 0,
             backup_retention_count: 10,
             edge_stale_threshold_minutes: 5,
-        };
-        assert!(!settings.allow_anonymous_download);
-        assert_eq!(settings.max_upload_size_bytes, 104_857_600);
-        assert_eq!(settings.retention_days, 365);
-        assert_eq!(settings.audit_retention_days, 90);
-        assert_eq!(settings.backup_retention_count, 10);
-        assert_eq!(settings.edge_stale_threshold_minutes, 5);
-        assert_eq!(settings.storage_backend, "filesystem");
-        assert_eq!(settings.environment, "development");
+            build_retention_days: 0,
+            build_retention_keep_last: 0,
+        }
     }
 
-    #[test]
-    fn test_system_settings_serialization_roundtrip() {
-        let settings = SystemSettings {
-            storage_backend: "s3".to_string(),
-            storage_path: "/data/artifacts".to_string(),
-            environment: "staging".to_string(),
-            allow_anonymous_download: true,
-            max_upload_size_bytes: 500_000_000,
-            retention_days: 30,
-            audit_retention_days: 7,
-            backup_retention_count: 5,
-            edge_stale_threshold_minutes: 10,
-        };
-        let json = serde_json::to_string(&settings).unwrap();
-        let parsed: SystemSettings = serde_json::from_str(&json).unwrap();
-        assert!(parsed.allow_anonymous_download);
-        assert_eq!(parsed.max_upload_size_bytes, 500_000_000);
-        assert_eq!(parsed.retention_days, 30);
-        assert_eq!(parsed.audit_retention_days, 7);
-        assert_eq!(parsed.backup_retention_count, 5);
-        assert_eq!(parsed.edge_stale_threshold_minutes, 10);
-        assert_eq!(parsed.environment, "staging");
+    fn parse_update(body: &serde_json::Value) -> UpdateSystemSettingsRequest {
+        serde_json::from_value(body.clone()).expect("update body")
+    }
+
+    fn validate(body: serde_json::Value, pinned: bool) -> Result<()> {
+        validate_settings_update(&body, &parse_update(&body), &sample_settings(), pinned)
     }
 
     /// Regression: the settings DTO must serialize an `environment` field so
@@ -3191,41 +3422,128 @@ mod tests {
     /// hardcoded value. This fails if the field is dropped from the response.
     #[test]
     fn test_system_settings_serializes_environment() {
-        let settings = SystemSettings {
-            storage_backend: "filesystem".to_string(),
-            storage_path: "/data/artifacts".to_string(),
-            environment: "production".to_string(),
-            allow_anonymous_download: false,
-            max_upload_size_bytes: 100 * 1024 * 1024,
-            retention_days: 365,
-            audit_retention_days: 90,
-            backup_retention_count: 10,
-            edge_stale_threshold_minutes: 5,
-        };
-        let json = serde_json::to_string(&settings).unwrap();
+        let json = serde_json::to_string(&sample_settings()).unwrap();
         assert!(
             json.contains("\"environment\":\"production\""),
             "settings response must expose environment: {json}"
         );
     }
 
-    /// Regression: `serde(default)` on `environment` keeps it optional in the
-    /// update-settings request body, so older clients that omit it still
-    /// deserialize (defaulting to an empty string).
+    /// #5652: `allow_anonymous_download` (never enforced) is gone from the
+    /// response schema.
     #[test]
-    fn test_system_settings_environment_defaults_when_absent() {
-        let json = r#"{
-            "storage_backend": "filesystem",
-            "storage_path": "/data/artifacts",
-            "allow_anonymous_download": false,
-            "max_upload_size_bytes": 104857600,
+    fn test_system_settings_response_has_no_allow_anonymous_download_5652() {
+        let json = serde_json::to_value(sample_settings()).unwrap();
+        assert!(json.get("allow_anonymous_download").is_none(), "{json}");
+    }
+
+    /// #5652: the `GET` body posts back unchanged, so a client that sends the
+    /// whole object (the web UI does) keeps working.
+    #[test]
+    fn test_update_accepts_the_get_body_unchanged_5652() {
+        let body = serde_json::to_value(sample_settings()).unwrap();
+        assert!(validate(body.clone(), false).is_ok());
+        assert!(validate(body, true).is_ok());
+        assert!(validate(serde_json::json!({}), false).is_ok());
+    }
+
+    /// #5652: every writable field is range-checked; negatives were stored.
+    #[test]
+    fn test_update_rejects_out_of_range_values_per_field_5652() {
+        for (key, min, max) in SETTING_RANGES {
+            for bad in [min - 1, max + 1, -1] {
+                if (*min..=*max).contains(&bad) {
+                    continue;
+                }
+                let err = validate(serde_json::json!({ (*key): bad }), false)
+                    .expect_err(&format!("{key}={bad} must be refused"));
+                match err {
+                    AppError::Validation(msg) => assert!(msg.contains(key), "{msg}"),
+                    other => panic!("{key}: expected Validation, got {other:?}"),
+                }
+            }
+            assert!(
+                validate(serde_json::json!({ (*key): min }), false).is_ok(),
+                "{key}"
+            );
+            assert!(
+                validate(serde_json::json!({ (*key): max }), false).is_ok(),
+                "{key}"
+            );
+        }
+    }
+
+    /// #5652: the upload limit is `MAX_UPLOAD_SIZE`; a different value is
+    /// refused instead of being stored and ignored.
+    #[test]
+    fn test_update_refuses_changing_the_read_only_upload_limit_5652() {
+        let err = validate(
+            serde_json::json!({ "max_upload_size_bytes": 104_857_600 }),
+            false,
+        )
+        .expect_err("a different upload limit must be refused");
+        assert!(
+            matches!(&err, AppError::Validation(m) if m.contains("MAX_UPLOAD_SIZE")),
+            "{err:?}"
+        );
+    }
+
+    /// #5652: `allow_anonymous_download` is refused with a pointer to the
+    /// guest-access setting, whatever its value.
+    #[test]
+    fn test_update_refuses_the_removed_anonymous_download_field_5652() {
+        for value in [true, false] {
+            let err = validate(
+                serde_json::json!({ "allow_anonymous_download": value }),
+                false,
+            )
+            .expect_err("removed field must be refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains("guest_access_enabled")),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// #5652: an env-pinned stale threshold cannot be changed here.
+    #[test]
+    fn test_update_refuses_a_pinned_stale_threshold_5652() {
+        assert!(validate(
+            serde_json::json!({ "edge_stale_threshold_minutes": 9 }),
+            false
+        )
+        .is_ok());
+        let err = validate(
+            serde_json::json!({ "edge_stale_threshold_minutes": 9 }),
+            true,
+        )
+        .expect_err("pinned threshold must be refused");
+        assert!(
+            matches!(&err, AppError::Validation(m) if m.contains("PEER_STALE_THRESHOLD_MINUTES")),
+            "{err:?}"
+        );
+    }
+
+    /// #5652: only the fields whose value changes are written and audited.
+    #[test]
+    fn test_changed_settings_lists_only_changes_5652() {
+        let body = serde_json::json!({
             "retention_days": 365,
-            "audit_retention_days": 90,
-            "backup_retention_count": 10,
-            "edge_stale_threshold_minutes": 5
-        }"#;
-        let parsed: SystemSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.environment, "");
+            "audit_retention_days": 30,
+            "backup_retention_count": 3,
+        });
+        let changed = changed_settings(&parse_update(&body), &sample_settings());
+        assert_eq!(
+            changed,
+            vec![
+                ("audit_retention_days", 0, 30),
+                ("backup_retention_count", 10, 3)
+            ]
+        );
+        let details = system_setting_audit_details("audit_retention_days", 0, 30);
+        assert_eq!(details["key"], "audit_retention_days");
+        assert_eq!(details["old_value"], "0");
+        assert_eq!(details["new_value"], "30");
     }
 
     /// Regression (DB-backed, no-op without `DATABASE_URL`): `get_settings`
@@ -3243,6 +3561,340 @@ mod tests {
         let Json(settings) = get_settings(State(state)).await.unwrap();
 
         assert_eq!(settings.environment, "development");
+    }
+
+    /// The `POST /api/v1/admin/settings` rows (#5652).
+    const SETTINGS_KEYS: [&str; 6] = [
+        "allow_anonymous_download",
+        "max_upload_size_bytes",
+        "retention_days",
+        "audit_retention_days",
+        "backup_retention_count",
+        "edge_stale_threshold_minutes",
+    ];
+
+    /// #5652 (DB-backed, through the route): `GET` reports the upload limit
+    /// in force and no `allow_anonymous_download`; the `GET` body posts back;
+    /// a negative value and the removed field answer 400 and store nothing;
+    /// each changed field writes one `SETTING_CHANGED` row with the actor.
+    #[tokio::test]
+    async fn test_post_settings_validates_and_audits_each_change_db_5652() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _guard = tdh::admin_settings_serial_lock().await;
+        let saved: Vec<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT key, value FROM system_settings WHERE key = ANY($1)")
+                .bind(&SETTINGS_KEYS[..])
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        sqlx::query("DELETE FROM system_settings WHERE key = ANY($1)")
+            .bind(&SETTINGS_KEYS[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = tdh::build_state(pool.clone(), "/tmp/admin-settings-5652");
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let app = || {
+            tdh::router_with_auth_ext(
+                router(),
+                state.clone(),
+                tdh::admin_auth(admin_id, &admin_name),
+            )
+        };
+        let post = |body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/settings")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let stored = |key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, serde_json::Value>(
+                    "SELECT value FROM system_settings WHERE key = $1",
+                )
+                .bind(key)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        let (status, body) = tdh::send(app(), tdh::get("/settings".to_string())).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let in_force = state.config.max_upload_size_bytes;
+        let in_force_reported = got["max_upload_size_bytes"].as_u64();
+        let anon_reported = got.get("allow_anonymous_download").cloned();
+
+        let mut negative = got.clone();
+        negative["audit_retention_days"] = serde_json::json!(-5);
+        let (neg_status, _) = tdh::send(app(), post(negative)).await;
+        let neg_stored = stored("audit_retention_days").await;
+
+        let mut anon = got.clone();
+        anon["allow_anonymous_download"] = serde_json::json!(true);
+        let (anon_status, _) = tdh::send(app(), post(anon)).await;
+
+        let mut change = got.clone();
+        change["retention_days"] = serde_json::json!(30);
+        change["backup_retention_count"] = serde_json::json!(3);
+        let (change_status, change_body) = tdh::send(app(), post(change)).await;
+        let changed: serde_json::Value =
+            serde_json::from_slice(&change_body).unwrap_or(serde_json::Value::Null);
+
+        // The audit write is detached; give it a moment.
+        let mut audited: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            audited = sqlx::query_scalar(
+                "SELECT details->>'key' FROM audit_log \
+                  WHERE action = 'SETTING_CHANGED' AND user_id = $1 ORDER BY 1",
+            )
+            .bind(admin_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            if audited.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        sqlx::query("DELETE FROM system_settings WHERE key = ANY($1)")
+            .bind(&SETTINGS_KEYS[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (key, value) in &saved {
+            sqlx::query("INSERT INTO system_settings (key, value) VALUES ($1, $2)")
+                .bind(key)
+                .bind(value)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, admin_id).await;
+
+        assert_eq!(
+            in_force_reported,
+            Some(in_force),
+            "GET must report the upload limit in force: {got}"
+        );
+        assert_eq!(anon_reported, None, "removed field still reported: {got}");
+        assert_eq!(neg_status, StatusCode::BAD_REQUEST, "negative retention");
+        assert_eq!(neg_stored, None, "a refused value must not be stored");
+        assert_eq!(anon_status, StatusCode::BAD_REQUEST, "removed field");
+        assert_eq!(change_status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["retention_days"], 30);
+        assert_eq!(changed["backup_retention_count"], 3);
+        assert_eq!(
+            audited,
+            vec!["backup_retention_count", "retention_days"],
+            "one SETTING_CHANGED row per changed field"
+        );
+    }
+
+    /// artifact-keeper-web#618: the build retention settings go through
+    /// `POST /api/v1/admin/settings` like the others: reported as 0 (off)
+    /// until stored, an update without them keeps them, a negative value is
+    /// a 400 and stores nothing, each change writes a `SETTING_CHANGED` row,
+    /// and the retention pass reads what was stored
+    #[tokio::test]
+    async fn build_retention_settings_round_trip_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::build_retention::{self, BuildRetentionPolicy};
+        use axum::http::StatusCode;
+
+        const KEYS: [&str; 2] = [
+            build_retention::BUILD_RETENTION_DAYS_SETTING,
+            build_retention::BUILD_RETENTION_KEEP_LAST_SETTING,
+        ];
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _guard = tdh::admin_settings_serial_lock().await;
+        let saved: Vec<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT key, value FROM system_settings WHERE key = ANY($1)")
+                .bind(&KEYS[..])
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        sqlx::query("DELETE FROM system_settings WHERE key = ANY($1)")
+            .bind(&KEYS[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = tdh::build_state(pool.clone(), "/tmp/admin-build-retention");
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let app = || {
+            tdh::router_with_auth_ext(
+                router(),
+                state.clone(),
+                tdh::admin_auth(admin_id, &admin_name),
+            )
+        };
+        let post = |body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/settings")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let get = || async {
+            let (status, body) = tdh::send(app(), tdh::get("/settings".to_string())).await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+
+        let before = get().await;
+        let mut set = before.clone();
+        set["build_retention_days"] = serde_json::json!(30);
+        set["build_retention_keep_last"] = serde_json::json!(5);
+        let (set_status, _) = tdh::send(app(), post(set)).await;
+        let after_set = get().await;
+        let policy = build_retention::configured_policy(&pool).await.unwrap();
+
+        let mut without = after_set.clone();
+        let fields = without.as_object_mut().unwrap();
+        fields.remove("build_retention_days");
+        fields.remove("build_retention_keep_last");
+        let (without_status, _) = tdh::send(app(), post(without)).await;
+        let after_without = get().await;
+
+        let mut negative = after_without.clone();
+        negative["build_retention_keep_last"] = serde_json::json!(-1);
+        let (neg_status, _) = tdh::send(app(), post(negative)).await;
+        let after_negative = get().await;
+
+        let mut off = after_negative.clone();
+        off["build_retention_days"] = serde_json::json!(0);
+        off["build_retention_keep_last"] = serde_json::json!(0);
+        let (off_status, _) = tdh::send(app(), post(off)).await;
+        let off_policy = build_retention::configured_policy(&pool).await.unwrap();
+
+        // The audit write is detached, give it a moment
+        let mut audited: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            audited = sqlx::query_scalar(
+                "SELECT details->>'key' FROM audit_log \
+                  WHERE action = 'SETTING_CHANGED' AND user_id = $1 ORDER BY 1",
+            )
+            .bind(admin_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            if audited.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        sqlx::query("DELETE FROM system_settings WHERE key = ANY($1)")
+            .bind(&KEYS[..])
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (key, value) in &saved {
+            sqlx::query("INSERT INTO system_settings (key, value) VALUES ($1, $2)")
+                .bind(key)
+                .bind(value)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let _ = sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, admin_id).await;
+
+        assert_eq!(before["build_retention_days"], 0, "{before}");
+        assert_eq!(before["build_retention_keep_last"], 0, "{before}");
+        assert_eq!(set_status, StatusCode::OK);
+        assert_eq!(after_set["build_retention_days"], 30, "{after_set}");
+        assert_eq!(after_set["build_retention_keep_last"], 5, "{after_set}");
+        assert_eq!(
+            policy,
+            BuildRetentionPolicy {
+                days: Some(30),
+                keep_last: Some(5),
+            }
+        );
+        assert_eq!(without_status, StatusCode::OK);
+        assert_eq!(after_without["build_retention_days"], 30);
+        assert_eq!(after_without["build_retention_keep_last"], 5);
+        assert_eq!(neg_status, StatusCode::BAD_REQUEST);
+        assert_eq!(after_negative["build_retention_keep_last"], 5);
+        assert_eq!(off_status, StatusCode::OK);
+        assert!(off_policy.is_off(), "{off_policy:?}");
+        assert_eq!(
+            audited,
+            vec![
+                "build_retention_days",
+                "build_retention_days",
+                "build_retention_keep_last",
+                "build_retention_keep_last",
+            ],
+            "one SETTING_CHANGED row per changed field"
+        );
+    }
+
+    /// #5652 (DB-backed): the stored `edge_stale_threshold_minutes` is the
+    /// threshold the background stale-peer detector applies (it used to read
+    /// only `PEER_STALE_THRESHOLD_MINUTES`).
+    #[tokio::test]
+    async fn test_stored_stale_threshold_drives_the_detector_db_5652() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        if crate::services::sync_worker::stale_threshold_from_env().is_some() {
+            return; // pinned by the environment of this run
+        }
+        let _guard = tdh::admin_settings_serial_lock().await;
+        let key = crate::services::sync_worker::STALE_THRESHOLD_SETTING;
+        let saved: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO system_settings (key, value) VALUES ($1, '17'::jsonb) \
+             ON CONFLICT (key) DO UPDATE SET value = '17'::jsonb",
+        )
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let effective =
+            crate::services::sync_worker::effective_stale_threshold_minutes(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp/admin-settings-5652-stale");
+        let reported = get_settings(State(state)).await.unwrap().0;
+        match saved {
+            Some(v) => sqlx::query("UPDATE system_settings SET value = $2 WHERE key = $1")
+                .bind(key)
+                .bind(v),
+            None => sqlx::query("DELETE FROM system_settings WHERE key = $1").bind(key),
+        }
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(effective, 17);
+        assert_eq!(reported.edge_stale_threshold_minutes, 17);
     }
 
     /// #3069: the npm upstream-feed status endpoint is admin-only and reports
@@ -3679,8 +4331,19 @@ mod tests {
             pending_sync_tasks: 0,
             proxy_artifact_count: 12,
             proxy_storage_bytes: 2_000_000,
+            storage_quota: crate::services::quota::StorageQuotaStatus::unset(1_000_000_000),
+            transfer_quota: crate::services::quota::TransferQuotaStatus::unset(),
+            max_upload_bytes: 1024,
+            quota_help_url: None,
         };
         let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["storage_quota"]["enabled"], false);
+        assert_eq!(json["storage_quota"]["state"], "ok");
+        assert_eq!(json["storage_quota"]["used_bytes"], 1_000_000_000i64);
+        assert!(json["storage_quota"]["quota_bytes"].is_null());
+        assert_eq!(json["transfer_quota"]["state"], "ok");
+        assert_eq!(json["max_upload_bytes"], 1024);
+        assert!(json["quota_help_url"].is_null());
         assert_eq!(json["total_repositories"], 10);
         assert_eq!(json["total_artifacts"], 500);
         assert_eq!(json["total_storage_bytes"], 1_000_000_000i64);
@@ -3689,6 +4352,303 @@ mod tests {
         assert_eq!(json["total_users"], 25);
         assert_eq!(json["proxy_artifact_count"], 12);
         assert_eq!(json["proxy_storage_bytes"], 2_000_000i64);
+    }
+
+    /// The four counts `/admin/stats` reads, by the live `COUNT(*)` queries it
+    /// ran before #3094: (live artifacts, proxy cache rows, hosted downloads,
+    /// proxy downloads).
+    async fn live_stat_counts(pool: &sqlx::PgPool) -> [i64; 4] {
+        let mut out = [0i64; 4];
+        for (i, t) in crate::services::row_counts::COUNTED_TABLES
+            .iter()
+            .enumerate()
+        {
+            out[i] = sqlx::query_scalar(t.live_count_sql)
+                .fetch_one(pool)
+                .await
+                .expect("live count");
+        }
+        out
+    }
+
+    /// The same four figures as `get_system_stats` reports them.
+    async fn reported_stat_counts(pool: &sqlx::PgPool) -> [i64; 4] {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let s = collect_system_stats(&mut conn)
+            .await
+            .expect("collect stats");
+        [
+            s.total_artifacts,
+            s.proxy_artifact_count,
+            s.total_downloads - s.proxy_download_count,
+            s.proxy_download_count,
+        ]
+    }
+
+    async fn assert_stats_match_live(pool: &sqlx::PgPool, step: &str) -> [i64; 4] {
+        let live = live_stat_counts(pool).await;
+        assert_eq!(
+            reported_stat_counts(pool).await,
+            live,
+            "after {step}: /admin/stats counts [artifacts, proxy cache, downloads, \
+             proxy downloads] must equal the live COUNT(*) figures"
+        );
+        live
+    }
+
+    /// #3094: `/admin/stats` reads its four large-table counts from the
+    /// trigger-kept `row_count_deltas` (migration 414) instead of COUNT(*),
+    /// and every figure must stay identical to the live count through every
+    /// kind of write: rows that predate the triggers (seeded once), multi-row
+    /// inserts, soft delete and restore, hard deletes, an upsert that updates
+    /// instead of inserting, a rolled-back transaction, a cascaded repository
+    /// delete, TRUNCATE, compaction, and drift from a write made with triggers
+    /// off (repaired by the true-up). Runs in its own database, since the
+    /// counts are global and the shared test database has concurrent writers.
+    #[tokio::test]
+    async fn test_system_stats_counts_stay_identical_to_live_counts_3094_db() {
+        use crate::services::row_counts;
+
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = &iso.pool;
+
+        let repo = |key: &'static str| async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO repositories (key, name, format, repo_type, storage_path, \
+                 visibility) VALUES ($1, $1, 'generic', 'local', '/tmp/x', 'private') \
+                 RETURNING id",
+            )
+            .bind(key)
+            .fetch_one(pool)
+            .await
+            .expect("repository")
+        };
+        let hosted = repo("stats-hosted").await;
+        let other = repo("stats-other").await;
+
+        // Rows written before the migration-414 triggers existed: inserted with
+        // triggers off, as on a database that is being upgraded.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, is_deleted, origin) \
+             SELECT $1, 'old/' || g, 'old' || g, 10, repeat('a', 64), 'x', 'k/old/' || g, g % 3 = 0, \
+                    jsonb_build_object('kind', 'hosted', 'repository_key', 'stats-hosted') \
+             FROM generate_series(1, 7) g",
+        )
+        .bind(hosted)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
+             size_bytes) SELECT $1, 'old/' || g, 'pk/' || g, 'pm/' || g, 5 \
+             FROM generate_series(1, 4) g",
+        )
+        .bind(other)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO download_statistics (artifact_id) \
+             SELECT id FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(hosted)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO proxy_download_statistics (proxy_cache_id, repository_id, path) \
+             SELECT id, repository_id, path FROM proxy_cache_artifacts",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Not seeded yet: the live fallback.
+        let live = assert_stats_match_live(pool, "pre-trigger rows, unseeded").await;
+        assert_eq!(live, [5, 4, 7, 4], "seeded fixture");
+
+        assert_eq!(row_counts::seed_missing(pool).await.unwrap(), 4);
+        assert_eq!(row_counts::seed_missing(pool).await.unwrap(), 0);
+        assert_stats_match_live(pool, "seeding").await;
+        let seeded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM row_count_seeds")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(seeded, 4, "every counted table is seeded");
+
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, is_deleted) \
+             SELECT $1, 'new/' || g, 'new' || g, 10, repeat('b', 64), 'x', 'k/new/' || g, g = 1 \
+             FROM generate_series(1, 6) g",
+        )
+        .bind(hosted)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_stats_match_live(pool, "multi-row insert, one row born deleted").await;
+
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE path IN ('new/2', 'new/3')")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "soft delete").await;
+        sqlx::query("UPDATE artifacts SET is_deleted = false WHERE path = 'new/2'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "restore").await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE path = 'old/3'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "soft delete of a deleted row (no change)").await;
+        sqlx::query("UPDATE artifacts SET size_bytes = size_bytes + 1")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "update of other columns").await;
+        sqlx::query("DELETE FROM artifacts WHERE path IN ('new/4', 'new/1', 'old/6')")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "hard delete of live and deleted rows").await;
+
+        sqlx::query(
+            "INSERT INTO download_statistics (artifact_id) \
+             SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(hosted)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM download_statistics WHERE ctid IN (SELECT ctid FROM download_statistics LIMIT 2)")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "downloads recorded and pruned").await;
+
+        // A fill: a placeholder insert, then the commit's upsert updates it.
+        for size in [0i64, 42] {
+            crate::services::proxy_catalog::upsert(
+                pool, other, "new/fill", "pk/fill", "pm/fill", size, None, None, None, None,
+            )
+            .await
+            .unwrap();
+        }
+        crate::services::proxy_catalog::record_proxy_download(
+            pool, other, "new/fill", "pk/fill", "pm/fill", None, None, None,
+        )
+        .await
+        .unwrap();
+        assert_stats_match_live(pool, "proxy fill and serve (insert, then conflict update)").await;
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, \
+             size_bytes) VALUES ($1, 'rolled/back', 'k', 'm', 1)",
+        )
+        .bind(other)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        assert_stats_match_live(pool, "rolled-back insert").await;
+
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(other)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "repository delete cascading to its cache rows").await;
+
+        let before_compact: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM row_count_deltas")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(row_counts::compact(pool).await.unwrap() as i64 == before_compact);
+        let after_compact: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM row_count_deltas")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert!(after_compact <= 4, "one row per table after compaction");
+        assert_stats_match_live(pool, "compaction").await;
+
+        sqlx::query("TRUNCATE proxy_download_statistics")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_stats_match_live(pool, "TRUNCATE").await;
+
+        for t in row_counts::COUNTED_TABLES {
+            assert_eq!(
+                row_counts::true_up(pool, t).await.unwrap(),
+                Some(0),
+                "{}: no drift through trigger-kept writes",
+                t.name
+            );
+        }
+
+        // Drift: a write with triggers off is invisible to the deltas until
+        // the true-up repairs it.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM download_statistics")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let drift = row_counts::true_up(pool, row_counts::DOWNLOAD_STATISTICS)
+            .await
+            .unwrap()
+            .expect("not contended");
+        assert!(drift < 0, "the true-up repairs the drift ({drift})");
+        assert_stats_match_live(pool, "true-up after a trigger-less delete").await;
+
+        // The daily true-up: nothing to do while every table is fresh; once
+        // stale, only the holder of the scheduler lease runs it.
+        assert!(row_counts::true_up_if_due(pool).await.unwrap().is_empty());
+        sqlx::query("UPDATE row_count_seeds SET trued_up_at = now() - interval '24 hours'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO scheduler_leases (job_name, owner_id, claim_token, lease_expires_at) \
+             VALUES ($1, 'another-replica', gen_random_uuid(), now() + interval '1 hour')",
+        )
+        .bind(row_counts::TRUE_UP_LEASE)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(
+            row_counts::true_up_if_due(pool).await.unwrap().is_empty(),
+            "another replica holds the lease"
+        );
+        sqlx::query("DELETE FROM scheduler_leases WHERE job_name = $1")
+            .bind(row_counts::TRUE_UP_LEASE)
+            .execute(pool)
+            .await
+            .unwrap();
+        let done = row_counts::true_up_if_due(pool).await.unwrap();
+        assert_eq!(done.len(), 4, "every stale table is trued up: {done:?}");
+        assert!(done.iter().all(|(_, d)| *d == Some(0)), "{done:?}");
+        assert!(
+            row_counts::true_up_if_due(pool).await.unwrap().is_empty(),
+            "fresh again"
+        );
+        assert_stats_match_live(pool, "daily true-up").await;
     }
 
     /// DB-backed (skips without `DATABASE_URL`): `get_system_stats` must
@@ -4449,8 +5409,14 @@ mod tests {
             artifacts_restored: 42,
             errors: vec![],
             integrity_anchor: "recorded".to_string(),
+            status: "completed".to_string(),
+            excluded: vec!["oci_images".to_string()],
         };
         let json = serde_json::to_value(&resp).unwrap();
+        // #5654: the restore states whether anything is missing and what the
+        // archive never carried.
+        assert_eq!(json["status"], "completed");
+        assert_eq!(json["excluded"][0], "oci_images");
         assert_eq!(json["tables_restored"].as_array().unwrap().len(), 2);
         assert_eq!(json["artifacts_restored"], 42);
         assert!(json["errors"].as_array().unwrap().is_empty());

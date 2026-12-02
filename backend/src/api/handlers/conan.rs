@@ -32,13 +32,11 @@ use axum::Extension;
 use axum::Router;
 use base64::Engine;
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::handlers::upload_body::UploadBody;
 use crate::api::middleware::auth::{require_auth_basic, require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::models::repository::RepositoryType;
@@ -530,6 +528,10 @@ struct SearchQuery {
 /// for both the non-virtual fast path and for virtual fan-out across hosted
 /// member repositories. Returns the list of recipe references
 /// (`name/version@user/channel`) for one repository matching `like_pattern`.
+///
+/// The pattern matches the name, `name/version` or the full reference, as on
+/// a Remote and on conan_server, so `conan list "name/*"` and
+/// `conan list name/version` find a hosted recipe (#6501)
 async fn search_recipes_for_repo(
     db: &PgPool,
     repository_id: uuid::Uuid,
@@ -558,7 +560,13 @@ async fn search_recipes_for_repo(
           AND a.is_deleted = false
           AND am.format = 'conan'
           AND am.metadata->>'pending' IS NULL
-          AND a.name LIKE $2
+          AND (
+            a.name LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0') LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
+               || '@' || COALESCE(am.metadata->>'user', '_')
+               || '/' || COALESCE(am.metadata->>'channel', '_') LIKE $2
+          )
         ORDER BY a.name, a.version
         "#,
     )
@@ -2052,7 +2060,14 @@ async fn recipe_file_download(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "File not found").into_response());
 
     let artifact = match artifact {
@@ -2163,43 +2178,204 @@ async fn recipe_file_download(
         .await
         .map_err(|e| e.into_response())?;
 
-    let content = storage
-        .get(&artifact.storage_key)
-        .await
-        .map_err(map_storage_err)?;
+    serve_stored_conan_file(
+        &state,
+        &repo,
+        storage.as_ref(),
+        StoredConanFile {
+            artifact_id: artifact.id,
+            storage_key: &artifact.storage_key,
+            size_bytes: artifact.size_bytes,
+            checksum_sha256: &artifact.checksum_sha256,
+            file_path: &file_path,
+            reference: (&name, &version),
+        },
+        &ctx,
+    )
+    .await
+}
 
-    let ct = content_type_for_conan_file(&file_path);
-    // #4514: a row a scanning Remote holds goes through the scan gate, for
-    // the same files a proxied pull would be gated on.
-    let scan = if conan_file_serve_key(&file_path).scannable {
-        let filename = file_path.rsplit('/').next().unwrap_or(&file_path);
-        proxy_helpers::gate_stored_content(
-            &state,
-            &repo,
-            filename,
-            &content,
+// ---------------------------------------------------------------------------
+// Streaming a hosted file in and out (#5364)
+// ---------------------------------------------------------------------------
+
+/// The largest `conanmanifest.txt` read into memory for the revision
+/// admission (#4329, #5364). A manifest lists one `path: md5` line per file of
+/// the revision, so even a recipe with tens of thousands of exported files
+/// stays far below this; every other Conan file is never held on the heap.
+const CONAN_MANIFEST_MAX_BYTES: i64 = 16 * 1024 * 1024;
+
+/// A stored Conan file a download route is about to serve.
+struct StoredConanFile<'a> {
+    artifact_id: uuid::Uuid,
+    storage_key: &'a str,
+    size_bytes: i64,
+    checksum_sha256: &'a str,
+    file_path: &'a str,
+    /// `(name, version)` of the recipe, for the scan gate's identity.
+    reference: (&'a str, &'a str),
+}
+
+/// Serve a stored Conan file as a stream (#5364).
+///
+/// `conan_package.tgz` files are often hundreds of MB, and this read the
+/// whole object into memory before the response started, so a burst of
+/// parallel `conan install` jobs got the backend OOMKilled. The body is now
+/// the storage backend's own stream. A scannable file of a Remote that scans
+/// on proxy still goes through the #4514 gate ([`proxy_helpers::open_stored_row`],
+/// which reads it into memory up to the scan cap, exactly as before); every
+/// other file streams.
+async fn serve_stored_conan_file(
+    state: &SharedState,
+    repo: &RepoInfo,
+    storage: &dyn crate::storage::StorageBackend,
+    file: StoredConanFile<'_>,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let ct = content_type_for_conan_file(file.file_path);
+    let opened = if conan_file_serve_key(file.file_path).scannable {
+        let filename = file.file_path.rsplit('/').next().unwrap_or(file.file_path);
+        let (name, version) = file.reference;
+        proxy_helpers::open_stored_row(
+            state,
+            storage,
+            &proxy_helpers::StoredRow {
+                repo,
+                filename,
+                storage_key: file.storage_key,
+                size_bytes: file.size_bytes,
+            },
             ConanArchive {
-                reference: Some((name.clone(), version.clone())),
+                reference: Some((name.to_string(), version.to_string())),
             },
         )
         .await?
     } else {
-        None
+        proxy_helpers::StoredRowBody {
+            body: storage
+                .get_stream(file.storage_key)
+                .await
+                .map_err(map_storage_err)?,
+            scan: None,
+        }
     };
 
-    // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download(&state.db, file.artifact_id, ctx).await;
 
     Ok(proxy_helpers::StoredRowBody::stamp(
-        scan,
+        opened.scan,
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, ct)
-            .header(CONTENT_LENGTH, content.len().to_string())
-            .header("X-Checksum-SHA256", &artifact.checksum_sha256)
-            .body(Body::from(content))
+            .header(CONTENT_LENGTH, file.size_bytes.to_string())
+            .header("X-Checksum-SHA256", file.checksum_sha256)
+            .body(Body::from_stream(opened.body))
             .unwrap(),
     ))
+}
+
+/// A Conan file upload spooled off the heap (#5364): to local scratch, or to
+/// a staging object on the repository's own backend, with its SHA-256
+/// computed over exactly the bytes staged. Those bytes are what
+/// [`proxy_helpers::put_staged_body`] later writes to the file's key, so the
+/// checksum recorded on the row always describes the stored object, and
+/// nothing reaches the final key before the upload's checks pass.
+struct StagedConanFile {
+    staged: super::repositories::GenericStagedBody,
+    digests: crate::services::artifact_service::ContentDigests,
+    /// The bytes of a `conanmanifest.txt`, which the revision admission
+    /// parses (#4329); `None` for every other file.
+    manifest: Option<Bytes>,
+}
+
+impl StagedConanFile {
+    fn size_bytes(&self) -> i64 {
+        self.staged.size_bytes()
+    }
+
+    /// The body the revision admission reads: the manifest's bytes, or
+    /// nothing for any other file (the admission only parses the manifest).
+    fn admission_body(&self) -> &[u8] {
+        self.manifest.as_deref().unwrap_or_default()
+    }
+}
+
+/// Stage a Conan file upload's body (#5364). It used to arrive through the
+/// buffered `UploadBody` extractor, so every upload held the whole file on
+/// the heap, however large the package archive.
+async fn stage_conan_file(
+    state: &SharedState,
+    repo: &RepoInfo,
+    headers: &HeaderMap,
+    file_path: &str,
+    body: Body,
+) -> Result<StagedConanFile, Response> {
+    let (staged, digests) = super::repositories::GenericStagedBody::stage_for_repo(
+        state,
+        repo,
+        body.into_data_stream(),
+    )
+    .await?;
+    // A body shorter (or longer) than its `Content-Length` is refused as
+    // incomplete (408) and never stored, as the buffered extractor refused it.
+    if let Some(expected) = super::upload_body::declared_content_length(headers) {
+        let received = staged.size_bytes().max(0) as u64;
+        if received != expected {
+            return Err(super::upload_body::UploadBodyError::Incomplete {
+                received,
+                expected: Some(expected),
+            }
+            .into_response());
+        }
+    }
+    let manifest = if file_path.trim_start_matches('/') == CONAN_MANIFEST_FILE {
+        if staged.size_bytes() > CONAN_MANIFEST_MAX_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "{CONAN_MANIFEST_FILE} exceeds the maximum of {CONAN_MANIFEST_MAX_BYTES} bytes"
+                ),
+            )
+                .into_response());
+        }
+        let storage = state
+            .storage_for_repo(&repo.storage_location())
+            .map_err(|e| e.into_response())?;
+        Some(
+            staged
+                .read_all(storage.as_ref())
+                .await
+                .map_err(map_storage_err)?,
+        )
+    } else {
+        None
+    };
+    Ok(StagedConanFile {
+        staged,
+        digests,
+        manifest,
+    })
+}
+
+/// Write a staged Conan file to `storage_key` (#5364), with the quota
+/// preflight and cross-repository write guard the buffered write ran.
+async fn put_staged_conan_file(
+    state: &SharedState,
+    repo: &RepoInfo,
+    artifact_path: &str,
+    storage_key: &str,
+    file: StagedConanFile,
+) -> Result<(), Response> {
+    proxy_helpers::put_staged_body(
+        state,
+        repo,
+        super::publish_quota::PublishAt::Path(artifact_path),
+        storage_key,
+        file.staged,
+        &file.digests,
+    )
+    .await
+    .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -2219,7 +2395,7 @@ async fn recipe_file_upload(
         String,
     )>,
     headers: HeaderMap,
-    UploadBody(body): UploadBody,
+    body: Body,
 ) -> Result<Response, Response> {
     // Reject path segments that exceed the filesystem NAME_MAX before any
     // DB, auth, or storage-backend call, so deeply-nested or fuzzing-style
@@ -2260,12 +2436,10 @@ async fn recipe_file_upload(
         &recipe_storage_path(&name, &version, &user, &channel, &revision, &file_path),
     );
 
-    // Compute SHA-256
-    let mut hasher = Sha256::new();
-    hasher.update(&body);
-    let checksum_sha256 = format!("{:x}", hasher.finalize());
-
-    let size_bytes = body.len() as i64;
+    // Spool the body off the heap, hashing it on the way (#5364).
+    let staged = stage_conan_file(&state, &repo, &headers, &file_path, body).await?;
+    let checksum_sha256 = staged.digests.sha256.clone();
+    let size_bytes = staged.size_bytes();
     let ct = content_type_for_conan_file(&file_path);
 
     // #4329: a recipe revision is published by its manifest.
@@ -2278,7 +2452,14 @@ async fn recipe_file_upload(
         package: None,
     };
     let is_manifest = file_path.trim_start_matches('/') == CONAN_MANIFEST_FILE;
-    let pending = conan_upload_admission(&state.db, repo.id, &rev, &file_path, &body).await?;
+    let pending = conan_upload_admission(
+        &state.db,
+        repo.id,
+        &rev,
+        &file_path,
+        staged.admission_body(),
+    )
+    .await?;
 
     // Refuse an over-quota upload before the previous file at this path is
     // retired or any bytes are written (#4422).
@@ -2325,16 +2506,9 @@ async fn recipe_file_upload(
     .await
     .map_err(|e| e.into_response())?;
 
-    // Store the file
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body.clone())
-        .await
-        .map_err(map_storage_err)?;
+    // Store the file: the staged bytes, streamed or copied server-side, behind
+    // the cross-repository write guard (#5364).
+    put_staged_conan_file(&state, &repo, &artifact_path, &storage_key, staged).await?;
 
     // Insert the artifact record and its metadata together; the manifest
     // publishes the revision (#4329).
@@ -2385,6 +2559,7 @@ async fn recipe_file_upload(
         crate::services::package_service::register_published_package_with_metadata(
             &state.db,
             &state.event_bus,
+            crate::services::package_service::PublishedArtifact::new(artifact_id, user_id),
             repo.id,
             &conan_catalog_name(&name, &user, &channel),
             &version,
@@ -3380,7 +3555,14 @@ async fn package_file_download(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
+    .map_err(crate::api::handlers::db_err)?;
+    // #6433: a proxy-cache row is served only after its cache sidecar is
+    // checked: one nothing vouches for is no row (a Remote resolves it through
+    // its proxy path below), a held or refused one is the gate's answer.
+    let artifact = proxy_helpers::vouched_row(&state, repo.id, artifact, |a| {
+        proxy_helpers::ServedRowRef::new(&a.storage_key, Some(a.size_bytes))
+    })
+    .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "File not found").into_response());
 
     let artifact = match artifact {
@@ -3512,43 +3694,21 @@ async fn package_file_download(
         .await
         .map_err(|e| e.into_response())?;
 
-    let content = storage
-        .get(&artifact.storage_key)
-        .await
-        .map_err(map_storage_err)?;
-
-    let ct = content_type_for_conan_file(&file_path);
-    // #4514: a row a scanning Remote holds goes through the scan gate, for
-    // the same files a proxied pull would be gated on.
-    let scan = if conan_file_serve_key(&file_path).scannable {
-        let filename = file_path.rsplit('/').next().unwrap_or(&file_path);
-        proxy_helpers::gate_stored_content(
-            &state,
-            &repo,
-            filename,
-            &content,
-            ConanArchive {
-                reference: Some((name.clone(), version.clone())),
-            },
-        )
-        .await?
-    } else {
-        None
-    };
-
-    // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
-
-    Ok(proxy_helpers::StoredRowBody::stamp(
-        scan,
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, ct)
-            .header(CONTENT_LENGTH, content.len().to_string())
-            .header("X-Checksum-SHA256", &artifact.checksum_sha256)
-            .body(Body::from(content))
-            .unwrap(),
-    ))
+    serve_stored_conan_file(
+        &state,
+        &repo,
+        storage.as_ref(),
+        StoredConanFile {
+            artifact_id: artifact.id,
+            storage_key: &artifact.storage_key,
+            size_bytes: artifact.size_bytes,
+            checksum_sha256: &artifact.checksum_sha256,
+            file_path: &file_path,
+            reference: (&name, &version),
+        },
+        &ctx,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -3571,7 +3731,7 @@ async fn package_file_upload(
         String,
     )>,
     headers: HeaderMap,
-    UploadBody(body): UploadBody,
+    body: Body,
 ) -> Result<Response, Response> {
     // Reject excessively long path segments up front (before any DB, auth,
     // or storage-backend call) so the storage backend and DB never see paths
@@ -3623,12 +3783,10 @@ async fn package_file_upload(
         ),
     );
 
-    // Compute SHA-256
-    let mut hasher = Sha256::new();
-    hasher.update(&body);
-    let checksum_sha256 = format!("{:x}", hasher.finalize());
-
-    let size_bytes = body.len() as i64;
+    // Spool the body off the heap, hashing it on the way (#5364).
+    let staged = stage_conan_file(&state, &repo, &headers, &file_path, body).await?;
+    let checksum_sha256 = staged.digests.sha256.clone();
+    let size_bytes = staged.size_bytes();
     let ct = content_type_for_conan_file(&file_path);
 
     // #4329: a package revision is published by its manifest, which needs
@@ -3642,7 +3800,14 @@ async fn package_file_upload(
         package: Some((&package_id, &pkg_revision)),
     };
     let is_manifest = file_path.trim_start_matches('/') == CONAN_MANIFEST_FILE;
-    let pending = conan_upload_admission(&state.db, repo.id, &rev, &file_path, &body).await?;
+    let pending = conan_upload_admission(
+        &state.db,
+        repo.id,
+        &rev,
+        &file_path,
+        staged.admission_body(),
+    )
+    .await?;
 
     // Refuse an over-quota upload before the previous file at this path is
     // retired or any bytes are written (#4422).
@@ -3688,16 +3853,9 @@ async fn package_file_upload(
     .await
     .map_err(|e| e.into_response())?;
 
-    // Store the file
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body.clone())
-        .await
-        .map_err(map_storage_err)?;
+    // Store the file: the staged bytes, streamed or copied server-side, behind
+    // the cross-repository write guard (#5364).
+    put_staged_conan_file(&state, &repo, &artifact_path, &storage_key, staged).await?;
 
     let metadata = build_package_metadata(
         &name,
@@ -3829,12 +3987,14 @@ impl RemoveTarget<'_> {
 
 /// Soft-delete every artifact `target` covers in one statement, returning how
 /// many were removed. The rows go the way every other delete path sends them
-/// (`is_deleted = true`), so storage GC reclaims their bytes.
+/// (`is_deleted = true`), so storage GC reclaims their bytes, and get the
+/// per-artifact delete's peer, audit, event and search steps (#6489).
 async fn soft_delete_conan_artifacts(
-    db: &PgPool,
+    state: &SharedState,
     repository_id: uuid::Uuid,
     target: &RemoveTarget<'_>,
 ) -> Result<u64, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         r#"
         UPDATE artifacts SET is_deleted = true, updated_at = NOW()
@@ -3865,8 +4025,16 @@ async fn soft_delete_conan_artifacts(
     .bind(target.packages_only || target.package_id.is_some())
     .bind(target.package_id)
     .bind(target.pkg_revision)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    if result.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let deleted_at =
+        crate::services::lifecycle_service::owe_fanout_in_tx(&mut tx, repository_id).await?;
+    tx.commit().await?;
+    crate::services::lifecycle_service::finish_bulk_delete(state, repository_id, deleted_at).await;
     Ok(result.rows_affected())
 }
 
@@ -3914,7 +4082,7 @@ async fn conan_remove(
             .into_response());
     }
 
-    let removed = soft_delete_conan_artifacts(&state.db, repo.id, &target)
+    let removed = soft_delete_conan_artifacts(state, repo.id, &target)
         .await
         .map_err(map_db_err)?;
     if removed == 0 {
@@ -5292,7 +5460,7 @@ mod tests {
         /// running). All DB-backed tests start with
         /// `let Some(pool) = try_pool().await else { return; };` so the suite
         /// is a no-op in environments without Postgres.
-        pub async fn try_pool() -> Option<PgPool> {
+        pub(crate) async fn try_pool() -> Option<PgPool> {
             // Skip only when no DB is configured/reachable AND not required; a
             // connect failure under AK_TESTS_REQUIRE_DB panics (no fiction-green,
             // #2924).
@@ -5305,6 +5473,11 @@ mod tests {
 
         fn test_config(storage_path: &str) -> Config {
             Config {
+                scan_worker_enabled: true,
+                scan_queue_enabled: false,
+                scan_worker_concurrency: None,
+                scan_worker_trivy_adapter_url: None,
+                scan_rescan_max_per_day: 0,
                 database_url: std::env::var("DATABASE_URL").unwrap_or_default(),
                 bind_address: "127.0.0.1:0".into(),
                 log_level: "error".into(),
@@ -5331,6 +5504,7 @@ mod tests {
                 trivy_url: None,
                 trivy_adapter_url: None,
                 incus_scanner_enabled: true,
+                trivy_ignore_embedded_pom_declarations: false,
                 openscap_url: None,
                 openscap_profile: "standard".into(),
                 opensearch_url: None,
@@ -5381,12 +5555,18 @@ mod tests {
                 totp_policy: None,
                 api_token_expiry_policy: None,
                 max_upload_size_bytes: 10_737_418_240,
+                quotas: Default::default(),
                 metrics_port: None,
                 grpc_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 metrics_bind_ip: crate::config::DEFAULT_LISTENER_BIND_IP,
                 database_max_connections: 20,
                 database_min_connections: 5,
                 database_acquire_timeout_secs: 30,
+                database_request_acquire_wait_ms: None,
+                database_probe_connections: 1,
+                database_request_concurrency: None,
+                database_request_credentialed_reserve_percent: 25,
+                database_request_client_share_percent: 25,
                 database_idle_timeout_secs: 600,
                 database_max_lifetime_secs: 1800,
                 database_tcp_keepalives: true,
@@ -5508,7 +5688,7 @@ mod tests {
         /// Insert a test user with a bcrypt-hashed password (cost=4 for speed).
         /// Returns `(user_id, username, password)`. Username is UUID-suffixed
         /// so parallel tests on the same DB do not collide.
-        pub async fn create_user(pool: &PgPool) -> (Uuid, String, String) {
+        pub(crate) async fn create_user(pool: &PgPool) -> (Uuid, String, String) {
             let id = Uuid::new_v4();
             let username = format!("conan-test-u-{}", id);
             let password = "conan-test-pw".to_string();
@@ -5538,7 +5718,10 @@ mod tests {
         /// Insert a test Conan repository. Returns `(repo_id, repo_key, storage_dir)`.
         /// `repo_type` is `"local"` | `"remote"` | `"virtual"`. The repo key is
         /// UUID-suffixed so parallel tests on the same DB do not collide.
-        pub async fn create_conan_repo(pool: &PgPool, repo_type: &str) -> (Uuid, String, PathBuf) {
+        pub(crate) async fn create_conan_repo(
+            pool: &PgPool,
+            repo_type: &str,
+        ) -> (Uuid, String, PathBuf) {
             let id = Uuid::new_v4();
             let key = format!("conan-test-{}", id);
             let storage_dir = std::env::temp_dir().join(format!("conan-test-{}", id));
@@ -5629,7 +5812,7 @@ mod tests {
         }
 
         /// Dispatch a request through the router and collect the full body.
-        pub async fn send(app: Router, req: Request<Body>) -> (StatusCode, Bytes) {
+        pub(crate) async fn send(app: Router, req: Request<Body>) -> (StatusCode, Bytes) {
             let resp = app.oneshot(req).await.expect("router oneshot failed");
             let status = resp.status();
             let body = to_bytes(resp.into_body(), 16 * 1024 * 1024)
@@ -5644,7 +5827,7 @@ mod tests {
 
         /// PUT a recipe file through the router and return the status code.
         #[allow(clippy::too_many_arguments)]
-        pub async fn upload_recipe_file(
+        pub(crate) async fn upload_recipe_file(
             state: &SharedState,
             auth: &AuthExtension,
             repo_key: &str,
@@ -5673,7 +5856,7 @@ mod tests {
 
         /// PUT a package file through the router and return the status code.
         #[allow(clippy::too_many_arguments)]
-        pub async fn upload_package_file(
+        pub(crate) async fn upload_package_file(
             state: &SharedState,
             auth: &AuthExtension,
             repo_key: &str,
@@ -5719,7 +5902,7 @@ mod tests {
         // ------------------------------------------------------------------
 
         #[allow(clippy::too_many_arguments)]
-        pub async fn seed_recipe_row(
+        pub(crate) async fn seed_recipe_row(
             pool: &PgPool,
             repo_id: Uuid,
             name: &str,
@@ -5800,7 +5983,7 @@ mod tests {
         }
 
         #[allow(clippy::too_many_arguments)]
-        pub async fn seed_package_row(
+        pub(crate) async fn seed_package_row(
             pool: &PgPool,
             repo_id: Uuid,
             name: &str,
@@ -5917,7 +6100,7 @@ mod tests {
 
         /// Delete all test rows in FK-order: artifact_metadata → artifacts →
         /// repositories → users.
-        pub async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
+        pub(crate) async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
             let _ = sqlx::query(
                 "DELETE FROM artifact_metadata WHERE artifact_id IN \
                  (SELECT id FROM artifacts WHERE repository_id = $1)",
@@ -5962,7 +6145,7 @@ mod tests {
         impl TestFixture {
             /// Create a full test environment: pool, user, repo, state, auth.
             /// Returns `None` when `DATABASE_URL` is absent (the test skips).
-            pub async fn setup(repo_type: &str) -> Option<Self> {
+            pub(crate) async fn setup(repo_type: &str) -> Option<Self> {
                 let pool = try_pool().await?;
                 let (user_id, username, _pw) = create_user(&pool).await;
                 let (repo_id, repo_key, storage_dir) = create_conan_repo(&pool, repo_type).await;
@@ -5981,7 +6164,7 @@ mod tests {
             }
 
             /// Clean up all test data and remove the storage directory.
-            pub async fn teardown(&self) {
+            pub(crate) async fn teardown(&self) {
                 cleanup(&self.pool, self.repo_id, self.user_id).await;
                 let _ = std::fs::remove_dir_all(&self.storage_dir);
             }
@@ -5992,7 +6175,7 @@ mod tests {
             }
 
             /// Shorthand: GET request with basic auth, returns (status, body).
-            pub async fn get(&self, uri: String) -> (StatusCode, Bytes) {
+            pub(crate) async fn get(&self, uri: String) -> (StatusCode, Bytes) {
                 let app = self.router();
                 let req = Request::builder()
                     .method("GET")
@@ -6873,6 +7056,53 @@ mod tests {
             );
 
             f.teardown().await;
+        }
+
+        /// #6501: `conan list "name/*"` and `conan list name/version` send the
+        /// reference, not the bare name, and found nothing on a hosted repo
+        #[tokio::test]
+        async fn search_matches_the_reference_pattern_6501() {
+            let Some(f) = TestFixture::setup("local").await else {
+                return;
+            };
+
+            let _ = seed_recipe_row(
+                &f.pool,
+                f.repo_id,
+                "t17lib",
+                "0.1.0",
+                "_",
+                "_",
+                "rev1",
+                "conanfile.py",
+            )
+            .await;
+
+            let mut found = Vec::new();
+            for q in [
+                "t17lib/*",
+                "t17lib/0.1.0",
+                "t17lib/0.1.0@_/_",
+                "t17lib*",
+                "other/*",
+            ] {
+                let (status, body) = f
+                    .get(format!(
+                        "/{}/v2/conans/search?q={}",
+                        f.repo_key,
+                        q.replace('*', "%2A")
+                    ))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "q={q}");
+                found.push((q, parse_search_results(&body).await));
+            }
+            f.teardown().await;
+
+            let hit = vec!["t17lib/0.1.0@_/_".to_string()];
+            for (q, results) in &found[..4] {
+                assert_eq!(results, &hit, "q={q} must find the hosted recipe");
+            }
+            assert!(found[4].1.is_empty(), "control: another name finds nothing");
         }
     }
 
@@ -11654,6 +11884,70 @@ mod remove_4333 {
         .unwrap()
     }
 
+    /// #6489: a `conan remove` runs the per-artifact delete's remaining
+    /// steps, one `ARTIFACT_DELETED` audit row per removed row, and leaves no
+    /// pending fan-out behind
+    #[tokio::test]
+    async fn remove_recipe_revision_audits_each_removed_row_6489() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repo_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        let app = router_with_auth(state.clone(), auth.clone());
+        let (status, body) = send(
+            app,
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        // A second remove matches nothing and must owe no fan-out
+        let (again, _) = send(
+            router_with_auth(state, auth),
+            delete(format!("/{repo_key}/v2/conans/rmme/1.0/_/_/revisions/rrA")),
+        )
+        .await;
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log \
+             WHERE action = 'ARTIFACT_DELETED' AND resource_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lifecycle_sweep_fanouts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let live = live_rows(&pool, repo_id).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(live, 0, "the recipe revision and its binaries are removed");
+        assert_eq!(again, StatusCode::NOT_FOUND);
+        assert!(!ids.is_empty());
+        assert_eq!(
+            audited,
+            ids.len() as i64,
+            "one ARTIFACT_DELETED row per removed row"
+        );
+        assert_eq!(pending, 0, "the fan-out finished");
+    }
+
     #[tokio::test]
     async fn remove_package_revision_then_recipe_revision() {
         let Some(pool) = try_pool().await else {
@@ -12719,6 +13013,7 @@ mod serve_key_4365_tests {
 /// Archives with two entries at one path (see `services::archive_entry_paths`):
 /// the format's reader takes the first copy and the scan extractor keeps the
 /// last, so the gate establishes no identity for them.
+#[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod duplicate_entry_tests {
     use super::*;
@@ -12752,5 +13047,305 @@ mod duplicate_entry_tests {
             check(&single).1,
             ProxyScanIdentity::Established(_)
         ));
+    }
+}
+
+/// #5364: hosted Conan file uploads and downloads stream instead of holding
+/// the whole file on the heap.
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod streaming_5364 {
+    use super::tests::test_helpers::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const RREV: &str = "5364rrev";
+    const PID: &str = "5364pid";
+    const PREV: &str = "5364prev";
+    /// Served in chunks of this size, the way an object store answers.
+    const CHUNK: usize = 64 * 1024;
+
+    /// A cloud backend that records how each object was written and read: a
+    /// buffered `put` / `get` holds the whole object in memory at once, a
+    /// `put_stream` / `get_stream` moves it chunk by chunk.
+    #[derive(Default)]
+    struct StreamObservingStorage {
+        objects: Mutex<HashMap<String, Bytes>>,
+        buffered_puts: AtomicUsize,
+        buffered_gets: AtomicUsize,
+        streamed_puts: AtomicUsize,
+        streamed_gets: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for StreamObservingStorage {
+        async fn put(&self, key: &str, content: Bytes) -> crate::error::Result<()> {
+            self.buffered_puts.fetch_add(1, Ordering::SeqCst);
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), content);
+            Ok(())
+        }
+        async fn get(&self, key: &str) -> crate::error::Result<Bytes> {
+            self.buffered_gets.fetch_add(1, Ordering::SeqCst);
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| crate::error::AppError::NotFound(key.to_string()))
+        }
+        async fn get_stream(
+            &self,
+            key: &str,
+        ) -> crate::error::Result<futures::stream::BoxStream<'static, crate::error::Result<Bytes>>>
+        {
+            use futures::StreamExt;
+            self.streamed_gets.fetch_add(1, Ordering::SeqCst);
+            let object = self
+                .objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| crate::error::AppError::NotFound(key.to_string()))?;
+            let chunks: Vec<crate::error::Result<Bytes>> = (0..object.len())
+                .step_by(CHUNK)
+                .map(|at| Ok(object.slice(at..(at + CHUNK).min(object.len()))))
+                .collect();
+            Ok(futures::stream::iter(chunks).boxed())
+        }
+        async fn exists(&self, key: &str) -> crate::error::Result<bool> {
+            Ok(self.objects.lock().unwrap().contains_key(key))
+        }
+        async fn delete(&self, key: &str) -> crate::error::Result<()> {
+            self.objects.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn copy(&self, source: &str, dest: &str) -> crate::error::Result<()> {
+            let mut objects = self.objects.lock().unwrap();
+            let object = objects
+                .get(source)
+                .cloned()
+                .ok_or_else(|| crate::error::AppError::NotFound(source.to_string()))?;
+            objects.insert(dest.to_string(), object);
+            Ok(())
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            mut stream: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            use futures::StreamExt;
+            self.streamed_puts.fetch_add(1, Ordering::SeqCst);
+            let mut object = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                object.extend_from_slice(&chunk?);
+            }
+            let result = crate::storage::PutStreamResult {
+                checksum_sha256: format!("{:x}", Sha256::digest(&object)),
+                bytes_written: object.len() as u64,
+            };
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), Bytes::from(object));
+            Ok(result)
+        }
+        fn supports_streamed_assembly(&self) -> bool {
+            true
+        }
+    }
+
+    /// A package archive spanning many of the backend's chunks (kept under
+    /// the test router's default 2 MiB body limit, so the buffered extractor
+    /// on `main` accepts it and the assertions below are what refuse it).
+    fn large_package() -> Vec<u8> {
+        (0..3 * 512 * 1024 + 17)
+            .map(|i: usize| (i % 251) as u8)
+            .collect()
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test exempt — collecting a response body in an
+    // assertion is not an artifact path (#1608).
+    async fn download(state: &crate::api::SharedState, uri: String) -> (StatusCode, Bytes, String) {
+        use tower::ServiceExt;
+        let response = router_anon(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("router oneshot");
+        let status = response.status();
+        let checksum = response
+            .headers()
+            .get("X-Checksum-SHA256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("collect body");
+        (status, body, checksum)
+    }
+
+    /// Before the fix both routes took the body through the buffered
+    /// `UploadBody` extractor and wrote it with `storage.put`, and both
+    /// download routes read the object with `storage.get` before the response
+    /// started, so a large `conan_package.tgz` sat in memory whole on the way
+    /// in and again on every download: a burst of parallel `conan install`
+    /// jobs OOMKilled the backend. Every write and read of the file must now
+    /// go through the backend's streaming calls, and the row's checksum must
+    /// still describe exactly the stored bytes.
+    #[tokio::test]
+    async fn hosted_file_upload_and_download_stream_5364() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, username, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("move repository onto the observing backend");
+        let observed = Arc::new(StreamObservingStorage::default());
+        let mut backends: HashMap<String, Arc<dyn crate::storage::StorageBackend>> = HashMap::new();
+        backends.insert("s3".to_string(), observed.clone());
+        let base = build_state(pool.clone(), dir.to_str().unwrap());
+        let mut next = (*base).clone();
+        next.storage_registry = Arc::new(crate::storage::StorageRegistry::new(
+            backends,
+            "s3".to_string(),
+        ));
+        let state: crate::api::SharedState = Arc::new(next);
+        let auth = make_auth(user_id, &username);
+
+        let package = large_package();
+        let mut statuses = Vec::new();
+        for (file, body) in [
+            ("conanfile.py", sample_conanfile_py().to_vec()),
+            ("conanmanifest.txt", sample_conanmanifest_txt().to_vec()),
+        ] {
+            let status = upload_recipe_file(
+                &state, &auth, &repo_key, "big5364", "1.0", "_", "_", RREV, file, &body,
+            )
+            .await;
+            statuses.push((format!("recipe {file}"), status));
+        }
+        for (file, body) in [
+            ("conan_package.tgz", package.clone()),
+            ("conaninfo.txt", sample_conaninfo_txt().to_vec()),
+            ("conanmanifest.txt", b"1700000000\nlib/a.txt: 00\n".to_vec()),
+        ] {
+            let status = upload_package_file(
+                &state, &auth, &repo_key, "big5364", "1.0", "_", "_", RREV, PID, PREV, file, &body,
+            )
+            .await;
+            statuses.push((format!("package {file}"), status));
+        }
+        let uploads_buffered = observed.buffered_puts.load(Ordering::SeqCst);
+        // The two manifests are read back for the revision admission; nothing
+        // else is.
+        let upload_reads = observed.buffered_gets.load(Ordering::SeqCst);
+
+        let (package_status, package_body, package_checksum) = download(
+            &state,
+            format!(
+                "/{repo_key}/v2/conans/big5364/1.0/_/_/revisions/{RREV}/packages/{PID}/revisions/{PREV}/files/conan_package.tgz"
+            ),
+        )
+        .await;
+        let (recipe_status, recipe_body, _) = download(
+            &state,
+            format!("/{repo_key}/v2/conans/big5364/1.0/_/_/revisions/{RREV}/files/conanfile.py"),
+        )
+        .await;
+        let stored_checksum: Option<String> = sqlx::query_scalar(
+            "SELECT checksum_sha256 FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false AND path LIKE '%conan_package.tgz'",
+        )
+        .bind(repo_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("package row");
+
+        tdh::cleanup_member_repo(&pool, repo_id, &dir).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        for (what, status) in statuses {
+            assert_eq!(status, StatusCode::CREATED, "{what}");
+        }
+        assert_eq!(
+            uploads_buffered, 0,
+            "a Conan file upload must reach storage through put_stream/copy, never a buffered put"
+        );
+        assert!(observed.streamed_puts.load(Ordering::SeqCst) >= 5);
+        assert_eq!(package_status, StatusCode::OK);
+        assert_eq!(recipe_status, StatusCode::OK);
+        assert_eq!(package_body.as_ref(), package.as_slice());
+        assert_eq!(recipe_body.as_ref(), sample_conanfile_py());
+        let want = format!("{:x}", Sha256::digest(&package));
+        assert_eq!(package_checksum, want, "served checksum");
+        assert_eq!(
+            stored_checksum.as_deref(),
+            Some(want.as_str()),
+            "row checksum"
+        );
+        assert_eq!(upload_reads, 2, "only the two manifests are read back");
+        assert_eq!(
+            observed.buffered_gets.load(Ordering::SeqCst) - upload_reads,
+            0,
+            "a hosted Conan download must stream the object, never read it whole"
+        );
+        assert_eq!(observed.streamed_gets.load(Ordering::SeqCst), 2);
+    }
+
+    /// The revision admission still reads a `conanmanifest.txt` (#4329), so
+    /// that file is the one read back into memory; an oversized one is
+    /// refused before anything reaches its key.
+    #[tokio::test]
+    async fn oversized_manifest_is_refused_413_5364() {
+        let Some(f) = TestFixture::setup("local").await else {
+            return;
+        };
+        let manifest = vec![b'a'; (super::CONAN_MANIFEST_MAX_BYTES + 1) as usize];
+        let status = upload_recipe_file(
+            &f.state,
+            &f.auth,
+            &f.repo_key,
+            "huge5364",
+            "1.0",
+            "_",
+            "_",
+            RREV,
+            "conanmanifest.txt",
+            &manifest,
+        )
+        .await;
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("count rows");
+        f.teardown().await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(rows, 0);
     }
 }

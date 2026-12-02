@@ -248,6 +248,46 @@ pub fn quarantine_until_from_release(
     release_date.unwrap_or(now) + Duration::minutes(config.duration_minutes)
 }
 
+/// Leave out of an npm packument the versions whose files the policy still
+/// holds (#5933), so a range resolves to a version it can download instead of
+/// stopping at the young version's 409.
+///
+/// A proxied file is held until its release time plus the window
+/// ([`quarantine_until_from_release`]), and a version's `time` entry is that
+/// release, so the same versions drop out here. A version without a readable
+/// `time` entry stays: nothing says it is young, and its tarball keeps its
+/// own hold. The rewrite is the Age Gate's (`apply_npm_packument_blocks`),
+/// which also moves `latest` back to the newest version left. Returns whether
+/// any version was left out.
+pub fn hide_held_npm_versions(
+    config: &QuarantineConfig,
+    packument: &mut serde_json::Value,
+    now: DateTime<Utc>,
+) -> bool {
+    use crate::services::age_gate_service::{
+        apply_npm_packument_blocks, collect_npm_packument_versions,
+    };
+    use crate::services::upstream_metadata::UpstreamMetadataCache;
+
+    if !should_quarantine(config) {
+        return false;
+    }
+    let times = UpstreamMetadataCache::parse_npm_publish_times(packument);
+    let held: std::collections::HashSet<String> = collect_npm_packument_versions(packument, &times)
+        .into_iter()
+        .filter_map(|(version, released)| {
+            released
+                .is_some_and(|r| now < quarantine_until_from_release(config, Some(r), now))
+                .then_some(version)
+        })
+        .collect();
+    if held.is_empty() {
+        return false;
+    }
+    apply_npm_packument_blocks(packument, &held);
+    true
+}
+
 /// Decide whether a download should be blocked based on quarantine state.
 ///
 /// Returns `Ok(())` if the download is allowed, or `Err` with a 409 Conflict
@@ -343,14 +383,19 @@ pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> (Option<bool>, O
     (enabled, duration)
 }
 
+/// The `QUARANTINE_ENABLED` default for repositories without their own setting.
+pub fn globally_enabled() -> bool {
+    matches!(
+        std::env::var("QUARANTINE_ENABLED").as_deref(),
+        Ok("true" | "1")
+    )
+}
+
 /// Resolve the effective quarantine config for a repository.
 ///
 /// Checks `repository_config` first, then falls back to env vars, then defaults.
 pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfig {
-    let global_enabled = matches!(
-        std::env::var("QUARANTINE_ENABLED").as_deref(),
-        Ok("true" | "1")
-    );
+    let global_enabled = globally_enabled();
     let global_duration: i64 = std::env::var("QUARANTINE_DURATION_MINUTES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -409,6 +454,14 @@ pub async fn set_quarantine(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(result.rows_affected() > 0)
+}
+
+/// The expiry of the upload hold `repository_id` asks for now, or `None` when
+/// its quarantine is off. For a writer that applies the hold in its own
+/// transaction (`index_time::settle_written_row`, #6525).
+pub async fn upload_hold_until(db: &PgPool, repository_id: Uuid) -> Option<DateTime<Utc>> {
+    let config = resolve_config(db, repository_id).await;
+    should_quarantine(&config).then(|| quarantine_until(&config, Utc::now()))
 }
 
 /// Apply the upload-time quarantine hold to a freshly-uploaded artifact.
@@ -592,6 +645,89 @@ pub async fn transition(
     Ok(())
 }
 
+/// The admin rejection of [`transition`], bound to the bytes the
+/// administrator saw (#5646), as [`quarantine_now_bound`] is: when an OCI tag
+/// moved to another image before the write, the old image's row is rejected
+/// (it must itself be quarantined, as for any rejection), never the new one.
+pub async fn reject_bound(
+    db: &PgPool,
+    artifact_id: Uuid,
+    reason: Option<&str>,
+    expected_digest: Option<&str>,
+) -> Result<HoldOutcome> {
+    let seen = hold_binding(db, artifact_id, expected_digest).await?;
+    let not_quarantined = || {
+        AppError::Conflict(
+            "Artifact is not in quarantined state; transition not allowed".to_string(),
+        )
+    };
+    bound_hold_write(
+        db,
+        artifact_id,
+        seen,
+        "rejected",
+        not_quarantined,
+        |id, seen| async move {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'rejected', quarantine_until = NULL, \
+             quarantine_reason = COALESCE($2, quarantine_reason) \
+             WHERE id = $1 AND quarantine_status = 'quarantined' \
+               AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
+            )
+            .bind(id)
+            .bind(reason)
+            .bind(seen)
+            .execute(db)
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| AppError::Database(e.to_string()))
+        },
+    )
+    .await
+}
+
+/// The admin release of [`transition`], bound to the bytes the administrator
+/// reviewed (#5766), as [`reject_bound`] is: `expected_digest`, or for an OCI
+/// manifest row the digest it names when read. When an OCI tag moved to
+/// another image before the write, the release lands on a row of the old
+/// digest (which must itself be quarantined), never on the tag row, so a
+/// release decided for D1 cannot clear a newer hold on D2.
+pub async fn release_bound(
+    db: &PgPool,
+    artifact_id: Uuid,
+    expected_digest: Option<&str>,
+) -> Result<HoldOutcome> {
+    let seen = hold_binding(db, artifact_id, expected_digest).await?;
+    let not_quarantined = || {
+        AppError::Conflict(
+            "Artifact is not in quarantined state; transition not allowed".to_string(),
+        )
+    };
+    bound_write(
+        db,
+        artifact_id,
+        seen,
+        "released",
+        false,
+        not_quarantined,
+        |id, seen| async move {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
+                 quarantine_reason = NULL, quarantine_source = NULL \
+                 WHERE id = $1 AND quarantine_status = 'quarantined' \
+                   AND ($2::text IS NULL OR checksum_sha256 = $2::bpchar)",
+            )
+            .bind(id)
+            .bind(seen)
+            .execute(db)
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| AppError::Database(e.to_string()))
+        },
+    )
+    .await
+}
+
 /// Release a scan-policy hold whose policy no longer refuses the artifact (#5153).
 ///
 /// A hold with `quarantine_source = 'scan_policy'` exists only because of the
@@ -606,13 +742,29 @@ pub async fn release_cleared_scan_policy_hold(
     actor: Option<Uuid>,
     released_by: &str,
 ) -> Result<bool> {
+    release_cleared_scan_policy_hold_bound(db, artifact_id, actor, released_by, None).await
+}
+
+/// [`release_cleared_scan_policy_hold`] only while the row still holds the
+/// bytes `seen` (sha256 hex) the policy was evaluated on (#5646), so a rescan
+/// of an OCI image whose tag moved meanwhile cannot release the new image's
+/// hold. `None` releases unbound.
+pub async fn release_cleared_scan_policy_hold_bound(
+    db: &PgPool,
+    artifact_id: Uuid,
+    actor: Option<Uuid>,
+    released_by: &str,
+    seen: Option<&str>,
+) -> Result<bool> {
     let released = sqlx::query(
         "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
              quarantine_reason = NULL, quarantine_source = NULL \
          WHERE id = $1 AND quarantine_status = 'quarantined' \
-           AND quarantine_until IS NULL AND quarantine_source = 'scan_policy'",
+           AND quarantine_until IS NULL AND quarantine_source = 'scan_policy' \
+           AND ($2::text IS NULL OR checksum_sha256 = $2::bpchar)",
     )
     .bind(artifact_id)
+    .bind(seen)
     .execute(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
@@ -660,37 +812,199 @@ pub async fn quarantine_now(
     artifact_id: Uuid,
     reason: Option<String>,
 ) -> Result<&'static str> {
+    Ok(quarantine_now_bound(db, artifact_id, reason, None)
+        .await?
+        .status)
+}
+
+/// What an administrator's hold did (#5646): the status written and, when
+/// the OCI tag it named moved to another image before the hold landed, the
+/// row of the old digest that took the hold instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldOutcome {
+    pub status: &'static str,
+    pub moved: Option<MovedHold>,
+}
+
+/// The hold landed on the image the tag named when it was read, not on the
+/// one it names now (#5646).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedHold {
+    /// The row of `held_digest` that carries the hold.
+    pub artifact_id: Uuid,
+    pub held_digest: String,
+    /// The digest the tag names now; it is not held by this action.
+    pub moved_to: String,
+}
+
+/// The sha256 hex a hold on `artifact_id` binds to (#5646): the operator's
+/// `expected_digest` (`sha256:<hex>`) when given, else the checksum of a live
+/// OCI manifest row as read now. `None` (no binding) for any other row.
+async fn hold_binding(
+    db: &PgPool,
+    artifact_id: Uuid,
+    expected_digest: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(expected) = expected_digest {
+        let hex = expected
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                AppError::Validation(
+                    "expected_digest must be a sha256 digest (sha256:<64 hex>)".to_string(),
+                )
+            })?;
+        return Ok(Some(hex.to_ascii_lowercase()));
+    }
+    crate::services::oci_manifests::manifest_checksum(db, artifact_id)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// Run a hold write `write(row_id, seen)` bound to the bytes `seen` (#5646).
+/// The write must match its row only while the row still holds `seen`. When
+/// it matched nothing because an OCI tag moved, it is run once more against a
+/// row of the old digest ([`hold_target`]), and the outcome says so. A write
+/// that matched nothing for any other reason answers `refused`.
+///
+/// [`hold_target`]: crate::services::oci_manifests::hold_target
+async fn bound_hold_write<F, Fut>(
+    db: &PgPool,
+    artifact_id: Uuid,
+    seen: Option<String>,
+    status: &'static str,
+    refused: impl Fn() -> AppError,
+    write: F,
+) -> Result<HoldOutcome>
+where
+    F: Fn(Uuid, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
+{
+    bound_write(db, artifact_id, seen, status, true, refused, write).await
+}
+
+/// [`bound_hold_write`], creating the old digest's row on a moved tag only
+/// when `create_old_row` (see [`hold_target_with`]).
+///
+/// [`hold_target_with`]: crate::services::oci_manifests::hold_target_with
+async fn bound_write<F, Fut>(
+    db: &PgPool,
+    artifact_id: Uuid,
+    seen: Option<String>,
+    status: &'static str,
+    create_old_row: bool,
+    refused: impl Fn() -> AppError,
+    write: F,
+) -> Result<HoldOutcome>
+where
+    F: Fn(Uuid, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
+{
+    if write(artifact_id, seen.clone()).await? > 0 {
+        return Ok(HoldOutcome {
+            status,
+            moved: None,
+        });
+    }
+    let Some(seen) = seen else {
+        return Err(refused());
+    };
+    use crate::services::oci_manifests::{hold_target_with, HoldTarget};
+    match hold_target_with(db, artifact_id, &seen, create_old_row)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+    {
+        HoldTarget::Same => Err(refused()),
+        HoldTarget::Gone {
+            held_digest,
+            moved_to,
+        } => Err(AppError::Conflict(format!(
+            "The tag moved to {moved_to} before the hold was applied, and {held_digest} has \
+             no row left to hold; nothing was changed"
+        ))),
+        HoldTarget::Moved {
+            artifact_id: target,
+            held_digest,
+            moved_to,
+        } => {
+            if write(target, Some(seen)).await? == 0 {
+                return Err(refused());
+            }
+            tracing::warn!(
+                %artifact_id,
+                held_artifact_id = %target,
+                %held_digest,
+                %moved_to,
+                status,
+                "OCI tag moved before the hold was applied; held the digest it named when read"
+            );
+            Ok(HoldOutcome {
+                status,
+                moved: Some(MovedHold {
+                    artifact_id: target,
+                    held_digest,
+                    moved_to,
+                }),
+            })
+        }
+    }
+}
+
+/// [`quarantine_now`] bound to the bytes the administrator saw (#5646):
+/// `expected_digest`, or for an OCI manifest row the digest it names when
+/// read. When an OCI tag moved to another image before the write, the old
+/// image is quarantined (through a row of its digest) and the new one is
+/// left alone; [`HoldOutcome::moved`] names both digests.
+pub async fn quarantine_now_bound(
+    db: &PgPool,
+    artifact_id: Uuid,
+    reason: Option<String>,
+    expected_digest: Option<&str>,
+) -> Result<HoldOutcome> {
     let Some((status, _until, _reason)) = fetch_quarantine_fields(db, artifact_id).await? else {
         return Err(AppError::NotFound(format!(
             "Artifact {artifact_id} not found"
         )));
     };
-    if !admin_quarantine_allowed(status.as_deref()) {
-        return Err(AppError::Conflict(
+    let rejected = || {
+        AppError::Conflict(
             "Artifact was rejected during security review; cannot re-quarantine".to_string(),
-        ));
+        )
+    };
+    if !admin_quarantine_allowed(status.as_deref()) {
+        return Err(rejected());
     }
     let reason = reason.unwrap_or_else(|| "Quarantined by administrator".to_string());
+    let seen = hold_binding(db, artifact_id, expected_digest).await?;
     // Re-check `rejected` in the statement as well: the read above and this write
     // are not atomic, so a concurrent admin reject must not be downgraded.
-    let result = sqlx::query(
-        "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
-         quarantine_reason = $2, quarantine_source = 'admin' \
-         WHERE id = $1 AND is_deleted = false \
-           AND quarantine_status IS DISTINCT FROM 'rejected'",
+    bound_hold_write(
+        db,
+        artifact_id,
+        seen,
+        "quarantined",
+        rejected,
+        |id, seen| {
+            let reason = reason.clone();
+            async move {
+                sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
+                 quarantine_reason = $2, quarantine_source = 'admin' \
+                 WHERE id = $1 AND is_deleted = false \
+                   AND quarantine_status IS DISTINCT FROM 'rejected' \
+                   AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
+            )
+            .bind(id)
+            .bind(reason)
+            .bind(seen)
+            .execute(db)
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| AppError::Database(e.to_string()))
+            }
+        },
     )
-    .bind(artifact_id)
-    .bind(reason)
-    .execute(db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    if result.rows_affected() == 0 {
-        return Err(AppError::Conflict(
-            "Artifact was rejected during security review; cannot re-quarantine".to_string(),
-        ));
-    }
-    Ok("quarantined")
 }
 
 /// Fetch the raw `(quarantine_status, quarantine_until, quarantine_reason)`
@@ -925,6 +1239,19 @@ async fn scan_policy_applies(db: &PgPool, repository_id: Uuid) -> Result<bool> {
         .map_err(|e| AppError::Database(e.to_string()))
 }
 
+/// Whether an enabled scan policy applies to `repository_id`, read now on
+/// `conn` with no cache: for a decision written into stored state (the conda
+/// shard store's first-listing stamp, #6525) rather than one a TTL bounds.
+pub async fn scan_policy_applies_on(
+    conn: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(SCAN_POLICY_APPLIES_SQL)
+        .bind(repository_id)
+        .fetch_one(conn)
+        .await
+}
+
 const SCAN_POLICY_APPLIES_SQL: &str = "SELECT EXISTS (SELECT 1 FROM scan_policies \
       WHERE is_enabled AND (repository_id = $1 OR repository_id IS NULL))";
 
@@ -1106,6 +1433,41 @@ fn listing_policy_presence_cache() -> &'static moka::future::Cache<Uuid, bool> {
 pub fn invalidate_listing_decisions() {
     listing_decision_cache().invalidate_all();
     listing_policy_presence_cache().invalidate_all();
+    LISTING_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Bumped by every [`invalidate_listing_decisions`].
+static LISTING_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an enabled scan policy applies to `repository_id`, cached for
+/// [`LISTING_POLICY_PRESENCE_TTL`] when `cached`.
+async fn listing_policy_applies(db: &PgPool, repository_id: Uuid, cached: bool) -> Result<bool> {
+    let presence = listing_policy_presence_cache();
+    if cached {
+        if let Some(v) = presence.get(&repository_id).await {
+            return Ok(v);
+        }
+    }
+    let v = scan_policy_applies(db, repository_id).await?;
+    presence.insert(repository_id, v).await;
+    Ok(v)
+}
+
+/// The epoch a generated index of `repository_id` that went through
+/// [`listing_refusals`] stays valid for, for a cache keyed on the index's
+/// catalog revision (conda's revision cache, #4978 item 6): `None` when no
+/// enabled scan policy applies to the repository, so its listing decisions
+/// are the quarantine fields alone and move with the catalog; otherwise a
+/// value that changes every [`LISTING_DECISION_TTL`] and on every
+/// [`invalidate_listing_decisions`] in this process, because a scan or a
+/// policy edit can move a decision with no catalog write.
+pub async fn listing_policy_epoch(db: &PgPool, repository_id: Uuid) -> Result<Option<u64>> {
+    if !listing_policy_applies(db, repository_id, true).await? {
+        return Ok(None);
+    }
+    let window = Utc::now().timestamp().max(0) as u64 / LISTING_DECISION_TTL.as_secs();
+    let generation = LISTING_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    Ok(Some((generation << 32) | (window & 0xffff_ffff)))
 }
 
 /// The artifacts of `candidates` that the download gate would refuse, so a
@@ -1170,20 +1532,7 @@ async fn listing_refusals_with(
         return Ok(refused);
     }
 
-    let presence = listing_policy_presence_cache();
-    let known = if cached {
-        presence.get(&repository_id).await
-    } else {
-        None
-    };
-    let policy_applies = match known {
-        Some(v) => v,
-        None => {
-            let v = scan_policy_applies(db, repository_id).await?;
-            presence.insert(repository_id, v).await;
-            v
-        }
-    };
+    let policy_applies = listing_policy_applies(db, repository_id, cached).await?;
     if !policy_applies {
         return Ok(refused);
     }
@@ -1239,6 +1588,173 @@ pub fn validate_duration(minutes: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- the laws proved in formal/ArtifactKeeper/Quarantine/DownloadGate.lean --
+
+    mod download_gate_props {
+        use super::super::{admin_quarantine_allowed, check_download_allowed};
+        use chrono::{DateTime, TimeZone, Utc};
+        use proptest::prelude::*;
+
+        fn at(secs: i64) -> DateTime<Utc> {
+            Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2000))]
+
+            /// `rejected_never_downloads`.
+            #[test]
+            fn a_rejection_never_downloads(
+                until in proptest::option::of(-1000i64..1000),
+                now in -1000i64..1000,
+            ) {
+                prop_assert!(check_download_allowed(Some("rejected"), until.map(at), at(now)).is_err());
+            }
+
+            /// `permanent_hold_never_lapses`.
+            #[test]
+            fn a_hold_with_no_expiry_never_lapses(now in -1000i64..1000) {
+                prop_assert!(check_download_allowed(Some("quarantined"), None, at(now)).is_err());
+            }
+
+            /// `timed_hold_blocks_until_expiry`.
+            #[test]
+            fn a_timed_hold_blocks_for_exactly_its_window(
+                until in -1000i64..1000,
+                now in -1000i64..1000,
+            ) {
+                let blocked =
+                    check_download_allowed(Some("quarantined"), Some(at(until)), at(now)).is_err();
+                prop_assert_eq!(blocked, now < until);
+            }
+
+            /// `lapsed_hold_stays_lapsed`.
+            #[test]
+            fn a_lapsed_hold_stays_lapsed(
+                until in -1000i64..1000,
+                now in -1000i64..1000,
+                later in 0i64..1000,
+            ) {
+                if check_download_allowed(Some("quarantined"), Some(at(until)), at(now)).is_ok() {
+                    prop_assert!(check_download_allowed(
+                        Some("quarantined"),
+                        Some(at(until)),
+                        at(now + later)
+                    )
+                    .is_ok());
+                }
+            }
+        }
+
+        /// Every answer of the Lean model, generated by running it
+        /// (`lake exe ak-oracle emit quarantine_download_gate` in `formal/`),
+        /// replayed through the real functions. The vectors are never edited
+        /// by hand: CI regenerates them from the model. A mismatch means the
+        /// Rust drifted from the model; fix the Rust, or change the model,
+        /// re-prove it and regenerate (formal/README.md, "Oracle vectors").
+        #[test]
+        fn matches_the_vectors_generated_from_the_lean_model() {
+            const VECTORS: &str =
+                include_str!("../../../formal/vectors/quarantine_download_gate.txt");
+            // The model's abstract status, as the column values it stands for.
+            // `o` is every value the gate has no arm for, including values this
+            // build does not know (`unrecognised_status_downloads`).
+            fn concrete(status: &str) -> &'static [Option<&'static str>] {
+                match status {
+                    "q" => &[Some("quarantined")],
+                    "r" => &[Some("rejected")],
+                    "o" => &[
+                        None,
+                        Some("released"),
+                        Some("clean"),
+                        Some("unscanned"),
+                        Some("flagged"),
+                        Some(""),
+                        Some("Quarantined"),
+                        Some("REJECTED"),
+                        Some("pending-review"),
+                    ],
+                    other => panic!("unknown status token {other:?} in the vectors"),
+                }
+            }
+            let int = |t: &str| t.parse::<i64>().expect("integer token in the vectors");
+            let mut header_cases = None;
+            let mut cases = 0usize;
+            let mut mismatches = Vec::new();
+            for line in VECTORS.lines() {
+                if let Some(n) = line.strip_prefix("# cases: ") {
+                    header_cases = Some(n.parse::<usize>().expect("case count"));
+                    continue;
+                }
+                if line.starts_with('#') || line.is_empty() {
+                    continue;
+                }
+                let (input, expected) = line.split_once(" => ").expect("`input => answer`");
+                let tokens: Vec<&str> = input.split(' ').collect();
+                cases += 1;
+                for &status in concrete(tokens[1]) {
+                    let got = match tokens.as_slice() {
+                        ["download", _, expiry, now] => {
+                            let expiry = (*expiry != "-").then(|| at(int(expiry)));
+                            if check_download_allowed(status, expiry, at(int(now))).is_ok() {
+                                "allow"
+                            } else {
+                                "block"
+                            }
+                        }
+                        ["admin", _] => {
+                            if admin_quarantine_allowed(status) {
+                                "allow"
+                            } else {
+                                "refuse"
+                            }
+                        }
+                        _ => panic!("unknown vector {line:?}"),
+                    };
+                    if got != expected {
+                        mismatches.push(format!(
+                            "{input} (status {status:?}): lean {expected}, rust {got}"
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                Some(cases),
+                header_cases,
+                "the vector file is truncated or its header is wrong"
+            );
+            assert!(
+                mismatches.is_empty(),
+                "{} vector(s) disagree with the Lean model; first: {:#?}",
+                mismatches.len(),
+                &mismatches[..mismatches.len().min(5)]
+            );
+        }
+
+        /// `admin_quarantine_refused_on_rejection` and the statuses the gate
+        /// has no arm for (`unrecognised_status_downloads`): every other value
+        /// the column's CHECK constraint allows is downloadable and may be
+        /// quarantined by an administrator.
+        #[test]
+        fn statuses_without_an_arm_download_and_only_a_rejection_refuses_quarantine_now() {
+            assert!(!admin_quarantine_allowed(Some("rejected")));
+            for status in [
+                None,
+                Some("released"),
+                Some("clean"),
+                Some("unscanned"),
+                Some("flagged"),
+            ] {
+                assert!(
+                    check_download_allowed(status, None, at(0)).is_ok(),
+                    "{status:?}"
+                );
+                assert!(admin_quarantine_allowed(status), "{status:?}");
+            }
+            assert!(admin_quarantine_allowed(Some("quarantined")));
+        }
+    }
     use chrono::Utc;
 
     // -----------------------------------------------------------------------
@@ -1317,6 +1833,93 @@ mod tests {
         };
         let until = quarantine_until(&config, now);
         assert_eq!(until, now);
+    }
+
+    // -----------------------------------------------------------------------
+    // hide_held_npm_versions (#5933)
+    // -----------------------------------------------------------------------
+
+    fn axios_packument(now: DateTime<Utc>) -> serde_json::Value {
+        serde_json::json!({
+            "dist-tags": {"latest": "1.21.1", "next": "1.22.0-beta.1"},
+            "versions": {"1.20.0": {}, "1.21.0": {}, "1.21.1": {}, "1.22.0-beta.1": {}},
+            "time": {
+                "created": (now - Duration::days(400)).to_rfc3339(),
+                "modified": now.to_rfc3339(),
+                "1.20.0": (now - Duration::days(60)).to_rfc3339(),
+                "1.21.0": (now - Duration::days(21)).to_rfc3339(),
+                "1.21.1": (now - Duration::days(7)).to_rfc3339(),
+                "1.22.0-beta.1": (now - Duration::days(1)).to_rfc3339(),
+            }
+        })
+    }
+
+    fn eight_days(enabled: bool) -> QuarantineConfig {
+        QuarantineConfig {
+            enabled,
+            duration_minutes: 8 * 24 * 60,
+        }
+    }
+
+    #[test]
+    fn test_hide_held_npm_versions_leaves_out_the_window_and_moves_latest() {
+        let now = Utc::now();
+        let mut doc = axios_packument(now);
+        assert!(hide_held_npm_versions(&eight_days(true), &mut doc, now));
+        let versions: Vec<&String> = doc["versions"].as_object().unwrap().keys().collect();
+        assert_eq!(versions, ["1.20.0", "1.21.0"]);
+        assert!(doc["time"].get("1.21.1").is_none());
+        assert!(doc["time"].get("1.22.0-beta.1").is_none());
+        assert!(doc["time"].get("modified").is_some());
+        assert_eq!(doc["dist-tags"], serde_json::json!({"latest": "1.21.0"}));
+    }
+
+    #[test]
+    fn test_hide_held_npm_versions_lists_a_version_again_after_its_window() {
+        let now = Utc::now();
+        let mut doc = axios_packument(now);
+        let later = now + Duration::days(2);
+        assert!(hide_held_npm_versions(&eight_days(true), &mut doc, later));
+        assert!(doc["versions"].get("1.21.1").is_some());
+        assert_eq!(doc["dist-tags"]["latest"], "1.21.1");
+    }
+
+    #[test]
+    fn test_hide_held_npm_versions_off_or_outside_every_window_changes_nothing() {
+        let now = Utc::now();
+        let mut doc = axios_packument(now);
+        assert!(!hide_held_npm_versions(&eight_days(false), &mut doc, now));
+        assert_eq!(doc, axios_packument(now));
+        let mut doc = axios_packument(now);
+        let later = now + Duration::days(30);
+        assert!(!hide_held_npm_versions(&eight_days(true), &mut doc, later));
+        assert_eq!(doc, axios_packument(now));
+    }
+
+    #[test]
+    fn test_hide_held_npm_versions_keeps_a_version_without_a_time_entry() {
+        let now = Utc::now();
+        let mut doc = axios_packument(now);
+        doc["time"].as_object_mut().unwrap().remove("1.21.1");
+        doc["time"]["1.22.0-beta.1"] = serde_json::json!("not a date");
+        assert!(!hide_held_npm_versions(&eight_days(true), &mut doc, now));
+        assert!(doc["versions"].get("1.21.1").is_some());
+        assert!(doc["versions"].get("1.22.0-beta.1").is_some());
+        assert_eq!(doc["dist-tags"]["latest"], "1.21.1");
+    }
+
+    #[test]
+    fn test_hide_held_npm_versions_with_every_version_held_keeps_a_valid_document() {
+        let now = Utc::now();
+        let mut doc = axios_packument(now);
+        let window = QuarantineConfig {
+            enabled: true,
+            duration_minutes: 365 * 24 * 60,
+        };
+        assert!(hide_held_npm_versions(&window, &mut doc, now));
+        assert_eq!(doc["versions"], serde_json::json!({}));
+        assert_eq!(doc["dist-tags"], serde_json::json!({}));
+        assert!(doc["time"].get("created").is_some());
     }
 
     // -----------------------------------------------------------------------
@@ -2448,5 +3051,98 @@ mod listing_refusals_4288_tests {
             "the fresh variant ignores the cached decisions"
         );
         assert!(after.is_empty(), "no policy, no hold: everything listed");
+    }
+
+    /// #4987: a scan reaching a terminal state and a label write drop the
+    /// cached listing decisions, so a listing follows them at once instead of
+    /// within the 60 s TTL.
+    #[tokio::test]
+    async fn a_completed_scan_and_a_label_write_invalidate_the_listing() {
+        use crate::services::scan_result_service::ScanResultService;
+        let Some(fx) = Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let scanned = seed(&fx, "linux-64/scanned-1.0-0.conda").await;
+        let labelled = seed(&fx, "linux-64/labelled-1.0-0.conda").await;
+        let scans = ScanResultService::new(fx.pool.clone());
+        let running = scans
+            .create_scan_result(scanned, fx.repo_id, "dependency")
+            .await
+            .expect("running scan");
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("listing-4987-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("policy");
+        let candidates = [scanned, labelled].map(|artifact_id| ListingCandidate {
+            artifact_id,
+            quarantine_status: None,
+            quarantine_until: None,
+        });
+        invalidate_listing_decisions();
+        let before = listing_refusals(&fx.pool, fx.repo_id, &candidates)
+            .await
+            .expect("before");
+        scans
+            .complete_scan(
+                running.id,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Some("test-4987"),
+                Utc::now(),
+                "complete",
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("complete scan");
+        let after_scan = listing_refusals(&fx.pool, fx.repo_id, &candidates)
+            .await
+            .expect("after scan");
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        let cached = listing_refusals(&fx.pool, fx.repo_id, &candidates)
+            .await
+            .expect("cached");
+        crate::services::artifact_label_service::ArtifactLabelService::new(fx.pool.clone())
+            .add_label(labelled, "team", "build")
+            .await
+            .expect("label");
+        let after_label = listing_refusals(&fx.pool, fx.repo_id, &candidates)
+            .await
+            .expect("after label");
+        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(
+            before,
+            [scanned, labelled].into_iter().collect(),
+            "both unscanned"
+        );
+        assert_eq!(
+            after_scan,
+            [labelled].into_iter().collect(),
+            "the completed scan is seen at once"
+        );
+        assert_eq!(
+            cached, after_scan,
+            "a direct policy delete is not seen while cached"
+        );
+        assert!(after_label.is_empty(), "the label write dropped the cache");
     }
 }
